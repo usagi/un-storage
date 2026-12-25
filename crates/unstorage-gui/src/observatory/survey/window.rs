@@ -49,6 +49,7 @@ impl App {
 		surface.resize(w, h).map_err(|e| e.to_string())?;
 		let mut px = surface.buffer_mut().map_err(|e| e.to_string())?;
 		let mut c = Canvas::new(&mut px, wh.width as usize, dpi, &mut self.fonts).map_err(|e| format!("{e:?}"))?;
+		self.state.settle(&self.proxy);
 		self.state.draw(&mut c, wh.width as f32 / dpi, wh.height as f32 / dpi, dpi);
 		if let Some(job) = &self.state.job {
 			win.set_title(&format!("{}   /   U.N. Storage", job.m.description()));
@@ -306,18 +307,20 @@ impl ApplicationHandler<Answer> for App {
 			if let Some(prev) = self.startup_targets.get(1).cloned() {
 				self.state
 					.start(&self.proxy, format!("{} vs {}", first.display(), prev.display()), move |m| {
-						let t = data::open_any_target(&first, m)?;
-						let old = data::open_any_target(&prev, m)?;
+						let t = data::open_any_target(&first, m, FileTableUse::WhenAllowed)?;
+						let old = data::open_any_target(&prev, m, FileTableUse::WhenAllowed)?;
 						Ok(Output::Tree(Arc::new(Data::new(Arc::new(t), Some(&old), m)?)))
 					});
 			} else {
 				self.state.launch_path(first, &self.proxy);
 			}
+		} else {
+			self.state.open_last_record(&self.proxy);
 		}
 	}
 
 	fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-		if self.state.job.is_some() {
+		if self.state.job.is_some() || self.state.refresh.is_some() {
 			if Instant::now() >= self.next {
 				if let Some(w) = &self.window {
 					w.request_redraw();

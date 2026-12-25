@@ -56,6 +56,17 @@ impl RecordStore {
 		found
 	}
 
+	/// The newest record of any scan root.
+	pub(super) fn latest(&self) -> Option<Record> {
+		fs::read_dir(&self.dir)
+			.ok()?
+			.flatten()
+			.filter_map(|d| fs::read_dir(d.path()).ok())
+			.flat_map(Iterator::flatten)
+			.filter_map(|f| parse(f.path()))
+			.max_by_key(|r| r.scanned_at)
+	}
+
 	/// Total size of all records of every scan root.
 	pub(super) fn total_bytes(&self) -> u64 {
 		fs::read_dir(&self.dir)
@@ -78,6 +89,12 @@ impl RecordStore {
 		fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
 		if unstorage_scan::query_volume_space(&folder).is_some_and(|(_, free)| free < MIN_FREE_BYTES) {
 			return Ok(());
+		}
+		// Left behind when the app was closed while writing. Only one instance runs at a time.
+		for left in fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.path()) {
+			if left.extension().is_some_and(|x| x == "partial") {
+				let _ = fs::remove_file(&left);
+			}
 		}
 		let name = format!("{}-{}", tree.scanned_at_unix_secs, tree.allocated_bytes[0]);
 		let partial = folder.join(format!("{name}.partial"));
@@ -109,7 +126,7 @@ impl RecordStore {
 	}
 
 	fn folder(&self, root_path: &str) -> PathBuf {
-		let normal = root_path.replace('\\', "/").trim_end_matches('/').to_lowercase();
+		let normal = normal_root(root_path);
 		let readable: String = normal
 			.chars()
 			.map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -121,6 +138,14 @@ impl RecordStore {
 			.fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
 		self.dir.join(format!("{readable}-{hash:016x}"))
 	}
+}
+
+fn normal_root(path: &str) -> String {
+	path.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+pub(super) fn same_root(a: &str, b: &str) -> bool {
+	normal_root(a) == normal_root(b)
 }
 
 fn parse(path: PathBuf) -> Option<Record> {

@@ -19,16 +19,20 @@ use std::collections::VecDeque;
 use std::fs::{self, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use unstorage_core::{ArenaTree, ColdDataPolicy, NodeFlags, NodeId, ReclaimCategory};
+use unstorage_core::{ArenaTree, ColdDataPolicy, NameKind, NodeFlags, NodeId, ReclaimCategory};
 
 pub mod custody;
 mod disposal;
 pub mod executor;
 pub mod ext4;
+#[cfg(windows)]
+mod fast;
+#[cfg(any(windows, test))]
+mod mft;
 pub mod steam;
 pub mod vhdx;
 mod vhdx_log;
@@ -80,6 +84,28 @@ pub fn has_vhdx_magic<R: Read>(mut reader: R) -> bool {
 	reader.read_exact(&mut buf).is_ok() && &buf == VHDX_FILE_SIGNATURE
 }
 
+#[cfg(windows)]
+pub use fast::{FILE_TABLE_COMMAND, serve_file_table};
+
+/// Whether a whole NTFS drive may be scanned from its file table, which is much faster but needs administrator rights.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FileTableUse {
+	Never,
+	/// Only when the program already has the rights.
+	#[default]
+	WhenAllowed,
+	/// Show the Windows approval dialog when needed. Declining it falls back to walking the directories.
+	AskForApproval,
+}
+
+/// What a scan is doing at the moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanStage {
+	WalkingDirectories,
+	WaitingForApproval,
+	ReadingFileTable,
+}
+
 /// Options controlling parallel directory traversal and semantic post-processing.
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
@@ -91,6 +117,7 @@ pub struct ScanOptions {
 	pub deduplicate_hardlinks: bool,
 	/// Transparently expand `.vhdx` (`ext4`) virtual disks inline into `[rootfs]` + `[vhdx-unreclaimed-slack]`.
 	pub expand_vhdx: bool,
+	pub file_table: FileTableUse,
 	/// Policy for tagging large untouched files as `ColdArchiveCandidate`.
 	pub cold_policy: ColdDataPolicy,
 }
@@ -102,6 +129,7 @@ impl Default for ScanOptions {
 			one_file_system: true,
 			deduplicate_hardlinks: true,
 			expand_vhdx: false,
+			file_table: FileTableUse::default(),
 			cold_policy: ColdDataPolicy::default(),
 		}
 	}
@@ -116,6 +144,10 @@ pub struct ScanReport {
 	pub access_denied_count: usize,
 	pub cloud_placeholder_count: usize,
 	pub hardlink_deduped_count: usize,
+	/// The drive was read from its file table instead of directory by directory.
+	pub from_file_table: bool,
+	/// Why the file table could not be used although it was asked for.
+	pub file_table_error: Option<String>,
 }
 
 /// High-speed parallel directory scanner returning an [`ArenaTree`] and telemetry [`ScanReport`].
@@ -137,8 +169,28 @@ pub struct ScanProgress {
 	pub assembled: AtomicUsize,
 	pub assembling: AtomicBool,
 	pub cancelled: AtomicBool,
+	stage: AtomicU8,
 }
 impl ScanProgress {
+	#[must_use]
+	pub fn stage(&self) -> ScanStage {
+		match self.stage.load(Ordering::Relaxed) {
+			1 => ScanStage::WaitingForApproval,
+			2 => ScanStage::ReadingFileTable,
+			_ => ScanStage::WalkingDirectories,
+		}
+	}
+
+	#[cfg(windows)]
+	fn set_stage(&self, stage: ScanStage) {
+		let raw = match stage {
+			ScanStage::WalkingDirectories => 0,
+			ScanStage::WaitingForApproval => 1,
+			ScanStage::ReadingFileTable => 2,
+		};
+		self.stage.store(raw, Ordering::Relaxed);
+	}
+
 	fn check(&self) -> std::io::Result<()> {
 		if self.cancelled.load(Ordering::Relaxed) {
 			Err(std::io::ErrorKind::Interrupted.into())
@@ -190,6 +242,8 @@ pub fn scan_with_progress(root: &Path, options: &ScanOptions, progress: &ScanPro
 			access_denied_count: 0,
 			cloud_placeholder_count: usize::from(flags.contains(NodeFlags::IS_CLOUD_PLACEHOLDER)),
 			hardlink_deduped_count: 0,
+			from_file_table: false,
+			file_table_error: None,
 		});
 	}
 
@@ -201,19 +255,25 @@ pub fn scan_with_progress(root: &Path, options: &ScanOptions, progress: &ScanPro
 	#[cfg(not(unix))]
 	let root_dev = 0_u64;
 
-	let worker_count = resolve_worker_count(options.threads);
-	let batches = run_parallel_dir_walk(root.to_path_buf(), root_dev, worker_count, options, progress);
-	progress.check()?;
-	progress.assembling.store(true, Ordering::Relaxed);
-	let mut report = assemble_report_from_batches(
-		&batches,
-		display_root,
-		root_name_opt,
-		root_mtime,
-		now_unix,
-		options.cold_policy,
-		progress,
-	)?;
+	let (from_table, file_table_error) = scan_file_table(&display_root, options, progress)?;
+	let mut report = if let Some(report) = from_table {
+		report
+	} else {
+		let worker_count = resolve_worker_count(options.threads);
+		let batches = run_parallel_dir_walk(root.to_path_buf(), root_dev, worker_count, options, progress);
+		progress.check()?;
+		progress.assembling.store(true, Ordering::Relaxed);
+		assemble_report_from_batches(
+			&batches,
+			display_root,
+			root_name_opt,
+			root_mtime,
+			now_unix,
+			options.cold_policy,
+			progress,
+		)?
+	};
+	report.file_table_error = file_table_error;
 	if let Some((vol_total, vol_free)) = query_volume_space(root) {
 		report.tree.volume_total_bytes = vol_total;
 		report.tree.volume_free_bytes = vol_free;
@@ -224,6 +284,47 @@ pub fn scan_with_progress(root: &Path, options: &ScanOptions, progress: &ScanPro
 	progress.check()?;
 	report.elapsed_ms = started.elapsed().as_millis();
 	Ok(report)
+}
+
+#[cfg(windows)]
+fn scan_file_table(root: &str, options: &ScanOptions, progress: &ScanProgress) -> std::io::Result<(Option<ScanReport>, Option<String>)> {
+	let Some(letter) = fast::drive_letter(root).filter(|_| options.file_table != FileTableUse::Never) else {
+		return Ok((None, None));
+	};
+	let result = fast::scan(letter, options.file_table, options.cold_policy, progress);
+	progress.check()?;
+	let error = match result {
+		Ok(tree) => {
+			let count = |flag| tree.flags.iter().filter(|f| f.contains(flag)).count();
+			return Ok((
+				Some(ScanReport {
+					elapsed_ms: 0,
+					directories_scanned: count(NodeFlags::IS_DIR) - count(NodeFlags::IS_DIR.union(NodeFlags::IS_SYMLINK_OR_JUNCTION)),
+					access_denied_count: 0,
+					cloud_placeholder_count: count(NodeFlags::IS_CLOUD_PLACEHOLDER),
+					hardlink_deduped_count: 0,
+					from_file_table: true,
+					file_table_error: None,
+					tree,
+				}),
+				None,
+			));
+		}
+		Err(e) => (options.file_table == FileTableUse::AskForApproval).then(|| e.to_string()),
+	};
+	// Not NTFS, not approved, or unreadable: the directory walk works everywhere and starts from zero.
+	progress.set_stage(ScanStage::WalkingDirectories);
+	progress.assembling.store(false, Ordering::Relaxed);
+	for counter in [&progress.entries, &progress.folders, &progress.assembled] {
+		counter.store(0, Ordering::Relaxed);
+	}
+	Ok((None, error))
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn scan_file_table(_: &str, _: &ScanOptions, _: &ScanProgress) -> std::io::Result<(Option<ScanReport>, Option<String>)> {
+	Ok((None, None))
 }
 
 fn expand_discovered_vhdx_leaves(tree: &mut ArenaTree) {
@@ -274,6 +375,7 @@ fn assemble_report_from_batches(
 	let mut cloud_placeholder_count = 0_usize;
 	let mut hardlink_deduped_count = 0_usize;
 
+	let mut kinds = vec![NameKind::of(tree.node_name(root_id))];
 	for batch in batches {
 		progress.check()?;
 		progress.assembled.store(tree.len(), Ordering::Relaxed);
@@ -283,7 +385,10 @@ fn assemble_report_from_batches(
 			"topological ticket order guarantees parent is already inserted"
 		);
 
+		let mut name_start = 0;
 		for entry in &batch.entries {
+			let name = &batch.names[name_start..entry.name_end];
+			name_start = entry.name_end;
 			let mut flags = entry.flags;
 			if let Some(child_ticket) = entry.child_dir_ticket
 				&& batches.get(child_ticket as usize).is_some_and(|cb| cb.access_denied)
@@ -298,9 +403,14 @@ fn assemble_report_from_batches(
 				hardlink_deduped_count += 1;
 			}
 
-			let node_id = tree.add_node(
+			let symbol = tree.segments.intern(name);
+			if symbol.0 as usize == kinds.len() {
+				kinds.push(NameKind::of(name));
+			}
+			let node_id = tree.add_symbol(
 				parent_id,
-				&entry.name,
+				symbol,
+				kinds[symbol.0 as usize],
 				entry.logical_bytes,
 				entry.allocated_bytes,
 				entry.mtime_unix_secs,
@@ -324,6 +434,8 @@ fn assemble_report_from_batches(
 		access_denied_count,
 		cloud_placeholder_count,
 		hardlink_deduped_count,
+		from_file_table: false,
+		file_table_error: None,
 	})
 }
 
@@ -337,7 +449,8 @@ pub fn scan_directory_portable(root: &Path) -> std::io::Result<ArenaTree> {
 
 #[derive(Debug)]
 struct RawScannedEntry {
-	name: String,
+	/// Where the name ends in [`ScannedDirBatch::names`]; it starts where the previous one ends.
+	name_end: usize,
 	logical_bytes: u64,
 	allocated_bytes: u64,
 	mtime_unix_secs: i64,
@@ -350,6 +463,8 @@ struct ScannedDirBatch {
 	ticket: u32,
 	access_denied: bool,
 	entries: Vec<RawScannedEntry>,
+	/// All names in a row, because millions of separate strings take seconds to free.
+	names: String,
 }
 
 struct WorkQueueState {
@@ -480,16 +595,20 @@ fn scan_one_directory(
 			ticket,
 			access_denied: true,
 			entries: Vec::new(),
+			names: String::new(),
 		};
 	};
 
 	let mut entries = Vec::new();
+	let mut names = String::new();
 	for dir_entry_res in read_dir {
 		let Ok(entry) = dir_entry_res else {
 			continue;
 		};
+		names.push_str(&entry.file_name().to_string_lossy());
 		entries.push(inspect_dir_entry(
 			&entry,
+			names.len(),
 			root_dev,
 			options,
 			next_ticket,
@@ -503,11 +622,13 @@ fn scan_one_directory(
 		ticket,
 		access_denied: false,
 		entries,
+		names,
 	}
 }
 
 fn inspect_dir_entry(
 	entry: &fs::DirEntry,
+	name_end: usize,
 	root_dev: u64,
 	options: &ScanOptions,
 	next_ticket: &AtomicU32,
@@ -515,10 +636,9 @@ fn inspect_dir_entry(
 	#[cfg(unix)] seen_inodes: &Mutex<HashSet<(u64, u64)>>,
 ) -> RawScannedEntry {
 	let _ = (root_dev, options);
-	let name = entry.file_name().to_string_lossy().into_owned();
 	let Ok(ft) = entry.file_type() else {
 		return RawScannedEntry {
-			name,
+			name_end,
 			logical_bytes: 0,
 			allocated_bytes: 0,
 			mtime_unix_secs: 0,
@@ -529,7 +649,7 @@ fn inspect_dir_entry(
 
 	if ft.is_symlink() {
 		return RawScannedEntry {
-			name,
+			name_end,
 			logical_bytes: 0,
 			allocated_bytes: 0,
 			mtime_unix_secs: 0,
@@ -545,7 +665,7 @@ fn inspect_dir_entry(
 			NodeFlags::ACCESS_DENIED
 		};
 		return RawScannedEntry {
-			name,
+			name_end,
 			logical_bytes: 0,
 			allocated_bytes: 0,
 			mtime_unix_secs: 0,
@@ -557,7 +677,7 @@ fn inspect_dir_entry(
 	let mtime = extract_mtime_secs(&meta);
 	if is_reparse_or_symlink(&meta) && ft.is_dir() {
 		return RawScannedEntry {
-			name,
+			name_end,
 			logical_bytes: 0,
 			allocated_bytes: 0,
 			mtime_unix_secs: mtime,
@@ -572,7 +692,7 @@ fn inspect_dir_entry(
 			use std::os::unix::fs::MetadataExt;
 			if meta.dev() != root_dev {
 				return RawScannedEntry {
-					name,
+					name_end,
 					logical_bytes: 0,
 					allocated_bytes: 0,
 					mtime_unix_secs: mtime,
@@ -586,7 +706,7 @@ fn inspect_dir_entry(
 		assert!(child_ticket < u32::MAX, "directory ticket overflow");
 		subdirs_out.push((child_ticket, entry.path()));
 		return RawScannedEntry {
-			name,
+			name_end,
 			logical_bytes: 0,
 			allocated_bytes: 0,
 			mtime_unix_secs: mtime,
@@ -611,7 +731,7 @@ fn inspect_dir_entry(
 	let _ = (&mut allocated, &mut flags);
 
 	RawScannedEntry {
-		name,
+		name_end,
 		logical_bytes: logical,
 		allocated_bytes: allocated,
 		mtime_unix_secs: mtime,
@@ -668,6 +788,12 @@ fn is_reparse_or_symlink(meta: &Metadata) -> bool {
 #[cfg(windows)]
 fn extract_file_metrics(meta: &Metadata) -> (u64, u64, NodeFlags) {
 	use std::os::windows::fs::MetadataExt;
+	windows_file_metrics(meta.file_size(), meta.file_attributes())
+}
+
+/// Sizes and flags of a file as Windows directory listings report them.
+#[cfg(any(windows, test))]
+fn windows_file_metrics(logical: u64, attrs: u32) -> (u64, u64, NodeFlags) {
 	const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
 	const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 	const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
@@ -675,8 +801,6 @@ fn extract_file_metrics(meta: &Metadata) -> (u64, u64, NodeFlags) {
 	const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
 	const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
-	let logical = meta.file_size();
-	let attrs = meta.file_attributes();
 	let mut flags = NodeFlags::default();
 
 	let is_cloud_unmaterialized = (attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE))

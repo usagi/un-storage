@@ -2,6 +2,14 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [0.2.0] - 2026-12-26
+
+- **Fast**: whole NTFS drives can be read from their file table after administrator approval. Without it, scans open folders one by one as before.
+- **Work while scanning**: opens with the last record at once and scans in the background. The new result takes over without losing your place or the Basket.
+- **MCP server**: clients may propose only items proven to be rebuildable. Whole projects, source code, and anything unrecognized are refused, and archive proposals are no longer accepted.
+- **Basket**: each proposed item shows where it is and why it was recognized.
+- **What Grew**: places that only one of the two scans could read no longer count as growth.
+
 ## [0.1.0] - 2026-12-25
 
 First release.

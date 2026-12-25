@@ -289,7 +289,7 @@ pub fn discover_insights(tree: &ArenaTree, options: DiscoveryOptions) -> Vec<Dis
 }
 
 /// Returns `true` for caches recognized by a marker file whose directory commonly also holds hand-placed files.
-fn may_hold_user_files(tree: &ArenaTree, node: NodeId) -> bool {
+pub(crate) fn may_hold_user_files(tree: &ArenaTree, node: NodeId) -> bool {
 	let child_names = || tree.children_of(node).map(|c| tree.node_name(c));
 	match tree.evidence[node.0 as usize] {
 		ClassificationEvidence::BuildToolCache => child_names().any(|n| n == "CMakeCache.txt"),

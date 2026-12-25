@@ -4,7 +4,9 @@ use std::io::{Read, Write};
 use unstorage_core::{
 	ClassificationEvidence, DiscoveryInsight, DiscoveryOptions, EcosystemOptions, EcosystemReport, analyze_ecosystems, discover_insights,
 };
-use unstorage_scan::{DetailedStorageEntry, SystemStorageReport, discover_system_storage_report, expand_vhdx_node_in_tree};
+use unstorage_scan::{
+	DetailedStorageEntry, FileTableUse, ScanStage, SystemStorageReport, discover_system_storage_report, expand_vhdx_node_in_tree,
+};
 
 use super::super::i18n::{self, Msg};
 
@@ -36,6 +38,14 @@ impl Meter {
 		let total = self.total.load(Relaxed);
 		if self.scan.cancelled.load(Relaxed) {
 			return i18n::msg(Msg::JobCancelling).into();
+		}
+		match (self.scan.stage(), self.scan.assembling.load(Relaxed)) {
+			(ScanStage::WaitingForApproval, _) => return i18n::msg(Msg::ScanWaitingApproval).into(),
+			(ScanStage::ReadingFileTable, false) => {
+				let n = super::disc::grouped(self.scan.entries.load(Relaxed));
+				return i18n::fmt(Msg::ScanFileTableFmt, &[("n", &n)]);
+			}
+			_ => {}
 		}
 		match self.phase.load(Relaxed) {
 			0 if !self.scan.assembling.load(Relaxed) => i18n::fmt(
@@ -96,7 +106,7 @@ pub(super) fn load(path: &Path, m: &Meter) -> Result<ArenaTree, String> {
 }
 
 /// Opens a directory (parallel scan), `.unsnap` snapshot, or `.vhdx` image (9P-free `ext4` + slack inspection).
-pub(super) fn open_any_target(path: &Path, m: &Meter) -> Result<ArenaTree, String> {
+pub(super) fn open_any_target(path: &Path, m: &Meter, file_table: FileTableUse) -> Result<ArenaTree, String> {
 	if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("unsnap")) {
 		return load(path, m);
 	}
@@ -114,7 +124,7 @@ pub(super) fn open_any_target(path: &Path, m: &Meter) -> Result<ArenaTree, Strin
 		let tree = scan_with_progress(
 			path,
 			&ScanOptions {
-				threads: 8,
+				file_table,
 				..ScanOptions::default()
 			},
 			&m.scan,
@@ -362,6 +372,8 @@ impl Data {
 		let mut prev = vec![Id::NONE; t.len()];
 		prev[0] = Id(0);
 		let mut table = HashMap::new();
+		let mut unknown = Vec::new();
+		let mut uncertain = vec![false; t.len()];
 		m.phase(2, t.len());
 
 		for i in 0..t.len() {
@@ -379,6 +391,13 @@ impl Data {
 			}
 			for n in t.children_of(parent) {
 				if let Some(v) = table.remove(t.node_name(n)) {
+					let (was, now) = (old.flags[v.0 as usize], t.flags[n.0 as usize]);
+					if was.contains(Flags::ACCESS_DENIED) != now.contains(Flags::ACCESS_DENIED) {
+						// Readable in only one of the two scans: nothing is known about what changed there.
+						uncertain[n.0 as usize] = true;
+						unknown.push((n, old.allocated_bytes[v.0 as usize]));
+						continue;
+					}
 					prev[n.0 as usize] = v;
 					self.before[n.0 as usize] = old.allocated_bytes[v.0 as usize];
 				}
@@ -390,6 +409,22 @@ impl Data {
 			}
 			if table.capacity() > 8192 {
 				table = HashMap::new();
+			}
+		}
+		for (n, was) in unknown {
+			let now = t.allocated_bytes[n.0 as usize];
+			self.before[n.0 as usize] = now;
+			let mut at = t.parent[n.0 as usize];
+			while at.is_some() {
+				let before = &mut self.before[at.0 as usize];
+				*before = before.saturating_sub(was).saturating_add(now);
+				at = t.parent[at.0 as usize];
+			}
+		}
+		for i in 1..t.len() {
+			if uncertain[t.parent[i].0 as usize] {
+				uncertain[i] = true;
+				self.before[i] = t.allocated_bytes[i];
 			}
 		}
 		self.vanished.sort_unstable_by_key(|item| std::cmp::Reverse(item.2));

@@ -142,6 +142,7 @@ fn persistence_round_trip_and_unknown_keys() {
 		prefer_direct_delete: false,
 		exclude_dot_dirs: false,
 		keep_records: false,
+		fast_drive_scan: false,
 		split_ratio: 0.31,
 		win_width: Some(1500.0),
 		win_height: Some(900.0),
@@ -163,7 +164,7 @@ fn persistence_round_trip_and_unknown_keys() {
 	assert!(!loaded.auto_compact_vhdx);
 	assert!(!loaded.prefer_direct_delete);
 	assert!(!loaded.exclude_dot_dirs);
-	assert!(!loaded.keep_records);
+	assert!(!loaded.keep_records && !loaded.fast_drive_scan);
 	assert!((loaded.split_ratio - 0.31).abs() < 0.001);
 	assert_eq!(loaded.win_width, Some(1500.0));
 	assert_eq!(loaded.win_height, Some(900.0));
@@ -251,6 +252,122 @@ fn persistence_round_trip_and_unknown_keys() {
 	assert_eq!(logs[1].detail_log_path, None);
 
 	let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn suggestion(d: &Data, node: Id) -> StagedCandidate {
+	StagedCandidate {
+		node,
+		action: PlannedAction::MoveToTrash,
+		reclaimable_bytes: d.t.allocated_bytes[node.0 as usize],
+		reason: "old build".into(),
+		proposed_by_mcp: true,
+	}
+}
+
+#[test]
+fn suggestion_files_cannot_bring_in_unproven_items() {
+	let (mut s, _bin, _git_obj, target, ..) = build_sample_state();
+	let file = std::env::temp_dir().join(format!("unstorage-proposals-{}.json", std::process::id()));
+	let entry = |path: &str| serde_json::json!({ "path": path, "action": "move_to_trash", "reason": "only a cache" });
+	let list = [
+		"C:/workspace/project",
+		"C:/workspace/project/.git",
+		"C:/workspace/project/Cargo.toml",
+		"C:/workspace/project/target",
+	];
+	let json = serde_json::json!({ "pending_proposals": list.map(entry) });
+	std::fs::write(&file, json.to_string()).unwrap();
+	let loaded = s.load_mcp_proposals_file(&file);
+	std::fs::remove_file(&file).unwrap();
+	loaded.unwrap();
+	assert_eq!(s.basket.mcp_proposals().iter().map(|i| i.node).collect::<Vec<_>>(), [target]);
+	assert_eq!(s.basket.items(), []);
+	assert!(s.notice.contains('3'), "{}", s.notice);
+}
+
+#[test]
+fn places_only_one_scan_could_read_do_not_count_as_growth() {
+	let scan = |at: i64, readable: bool, file: u64| {
+		let mut t = ArenaTree::with_capacity(8);
+		t.root_path = "C:/workspace".into();
+		t.scanned_at_unix_secs = at;
+		let root = t.add_node(Id::NONE, "workspace", 0, 0, at, Flags::IS_DIR);
+		let denied = if readable { Flags::default() } else { Flags::ACCESS_DENIED };
+		let locked = t.add_node(root, "locked", 0, 0, at, Flags::IS_DIR.union(denied));
+		if readable {
+			t.add_node(locked, "inside.bin", 9_000, 12_288, at, Flags::default());
+		}
+		t.add_node(root, "file.bin", file, file, at, Flags::default());
+		t.rollup_subtree_sizes();
+		Arc::new(t)
+	};
+	for (before, after) in [(false, true), (true, false)] {
+		let m = Meter::default();
+		let new = Data::new(scan(200, after, 8_192), None, &m).unwrap();
+		let d = new.with_earlier(&scan(100, before, 4_096), &m).unwrap();
+		assert_eq!(d.delta(Id(0)), 4_096, "only the readable file grew");
+		assert!((1..d.t.len()).all(|i| {
+			let n = Id(u32::try_from(i).unwrap());
+			d.delta(n) == if d.name(n) == "file.bin" { 4_096 } else { 0 }
+		}));
+		assert_eq!(d.vanished, []);
+	}
+}
+
+#[test]
+fn a_new_scan_keeps_the_place_and_the_basket() {
+	let (mut s, bin, _git_obj, target, inc, ..) = build_sample_state();
+	let old = s.data.clone().unwrap();
+	for (node, mcp) in [(inc, false), (bin, false), (target, true)] {
+		let mut item = suggestion(&old, node);
+		item.proposed_by_mcp = mcp;
+		let staged = s.basket.stage(&old.t, item);
+		assert_eq!(staged.is_ok(), node != bin, "the recycle bin is protected");
+	}
+	s.active_tab = WorkspaceTab::Explorer;
+	s.go(target, None);
+	s.disc.open(target);
+
+	// The same folder scanned again: numbering differs, `incremental` grew, and the virtual disk is gone.
+	let now = old.t.scanned_at_unix_secs + 60;
+	let mut t = ArenaTree::with_capacity(16);
+	t.root_path.clone_from(&old.t.root_path);
+	t.scanned_at_unix_secs = now;
+	let root = t.add_node(Id::NONE, "project", 0, 0, now, Flags::IS_DIR);
+	t.add_node(root, "new.txt", 1, 4096, now, Flags::default());
+	t.add_node(root, "Cargo.toml", 512, 4096, now, Flags::default());
+	let new_target = t.add_node(root, "target", 0, 0, now, Flags::IS_DIR);
+	let debug = t.add_node(new_target, "debug", 0, 0, now, Flags::IS_DIR);
+	t.add_node(debug, ".cargo-lock", 0, 0, now, Flags::default());
+	t.add_node(debug, "deps", 0, 0, now, Flags::IS_DIR);
+	let new_inc = t.add_node(debug, "incremental", 0, 0, now, Flags::IS_DIR);
+	t.add_node(new_inc, "cache.bin", 300_000_000, 300_003_328, now, Flags::default());
+	t.rollup_subtree_sizes();
+	t.refine_semantic_categories(now, ColdDataPolicy::default());
+	let new = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
+
+	s.modal = ModalKind::Locations;
+	s.finish(Ok(Output::Refreshed(Ok(new))));
+	assert!(s.is_occupied(), "an open dialog must not lose the tree under it");
+	assert!(Arc::ptr_eq(s.data.as_ref().unwrap(), &old));
+
+	s.modal = ModalKind::None;
+	assert!(!s.is_occupied());
+	assert!(!s.adopt_fresh());
+	assert_eq!(
+		(s.active_tab, s.root, s.disc.root()),
+		(WorkspaceTab::Explorer, new_target, new_target)
+	);
+	let own: Vec<_> = s.basket.items().iter().map(|i| (i.node, i.reclaimable_bytes)).collect();
+	assert_eq!(own, [(new_inc, 300_003_328)]);
+	assert_eq!(s.basket.mcp_proposals()[0].node, new_target);
+	assert_eq!(s.staged_total_bytes, 300_003_328);
+
+	// A failed or stopped scan changes nothing on screen.
+	let shown = s.data.clone().unwrap();
+	s.finish(Ok(Output::Refreshed(Err("stopped".into()))));
+	assert!(s.fresh.is_none() && Arc::ptr_eq(s.data.as_ref().unwrap(), &shown));
+	assert_eq!(s.notice, "stopped");
 }
 
 #[test]
@@ -403,6 +520,45 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 				}
 				s.visual_tier = 3;
 				s.theme = 0;
+
+				// Basket with suggestions from another tool, next to the user's own items and alone
+				s.active_tab = WorkspaceTab::Basket;
+				let (own, report) = (s.basket.clone(), s.last_report.clone());
+				let mut suggested = CleanupBasket::new();
+				suggested.stage(&d.t, suggestion(&d, target)).unwrap();
+				suggested.stage(&d.t, suggestion(&d, inc)).unwrap();
+				for basket in [suggested, own.clone()] {
+					s.basket = basket;
+					s.last_report = None;
+					s.refresh_basket_visuals();
+					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+					s.draw(&mut c, win_w, win_h, dpi);
+					assert_hits_valid(&s, win_w, win_h, dpi, &format!("Suggested/p{pref}"));
+				}
+				s.last_report = report;
+
+				// Every tab while a scan runs beside it
+				s.refresh = Some(Job {
+					began: Instant::now(),
+					m: Arc::new(Meter::default()),
+					label: "C:\\".into(),
+				});
+				for tab in [
+					WorkspaceTab::Disk,
+					WorkspaceTab::Basket,
+					WorkspaceTab::Explorer,
+					WorkspaceTab::Suggestions,
+					WorkspaceTab::Custody,
+					WorkspaceTab::History,
+					WorkspaceTab::Settings,
+				] {
+					s.active_tab = tab;
+					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+					s.draw(&mut c, win_w, win_h, dpi);
+					assert_hits_valid(&s, win_w, win_h, dpi, &format!("Refresh/{tab:?}/p{pref}"));
+					assert!(s.hits.iter().any(|(_, a)| *a == Action::StopRefresh));
+				}
+				s.refresh = None;
 
 				// Disk › What Grew, before and after a comparison
 				s.active_tab = WorkspaceTab::Disk;

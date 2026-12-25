@@ -112,6 +112,10 @@ impl Disc {
 		self.picked = None;
 	}
 
+	pub(super) fn shows_growth(&self) -> bool {
+		self.growth
+	}
+
 	/// Switches between what is there now and what grew.
 	pub(super) fn show_growth(&mut self, on: bool) {
 		self.growth = on;

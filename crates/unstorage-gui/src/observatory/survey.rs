@@ -46,10 +46,10 @@ use unstorage_core::{
 	split_virtual_guest_path,
 };
 use unstorage_scan::{
-	CustodyEntry, CustodyStore, ExecutionMode, ItemOutcome, PreflightOptions, ReleaseReport, ScanOptions, ScanProgress, SteamGameAdvice,
-	compact_vhdx_file, discover_steam_games, empty_system_recycle_bin, execute_cleanup_plan_deferred_trim, expand_vhdx_node_in_tree,
-	measure_recycle_bin_bytes, parse_wsl_virtual_target, preflight_cleanup_basket, query_volume_space, resolve_vhdx_host_path,
-	resolve_wsl_distro_for_vhdx, scan_with_progress, trim_wsl_distro, validate_wsl_guest_delete_path,
+	CustodyEntry, CustodyStore, ExecutionMode, FileTableUse, ItemOutcome, PreflightOptions, ReleaseReport, ScanOptions, ScanProgress,
+	SteamGameAdvice, compact_vhdx_file, discover_steam_games, empty_system_recycle_bin, execute_cleanup_plan_deferred_trim,
+	expand_vhdx_node_in_tree, measure_recycle_bin_bytes, parse_wsl_virtual_target, preflight_cleanup_basket, query_volume_space,
+	resolve_vhdx_host_path, resolve_wsl_distro_for_vhdx, scan_with_progress, trim_wsl_distro, validate_wsl_guest_delete_path,
 };
 use unuit::{Bounds, area};
 use unuit_canvas::{Canvas, Fonts, Mode, Surface};
@@ -63,7 +63,7 @@ use super::persistence::{
 	AppSettings, ExecutedItemLog, ExecutionLogEntry, append_execution_log, load_execution_logs, load_settings, save_settings,
 	write_run_detail_log,
 };
-use super::records::{Record, RecordStore};
+use super::records::{Record, RecordStore, same_root};
 use super::unpm;
 
 pub(super) const CATEGORY_COUNT: usize = 7;
@@ -139,6 +139,8 @@ enum Action {
 	Lang,
 	Unpm,
 	Cancel,
+	StopRefresh,
+	ShowFresh,
 	Up,
 	Copy,
 	RevealOs,
@@ -164,6 +166,7 @@ enum Action {
 	DiscGrowth(bool),
 	CompareRecord(usize),
 	ToggleKeepRecords,
+	ToggleFastDriveScan,
 	DiscList(Id),
 	ShowInsights,
 	ShowBasket,
@@ -220,6 +223,8 @@ enum Action {
 enum Output {
 	ActivateWindow,
 	Tree(Arc<Data>),
+	/// A scan that ran beside the open view. Arrives outside any job.
+	Refreshed(Result<Arc<Data>, String>),
 	ExpandedVhdx(Arc<Data>, Id),
 	Compared(Arc<Data>),
 	Rows(Vec<Id>, String, usize, bool),
@@ -323,6 +328,12 @@ pub(super) struct State {
 	missing: bool,
 	notice: String,
 	job: Option<Job>,
+	/// Scan running beside the open view, which stays usable.
+	refresh: Option<Job>,
+	/// Its result, waiting until nothing in progress would be interrupted.
+	fresh: Option<(Arc<Data>, f32)>,
+	/// Scan again as soon as the record being loaded is shown.
+	refresh_next: Option<FileTableUse>,
 	hits: Vec<(Bounds, Action)>,
 	hover: Option<Action>,
 	press: Option<Action>,
@@ -351,6 +362,7 @@ pub(super) struct State {
 	auto_compact_vhdx: bool,
 	exclude_dot_dirs: bool,
 	keep_records: bool,
+	fast_drive_scan: bool,
 	/// Earlier records of the open scan root, newest first.
 	records: Vec<Record>,
 	launcher: Option<LauncherInventory>,
@@ -409,6 +421,9 @@ impl Default for State {
 			missing: false,
 			notice: i18n::diagnostic_note().unwrap_or_default(),
 			job: None,
+			refresh: None,
+			fresh: None,
+			refresh_next: None,
 			hits: vec![],
 			hover: None,
 			press: None,
@@ -437,6 +452,7 @@ impl Default for State {
 			auto_compact_vhdx: false,
 			exclude_dot_dirs: true,
 			keep_records: true,
+			fast_drive_scan: true,
 			records: Vec::new(),
 			launcher: None,
 			launcher_scroll: 0,
@@ -558,6 +574,7 @@ impl State {
 		self.prefer_direct_delete = settings.prefer_direct_delete;
 		self.exclude_dot_dirs = settings.exclude_dot_dirs;
 		self.keep_records = settings.keep_records;
+		self.fast_drive_scan = settings.fast_drive_scan;
 		self.split_ratio = settings.split_ratio.clamp(0.18, 0.42);
 		self.win_geometry = (settings.win_width, settings.win_height, settings.win_x, settings.win_y);
 	}
@@ -571,6 +588,7 @@ impl State {
 			prefer_direct_delete: self.prefer_direct_delete,
 			exclude_dot_dirs: self.exclude_dot_dirs,
 			keep_records: self.keep_records,
+			fast_drive_scan: self.fast_drive_scan,
 			split_ratio: self.split_ratio.clamp(0.18, 0.42),
 			win_width: self.win_geometry.0,
 			win_height: self.win_geometry.1,
@@ -1099,6 +1117,7 @@ impl State {
 			.and_then(serde_json::Value::as_array)
 			.ok_or("proposals JSON missing `pending_proposals` or `newly_staged` array")?;
 
+		let mut refused = 0_usize;
 		for entry in entries {
 			let Some(path_str) = entry.get("path").and_then(serde_json::Value::as_str) else {
 				continue;
@@ -1106,9 +1125,6 @@ impl State {
 			let Some(node) = d.t.resolve_subpath(path_str) else {
 				continue;
 			};
-			if d.t.is_virtual_guest_node(node) {
-				continue;
-			}
 			let reason = entry
 				.get("reason")
 				.and_then(serde_json::Value::as_str)
@@ -1126,7 +1142,7 @@ impl State {
 				}
 				_ => PlannedAction::MoveToTrash,
 			};
-			let _ = self.basket.stage(
+			let staged = self.basket.stage(
 				&d.t,
 				StagedCandidate {
 					node,
@@ -1136,6 +1152,10 @@ impl State {
 					proposed_by_mcp: true,
 				},
 			);
+			refused += usize::from(staged.is_err());
+		}
+		if refused > 0 {
+			self.notice = i18n::fmt(Msg::McpRefusedFmt, &[("n", &refused.to_string())]);
 		}
 		self.refresh_basket_visuals();
 		Ok(())
@@ -1201,15 +1221,26 @@ impl State {
 			}
 			return;
 		}
+		if let Ok(Output::Refreshed(result)) = out {
+			let secs = self.refresh.take().map_or(0., |j| j.began.elapsed().as_secs_f32());
+			match result {
+				Ok(data) => self.fresh = Some((data, secs)),
+				Err(e) => self.notice = e,
+			}
+			return;
+		}
 		let job = self.job.take();
 		let secs = job.as_ref().map_or(0., |j| j.began.elapsed().as_secs_f32());
 		let cancelled = job.is_some_and(|j| j.m.scan.cancelled.load(Relaxed));
+		if cancelled {
+			self.refresh_next = None;
+		}
 		self.press = None;
 		self.drag = None;
 		self.hover = None;
 		self.dragging_split = false;
 		match out {
-			Ok(Output::ActivateWindow | Output::CustodyDue(_)) => {}
+			Ok(Output::ActivateWindow | Output::CustodyDue(_) | Output::Refreshed(_)) => {}
 			Ok(Output::HeldRestored(original)) => {
 				self.refresh_custody();
 				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
@@ -1513,88 +1544,7 @@ impl State {
 				self.disc.show_growth(true);
 				self.phase = AppPhase::Ready;
 			}
-			Ok(Output::Tree(data)) => {
-				self.records = RecordStore::for_user().map_or_else(Vec::new, |s| s.list(&data.t.root_path));
-				self.records.retain(|r| r.scanned_at < data.t.scanned_at_unix_secs);
-				self.last_scan = Some(PathBuf::from(&data.t.root_path));
-				let record_age_secs = current_unix_secs().saturating_sub(data.t.scanned_at_unix_secs);
-				let nodes = disc::grouped(data.t.len());
-				#[allow(clippy::cast_precision_loss)]
-				let opened_record = record_age_secs as f32 > secs + 3.;
-				self.notice = if opened_record {
-					let age = disc::age_text(record_age_secs);
-					i18n::fmt(Msg::NoticeRecordOpenedFmt, &[("age", &age), ("nodes", &nodes)])
-				} else {
-					i18n::fmt(
-						Msg::NoticeScanDoneFmt,
-						&[
-							("secs", &format!("{secs:.1}")),
-							("nodes", &nodes),
-							("denied", &data.denied.to_string()),
-						],
-					)
-				};
-				self.sort = if data.earlier.is_some() { 5 } else { 1 };
-				self.desc = true;
-				let folded = self.atlas.folded;
-				self.atlas = atlas::Atlas::default();
-				self.disc = disc::Disc::default();
-				self.atlas.folded = folded;
-				self.root = Id(0);
-				self.query.clear();
-				self.missing = false;
-				self.history.clear();
-				self.click = None;
-				self.sync_page = true;
-				self.basket = CleanupBasket::new();
-				self.last_exec_errors.clear();
-				self.last_report = None;
-				self.cleaned_nodes.clear();
-				self.insight_scope_choice.clear();
-				self.insight_detail_scroll = 0;
-				self.insights_offset = 0;
-				self.basket_offset = 0;
-				let host_space = Self::probe_host_volume(&data.t.root_path);
-				self.live_vol_total_override = host_space.map(|(tot, _)| tot);
-				self.live_free_bytes_override = host_space.map(|(_, free)| free);
-				self.live_recycle_bytes = measure_recycle_bin_bytes(Path::new(&data.t.root_path));
-				if self.live_recycle_bytes.is_some_and(|b| b < (16 << 20))
-					&& let Some((rid, _)) = Self::recycle_bin_node(&data)
-				{
-					self.cleaned_nodes.insert(rid);
-				}
-				if self.archive_dest.is_none() {
-					let suggested_arch = data::suggest_default_archive_root(&self.ensure_launcher().storage.clone(), &data.t.root_path);
-					self.archive_dest = suggested_arch;
-				}
-				if data.earlier.is_none()
-					&& let Some(cat) = self.first_non_empty_category(&data)
-				{
-					self.insights_tab = cat;
-					self.selected_insight = self.first_insight_in_category(&data, cat);
-					self.active_tab = WorkspaceTab::Disk;
-				} else {
-					self.active_tab = if data.earlier.is_some() {
-						WorkspaceTab::Explorer
-					} else {
-						WorkspaceTab::Disk
-					};
-					self.selected_insight = None;
-				}
-				self.modal = ModalKind::None;
-				self.context_menu = None;
-				self.phase = AppPhase::Ready;
-				self.data = Some(data);
-				self.refresh_basket_visuals();
-				self.expanded.clear();
-				self.offset = [0; 2];
-				if let Some(prop) = self.pending_proposals_path.take()
-					&& let Err(e) = self.load_mcp_proposals_file(&prop)
-				{
-					self.notice = e;
-				}
-				self.go(Id(0), None);
-			}
+			Ok(Output::Tree(data)) => self.open_tree(data, secs),
 			Ok(Output::Rows(v, q, col, desc)) => {
 				if q != self.query {
 					self.remember();
@@ -1618,6 +1568,89 @@ impl State {
 				);
 			}
 		}
+	}
+
+	fn open_tree(&mut self, data: Arc<Data>, secs: f32) {
+		self.records = RecordStore::for_user().map_or_else(Vec::new, |s| s.list(&data.t.root_path));
+		self.records.retain(|r| r.scanned_at < data.t.scanned_at_unix_secs);
+		self.last_scan = Some(PathBuf::from(&data.t.root_path));
+		let record_age_secs = current_unix_secs().saturating_sub(data.t.scanned_at_unix_secs);
+		let nodes = disc::grouped(data.t.len());
+		#[allow(clippy::cast_precision_loss)]
+		let opened_record = record_age_secs as f32 > secs + 90.;
+		self.notice = if opened_record {
+			let age = disc::age_text(record_age_secs);
+			i18n::fmt(Msg::NoticeRecordOpenedFmt, &[("age", &age), ("nodes", &nodes)])
+		} else {
+			i18n::fmt(
+				Msg::NoticeScanDoneFmt,
+				&[
+					("secs", &format!("{secs:.1}")),
+					("nodes", &nodes),
+					("denied", &data.denied.to_string()),
+				],
+			)
+		};
+		self.sort = if data.earlier.is_some() { 5 } else { 1 };
+		self.desc = true;
+		let folded = self.atlas.folded;
+		self.atlas = atlas::Atlas::default();
+		self.disc = disc::Disc::default();
+		self.atlas.folded = folded;
+		self.root = Id(0);
+		self.query.clear();
+		self.missing = false;
+		self.history.clear();
+		self.click = None;
+		self.sync_page = true;
+		self.basket = CleanupBasket::new();
+		self.last_exec_errors.clear();
+		self.last_report = None;
+		self.cleaned_nodes.clear();
+		self.insight_scope_choice.clear();
+		self.insight_detail_scroll = 0;
+		self.insights_offset = 0;
+		self.basket_offset = 0;
+		let host_space = Self::probe_host_volume(&data.t.root_path);
+		self.live_vol_total_override = host_space.map(|(tot, _)| tot);
+		self.live_free_bytes_override = host_space.map(|(_, free)| free);
+		self.live_recycle_bytes = measure_recycle_bin_bytes(Path::new(&data.t.root_path));
+		if self.live_recycle_bytes.is_some_and(|b| b < (16 << 20))
+			&& let Some((rid, _)) = Self::recycle_bin_node(&data)
+		{
+			self.cleaned_nodes.insert(rid);
+		}
+		if self.archive_dest.is_none() {
+			let suggested_arch = data::suggest_default_archive_root(&self.ensure_launcher().storage.clone(), &data.t.root_path);
+			self.archive_dest = suggested_arch;
+		}
+		if data.earlier.is_none()
+			&& let Some(cat) = self.first_non_empty_category(&data)
+		{
+			self.insights_tab = cat;
+			self.selected_insight = self.first_insight_in_category(&data, cat);
+			self.active_tab = WorkspaceTab::Disk;
+		} else {
+			self.active_tab = if data.earlier.is_some() {
+				WorkspaceTab::Explorer
+			} else {
+				WorkspaceTab::Disk
+			};
+			self.selected_insight = None;
+		}
+		self.modal = ModalKind::None;
+		self.context_menu = None;
+		self.phase = AppPhase::Ready;
+		self.data = Some(data);
+		self.refresh_basket_visuals();
+		self.expanded.clear();
+		self.offset = [0; 2];
+		if let Some(prop) = self.pending_proposals_path.take()
+			&& let Err(e) = self.load_mcp_proposals_file(&prop)
+		{
+			self.notice = e;
+		}
+		self.go(Id(0), None);
 	}
 
 	fn rebuild(&mut self) {
@@ -1887,19 +1920,186 @@ impl State {
 	}
 
 	fn launch_path(&mut self, p: PathBuf, bus: &EventLoopProxy<Answer>) {
-		let label = p.display().to_string();
-		let exclude_dot_dirs = self.exclude_dot_dirs;
+		if self.refresh.is_some() {
+			self.notice = i18n::msg(Msg::RefreshScanning).into();
+			return;
+		}
+		self.fresh = None;
 		self.last_scan = Some(p.clone());
-		let keep_record = self.keep_records && p.is_dir();
-		self.start(bus, label, move |m| {
-			let t = Arc::new(data::open_any_target(&p, m)?);
-			let data = Data::new_with_options(t.clone(), None, m, exclude_dot_dirs)?;
-			if keep_record && let Some(store) = RecordStore::for_user() {
-				// The result is shown right away. A failed record only means there is nothing to compare with later.
-				std::thread::spawn(move || store.keep(&t));
+		let file_table = if self.fast_drive_scan {
+			FileTableUse::AskForApproval
+		} else {
+			FileTableUse::Never
+		};
+		let label = p.display().to_string();
+		if p.is_dir() {
+			if self.data.as_ref().is_some_and(|d| same_root(&d.t.root_path, &label)) {
+				self.start_refresh(p, file_table, bus);
+				return;
 			}
-			Ok(Output::Tree(Arc::new(data)))
+			if let Some(record) = RecordStore::for_user().and_then(|s| s.list(&label).into_iter().next()) {
+				self.open_record(record, file_table, bus);
+				return;
+			}
+			if self.data.is_some() {
+				self.start_refresh(p, file_table, bus);
+				return;
+			}
+		}
+		self.scan_now(p, file_table, bus);
+	}
+
+	fn scan_now(&mut self, p: PathBuf, file_table: FileTableUse, bus: &EventLoopProxy<Answer>) {
+		let (exclude_dot_dirs, keep_record) = (self.exclude_dot_dirs, self.keep_records);
+		self.start(bus, p.display().to_string(), move |m| {
+			scan_target(&p, m, file_table, exclude_dot_dirs, keep_record).map(Output::Tree)
 		});
+	}
+
+	/// Shows the newest record of the last scan right away and scans again beside it.
+	fn open_last_record(&mut self, bus: &EventLoopProxy<Answer>) {
+		if let Some(record) = RecordStore::for_user().and_then(|s| s.latest()) {
+			// Nobody asked for this scan, so no approval dialog may appear.
+			self.open_record(record, FileTableUse::WhenAllowed, bus);
+		}
+	}
+
+	fn open_record(&mut self, record: Record, file_table: FileTableUse, bus: &EventLoopProxy<Answer>) {
+		let exclude_dot_dirs = self.exclude_dot_dirs;
+		self.refresh_next = Some(file_table);
+		self.start(bus, i18n::msg(Msg::GrowthLoading).to_owned(), move |m| {
+			let t = Arc::new(data::load(&record.path, m)?);
+			Ok(Output::Tree(Arc::new(Data::new_with_options(t, None, m, exclude_dot_dirs)?)))
+		});
+	}
+
+	fn start_refresh(&mut self, p: PathBuf, file_table: FileTableUse, bus: &EventLoopProxy<Answer>) {
+		self.modal = ModalKind::None;
+		self.editing = None;
+		self.input.blur();
+		let m = Arc::new(Meter::default());
+		self.refresh = Some(Job {
+			began: Instant::now(),
+			m: m.clone(),
+			label: p.display().to_string(),
+		});
+		let (exclude_dot_dirs, keep_record) = (self.exclude_dot_dirs, self.keep_records);
+		let tx = bus.clone();
+		std::thread::spawn(move || {
+			let result = scan_target(&p, &m, file_table, exclude_dot_dirs, keep_record);
+			let _ = tx.send_event(Ok(Output::Refreshed(result)));
+		});
+	}
+
+	/// Moves on with background scans whenever nothing the user is doing would be interrupted.
+	fn settle(&mut self, bus: &EventLoopProxy<Answer>) {
+		if self.job.is_some() {
+			return;
+		}
+		if let Some(file_table) = self.refresh_next.take() {
+			if let Some(d) = &self.data {
+				let root = PathBuf::from(&d.t.root_path);
+				self.start_refresh(root, file_table, bus);
+			} else if let Some(p) = self.last_scan.clone() {
+				// The record could not be read.
+				self.scan_now(p, file_table, bus);
+			}
+		}
+		if self.fresh.is_some() && !self.is_occupied() {
+			self.show_fresh(bus);
+		}
+	}
+
+	fn show_fresh(&mut self, bus: &EventLoopProxy<Answer>) {
+		if self.adopt_fresh() {
+			self.compare_with_record(0, bus);
+		}
+	}
+
+	fn is_occupied(&self) -> bool {
+		self.modal != ModalKind::None
+			|| self.context_menu.is_some()
+			|| self.editing.is_some()
+			|| self.press.is_some()
+			|| self.drag.is_some()
+			|| self.dragging_split
+			|| self.missing
+			|| !self.query.is_empty()
+			|| (self.data.as_ref().is_some_and(|d| d.earlier.is_some()) && !self.disc.shows_growth())
+	}
+
+	/// Replaces the open tree with the new scan and keeps the place, the selection and the basket.
+	/// Returns whether what grew was on show and has to be worked out again.
+	fn adopt_fresh(&mut self) -> bool {
+		let Some((new, secs)) = self.fresh.take() else {
+			return false;
+		};
+		let Some(old) = self.data.clone().filter(|d| same_root(&d.t.root_path, &new.t.root_path)) else {
+			self.open_tree(new, secs);
+			return false;
+		};
+		let moved = |n: Id| new.t.resolve_subpath(&old.path(n));
+		let nearest = |n: Id| {
+			let mut at = n;
+			while at.is_some() {
+				if let Some(found) = moved(at) {
+					return found;
+				}
+				at = old.t.parent[at.0 as usize];
+			}
+			Id(0)
+		};
+		let (tab, category, sort, desc) = (self.active_tab, self.insights_tab, self.sort, self.desc);
+		let place = nearest(self.root);
+		let selected = self.selected.and_then(moved);
+		let expanded: HashSet<Id> = self.expanded.iter().copied().filter_map(moved).collect();
+		let scopes: HashMap<Id, usize> = self
+			.insight_scope_choice
+			.iter()
+			.filter_map(|(&n, &choice)| Some((moved(n)?, choice)))
+			.collect();
+		let insight = self
+			.selected_insight
+			.and_then(|i| old.insights.get(i))
+			.and_then(|i| new.insights.iter().position(|o| o.rule_id == i.rule_id && o.path == i.path));
+		let growth = self.disc.shows_growth();
+		let disc_root = nearest(self.disc.root());
+		let disc_picked = self.disc.picked().and_then(moved);
+		let mut basket = CleanupBasket::new();
+		let mut dropped = 0_usize;
+		for item in self.basket.items().iter().chain(self.basket.mcp_proposals()) {
+			let kept = moved(item.node).is_some_and(|node| {
+				let candidate = StagedCandidate {
+					node,
+					reclaimable_bytes: new.t.allocated_bytes[node.0 as usize],
+					..item.clone()
+				};
+				// An adopted suggestion was accepted by the user already.
+				let adopted = !self.basket.mcp_proposals().contains(item);
+				basket.stage(&new.t, candidate).is_ok() && (!item.proposed_by_mcp || !adopted || basket.adopt_mcp_proposal(node))
+			});
+			dropped += usize::from(!kept);
+		}
+
+		self.open_tree(new.clone(), secs);
+		self.basket = basket;
+		self.insight_scope_choice = scopes;
+		self.active_tab = tab;
+		self.insights_tab = category;
+		self.selected_insight = insight.or_else(|| self.first_insight_in_category(&new, category));
+		(self.sort, self.desc) = (sort, desc);
+		self.expanded = expanded;
+		self.go(place, selected);
+		self.history.clear();
+		self.disc.open(disc_root);
+		if let Some(n) = disc_picked {
+			self.disc.pick(n);
+		}
+		self.refresh_basket_visuals();
+		if dropped > 0 {
+			self.notice = i18n::fmt(Msg::RefreshDroppedFmt, &[("n", &dropped.to_string())]);
+		}
+		growth && !self.records.is_empty()
 	}
 
 	fn compare_with_record(&mut self, index: usize, bus: &EventLoopProxy<Answer>) {
@@ -2077,14 +2277,26 @@ impl State {
 			ExportMarkdown, ExportScript, Find, Fold, Go, InsightsTab, JumpToNode, Lang, LaunchQuick, LaunchVolume, Load, Locate, Missing,
 			Open, OpenHistoryDetailLog, OpenSteam, OpenWindowsStorageSettings, PickInsightScope, Reset, RestoreHeld, RevealHeld,
 			RevealNodeOs, RevealOs, Row, Save, Scan, SelectHistory, SelectInsight, SetDeleteDefault, SetDeleteMethod, SetTheme,
-			SetVisualTier, ShowBasket, ShowCustody, ShowDisk, ShowHistory, ShowInsights, ShowLocations, ShowSettings, Sort, StageArchive,
-			StageArchiveInsight, Submit, Tile, Toggle, ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight, ToggleExcludeDotDirs,
-			ToggleKeepRecords, Track, Unpm, Unstage, Up, View,
+			SetVisualTier, ShowBasket, ShowCustody, ShowDisk, ShowFresh, ShowHistory, ShowInsights, ShowLocations, ShowSettings, Sort,
+			StageArchive, StageArchiveInsight, StopRefresh, Submit, Tile, Toggle, ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight,
+			ToggleExcludeDotDirs, ToggleFastDriveScan, ToggleKeepRecords, Track, Unpm, Unstage, Up, View,
 		};
 		self.notice.clear();
-		if self.job.is_some() && !matches!(a, Cancel | SetTheme(_) | SetVisualTier(_) | Lang) {
+		if self.job.is_some() && !matches!(a, Cancel | StopRefresh | SetTheme(_) | SetVisualTier(_) | Lang) {
 			self.notice = i18n::msg(Msg::JobBusyWait).into();
 			return;
+		}
+		let changes_disk = matches!(
+			a,
+			ConfirmExecClean | ConfirmEmptyRecycleBin | ConfirmCompactVhdx(_) | ConfirmRelease(_) | RestoreHeld(_)
+		);
+		if changes_disk {
+			if self.refresh.is_some() {
+				self.notice = i18n::msg(Msg::RefreshBusyWait).into();
+				return;
+			}
+			// It would describe the disk as it was before this change.
+			self.fresh = None;
 		}
 		if !matches!(a, CloseContextMenu) {
 			self.context_menu = None;
@@ -2152,6 +2364,10 @@ impl State {
 				}
 			}
 			CompareRecord(index) => self.compare_with_record(index, bus),
+			ToggleFastDriveScan => {
+				self.fast_drive_scan = !self.fast_drive_scan;
+				self.persist_settings();
+			}
 			ToggleKeepRecords => {
 				self.keep_records = !self.keep_records;
 				self.persist_settings();
@@ -2407,6 +2623,12 @@ impl State {
 				self.editing = None;
 			}
 			Submit => self.submit(bus),
+			StopRefresh => {
+				if let Some(j) = &self.refresh {
+					j.m.scan.cancelled.store(true, Relaxed);
+				}
+			}
+			ShowFresh => self.show_fresh(bus),
 			Cancel => {
 				if let Some(j) = &self.job {
 					j.m.scan.cancelled.store(true, Relaxed);
@@ -3215,6 +3437,19 @@ impl State {
 			}
 		}
 	}
+}
+
+fn scan_target(p: &Path, m: &Meter, file_table: FileTableUse, exclude_dot_dirs: bool, keep_record: bool) -> Result<Arc<Data>, String> {
+	let t = Arc::new(data::open_any_target(p, m, file_table)?);
+	let data = Data::new_with_options(t.clone(), None, m, exclude_dot_dirs)?;
+	if keep_record
+		&& p.is_dir()
+		&& let Some(store) = RecordStore::for_user()
+	{
+		// The result is shown right away. A failed record only means there is nothing to compare with later.
+		std::thread::spawn(move || store.keep(&t));
+	}
+	Ok(Arc::new(data))
 }
 
 fn current_unix_secs() -> i64 {

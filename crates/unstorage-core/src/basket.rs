@@ -1,7 +1,9 @@
 //! Two-stage Cleanup Staging Basket separating direct user selections from external MCP proposals,
 //! with ancestor-overlap deduplication and honest recovery timing breakdown.
 
-use crate::{ArenaTree, NodeFlags, NodeId};
+use crate::cargo_output::analyze_cargo_output;
+use crate::discovery::may_hold_user_files;
+use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId, ReclaimCategory};
 
 /// Planned non-destructive action inside the user's Cleanup Staging Basket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,10 +70,12 @@ impl CleanupBasket {
 	/// Stages a candidate if it is valid, readable, and outside protected system/VCS subtrees.
 	///
 	/// - Candidates with `proposed_by_mcp == false` enter the user's `adopted` basket directly.
-	/// - Candidates with `proposed_by_mcp == true` enter the separate `mcp_proposals` queue until adopted by the user.
+	/// - Candidates with `proposed_by_mcp == true` enter the separate `mcp_proposals` queue until adopted by the user,
+	///   and only when [`check_external_proposal`] finds proof that they can be rebuilt.
 	///
 	/// # Errors
-	/// Returns an error if `node` is out of bounds, marked `ACCESS_DENIED`, or inside a protected system/VCS tree.
+	/// Returns an error if `node` is out of bounds, marked `ACCESS_DENIED`, or inside a protected system/VCS tree,
+	/// or if an external proposal is not proven to be rebuildable.
 	pub fn stage(&mut self, tree: &ArenaTree, candidate: StagedCandidate) -> Result<(), &'static str> {
 		let idx = candidate.node.0 as usize;
 		if idx >= tree.len() {
@@ -89,6 +93,7 @@ impl CleanupBasket {
 		}
 
 		if candidate.proposed_by_mcp {
+			check_external_proposal(tree, candidate.node, &candidate.action)?;
 			if !self.mcp_proposals.iter().any(|existing| existing.node == candidate.node) {
 				self.mcp_proposals.push(candidate);
 			}
@@ -196,10 +201,154 @@ impl CleanupBasket {
 	}
 }
 
+/// Accepts an external proposal only when the scan proves that the item can be made again.
+///
+/// The proposer's reason is never taken as proof. Files a user could have placed, and anything not recognized,
+/// are refused, so that a mistaken client cannot put source code or documents in front of the user as cleanup.
+///
+/// # Errors
+/// Returns why the item cannot be proposed.
+pub fn check_external_proposal(tree: &ArenaTree, node: NodeId, action: &PlannedAction) -> Result<(), &'static str> {
+	let idx = node.0 as usize;
+	if idx >= tree.len() {
+		return Err("Candidate NodeId is out of bounds for this ArenaTree.");
+	}
+	match action {
+		PlannedAction::CompactVhdxSlack => {
+			return if tree.category[idx] == ReclaimCategory::VirtualDiskSlack {
+				Ok(())
+			} else {
+				Err("Refusing: only a virtual disk image can be compacted.")
+			};
+		}
+		PlannedAction::MoveToArchive { .. } => {
+			return Err("Refusing: moving user files is the user's own decision and cannot be proposed.");
+		}
+		PlannedAction::MoveToTrash => {}
+	}
+	if tree.is_virtual_guest_node(node) {
+		return Err("Refusing: files inside a virtual disk cannot be proposed.");
+	}
+	if tree.is_protected_or_inside_protected(node) {
+		return Err("Refusing to stage protected system or VCS (.git) node.");
+	}
+	if tree.flags[idx].contains(NodeFlags::ACCESS_DENIED) || tree.flags[idx].contains(NodeFlags::IS_MANAGED_APP_BOUNDARY) {
+		return Err("Refusing: unreadable, or managed by an installed application.");
+	}
+
+	let mut root = node;
+	while tree.category[root.0 as usize] != ReclaimCategory::RegenerableCache {
+		root = tree.parent[root.0 as usize];
+		if !root.is_some() {
+			return Err("Refusing: not proven to be rebuildable. Use `find_regenerable_caches` and propose its `proposable_paths`.");
+		}
+	}
+	if is_cargo_output(tree, root) {
+		let removable = analyze_cargo_output(tree, root).removable_nodes(root);
+		return if removable.iter().any(|&owned| tree.is_ancestor(owned, node, true)) {
+			Ok(())
+		} else {
+			Err("Refusing: this build directory also holds files that Cargo did not create. Propose its `proposable_paths` instead.")
+		};
+	}
+	if root != node {
+		return Err("Refusing: part of a cache cannot be proposed, because the rest would stop working.");
+	}
+	if may_hold_user_files(tree, node) {
+		return Err("Refusing: this directory may hold files that a user placed there.");
+	}
+	Ok(())
+}
+
+/// Paths of the cache at `root` that [`check_external_proposal`] accepts; empty when nothing in it is proven.
+#[must_use]
+pub fn proposable_nodes(tree: &ArenaTree, root: NodeId) -> Vec<NodeId> {
+	let nodes = if is_cargo_output(tree, root) {
+		analyze_cargo_output(tree, root).removable_nodes(root)
+	} else {
+		vec![root]
+	};
+	nodes
+		.into_iter()
+		.filter(|&node| check_external_proposal(tree, node, &PlannedAction::MoveToTrash).is_ok())
+		.collect()
+}
+
+fn is_cargo_output(tree: &ArenaTree, node: NodeId) -> bool {
+	matches!(
+		tree.evidence[node.0 as usize],
+		ClassificationEvidence::RustCargoTarget | ClassificationEvidence::CachedirTagBuildOutput
+	)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::NodeFlags;
+
+	fn stage_external(tree: &ArenaTree, node: NodeId, action: PlannedAction) -> Result<(), &'static str> {
+		CleanupBasket::new().stage(
+			tree,
+			StagedCandidate {
+				node,
+				action,
+				reclaimable_bytes: 1,
+				reason: "trust me, this is only a cache".to_owned(),
+				proposed_by_mcp: true,
+			},
+		)
+	}
+
+	#[test]
+	fn external_proposals_need_proof_that_the_item_can_be_rebuilt() {
+		let dir = NodeFlags::IS_DIR;
+		let mut tree = ArenaTree::with_capacity(32);
+		let mut add = |parent, name, flags| {
+			let bytes = if flags == NodeFlags::default() { 4096 } else { 0 };
+			tree.add_node(parent, name, bytes, bytes, 1, flags)
+		};
+		let projects = add(NodeId::NONE, "C:/workspace", dir);
+		let app = add(projects, "app", dir);
+		let manifest = add(app, "Cargo.toml", NodeFlags::default());
+		let src = add(app, "src", dir);
+		add(src, "main.rs", NodeFlags::default());
+		let private = add(app, ".local", dir);
+		add(private, "notes.md", NodeFlags::default());
+		let target = add(app, "target", dir);
+		let debug = add(target, "debug", dir);
+		for part in [".fingerprint", "deps", "incremental"] {
+			let part = add(debug, part, dir);
+			add(part, "x", NodeFlags::default());
+		}
+		add(debug, ".cargo-lock", NodeFlags::default());
+		let shots = add(target, "screenshots", dir);
+		add(shots, "keep.png", NodeFlags::default());
+		let web = add(projects, "web", dir);
+		add(web, "package.json", NodeFlags::default());
+		let modules = add(web, "node_modules", dir);
+		let package = add(modules, "left-pad", dir);
+		add(package, "index.js", NodeFlags::default());
+		tree.rollup_subtree_sizes();
+		tree.refine_semantic_categories(1, crate::ColdDataPolicy::default());
+
+		for refused in [projects, app, manifest, src, private, target, shots, web, package] {
+			assert!(
+				stage_external(&tree, refused, PlannedAction::MoveToTrash).is_err(),
+				"{}",
+				tree.node_path(refused)
+			);
+		}
+		for accepted in [debug, modules] {
+			assert_eq!(stage_external(&tree, accepted, PlannedAction::MoveToTrash), Ok(()));
+		}
+		assert_eq!(proposable_nodes(&tree, target), [debug]);
+		assert_eq!(proposable_nodes(&tree, modules), [modules]);
+		assert!(stage_external(&tree, src, PlannedAction::CompactVhdxSlack).is_err());
+		let archive = PlannedAction::MoveToArchive {
+			destination_root: "D:/elsewhere".to_owned(),
+		};
+		assert!(stage_external(&tree, modules, archive).is_err());
+	}
 
 	#[test]
 	fn deduplicates_nested_parent_and_child_in_recovery_breakdown() {

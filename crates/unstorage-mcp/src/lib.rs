@@ -86,7 +86,7 @@ pub const MCP_TOOLS: &[McpToolSpec] = &[
 	McpToolSpec {
 		name: "propose_cleanup_basket",
 		safety: McpSafetyClass::StageProposalOnly,
-		summary: "Stage reasoned candidates into the human-reviewed UNUIT Cleanup Basket (never executes deletion or modification).",
+		summary: "Propose caches proven to be rebuildable (`proposable_paths` of find_regenerable_caches) for human review. Source code, documents, and anything unproven are refused. Never deletes or modifies files.",
 	},
 ];
 

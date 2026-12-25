@@ -26,6 +26,8 @@ pub(super) struct AppSettings {
 	pub prefer_direct_delete: bool,
 	pub exclude_dot_dirs: bool,
 	pub keep_records: bool,
+	/// Ask for administrator approval to read whole NTFS drives from their file table.
+	pub fast_drive_scan: bool,
 	pub split_ratio: f32,
 	pub win_width: Option<f32>,
 	pub win_height: Option<f32>,
@@ -46,6 +48,7 @@ impl Default for AppSettings {
 			prefer_direct_delete: false,
 			exclude_dot_dirs: true,
 			keep_records: true,
+			fast_drive_scan: true,
 			split_ratio: 0.255,
 			win_width: None,
 			win_height: None,
@@ -161,6 +164,9 @@ pub(super) fn load_settings_from(path: &Path) -> AppSettings {
 			s.prefer_direct_delete = v;
 		}
 	}
+	if let Some(v) = val.get("fast_drive_scan").and_then(Value::as_bool) {
+		s.fast_drive_scan = v;
+	}
 	if let Some(v) = val.get("keep_records").and_then(Value::as_bool) {
 		s.keep_records = v;
 	}
@@ -213,6 +219,7 @@ pub(super) fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<()
 	map.insert("removal_defaults".to_owned(), Value::from(REMOVAL_DEFAULTS_REVISION));
 	map.insert("auto_compact_vhdx".to_owned(), Value::from(settings.auto_compact_vhdx));
 	map.insert("prefer_direct_delete".to_owned(), Value::from(settings.prefer_direct_delete));
+	map.insert("fast_drive_scan".to_owned(), Value::from(settings.fast_drive_scan));
 	map.insert("keep_records".to_owned(), Value::from(settings.keep_records));
 	map.insert("exclude_dot_dirs".to_owned(), Value::from(settings.exclude_dot_dirs));
 	map.insert(

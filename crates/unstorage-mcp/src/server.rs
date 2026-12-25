@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use unstorage_core::{
 	ArenaTree, ClassificationEvidence, CleanupBasket, DiffKind, DiffOptions, DiscoveryOptions, EcosystemOptions, NodeFlags, NodeId,
 	PlannedAction, ReclaimCategory, analyze_ecosystems, analyze_rust_target_trim, diff_trees, discover_insights, format_bytes,
-	load_unsnap_from_file,
+	load_unsnap_from_file, proposable_nodes,
 };
 use unstorage_scan::{
 	ScanOptions, SteamPlayState, VhdxInspectionMode, VolumeBackingKind, discover_steam_games, discover_system_storage_report,
@@ -444,6 +444,7 @@ impl McpServer {
 					"days_since_modified": age_days,
 					"evidence_kind": format!("{ev:?}"),
 					"evidence_explanation": ev.explanation(),
+					"proposable_paths": proposable_nodes(tree, id).into_iter().map(|n| tree.node_path(n)).collect::<Vec<_>>(),
 					"rust_surgical_trim": surgical,
 				})
 			})
@@ -696,14 +697,6 @@ impl McpServer {
 			let action = match entry.get("action").and_then(Value::as_str).unwrap_or("move_to_trash") {
 				"move_to_trash" | "trash" => PlannedAction::MoveToTrash,
 				"compact_vhdx_slack" | "compact_vhdx" => PlannedAction::CompactVhdxSlack,
-				"move_to_archive" | "archive" => {
-					let dst = entry
-						.get("archive_destination")
-						.and_then(Value::as_str)
-						.unwrap_or("ExternalArchive")
-						.to_owned();
-					PlannedAction::MoveToArchive { destination_root: dst }
-				}
 				other => {
 					rejected_results.push(json!({ "path": path_str, "error": format!("unsupported non-destructive action `{other}`") }));
 					continue;
@@ -1000,8 +993,7 @@ fn build_tool_schemas() -> Vec<Value> {
 								"required": ["path", "reason"],
 								"properties": {
 									"path": { "type": "string" },
-									"action": { "type": "string", "enum": ["move_to_trash", "move_to_archive", "compact_vhdx_slack"] },
-									"archive_destination": { "type": "string" },
+									"action": { "type": "string", "enum": ["move_to_trash", "compact_vhdx_slack"] },
 									"reason": { "type": "string" }
 								}
 							}
@@ -1243,8 +1235,23 @@ mod tests {
 		tree.add_node(proj, "Cargo.toml", 512, 4096, now, NodeFlags::default());
 		let target = tree.add_node(proj, "target", 0, 0, now, NodeFlags::IS_DIR);
 		let debug = tree.add_node(target, "debug", 0, 0, now - 20 * 86_400, NodeFlags::IS_DIR);
+		for part in [".fingerprint", ".cargo-lock"] {
+			tree.add_node(
+				debug,
+				part,
+				64,
+				64,
+				now - 20 * 86_400,
+				if part == ".cargo-lock" {
+					NodeFlags::default()
+				} else {
+					NodeFlags::IS_DIR
+				},
+			);
+		}
+		let deps = tree.add_node(debug, "deps", 0, 0, now - 20 * 86_400, NodeFlags::IS_DIR);
 		tree.add_node(
-			debug,
+			deps,
 			"libdemo.rlib",
 			90_000_000,
 			90_001_408,
@@ -1327,6 +1334,8 @@ mod tests {
 					"arguments": {
 						"candidates": [
 							{ "path": "C:/workspace/demo/repo/.git", "action": "move_to_trash", "reason": "bad proposal" },
+							{ "path": "C:/workspace/demo/repo", "reason": "whole project" },
+							{ "path": "C:/workspace/demo", "reason": "everything" },
 							{ "path": "C:/workspace/demo/repo/target", "action": "move_to_trash", "reason": "dormant Rust build cache" }
 						]
 					}
@@ -1336,7 +1345,7 @@ mod tests {
 		let structured = &stage_resp["result"]["structuredContent"];
 		assert_eq!(structured["executed_destructive_operation"], Value::Bool(false));
 		assert_eq!(structured["newly_staged"].as_array().unwrap().len(), 1);
-		assert_eq!(structured["rejected"].as_array().unwrap().len(), 1);
+		assert_eq!(structured["rejected"].as_array().unwrap().len(), 3);
 		assert_eq!(server.total_pending_mcp_proposals(), 1);
 	}
 }

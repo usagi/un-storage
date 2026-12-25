@@ -612,7 +612,34 @@ fn draw_brand_icon(c: &mut Canvas<'_>, r: Bounds, theme: usize, tier: u8, p: Pal
 	let _ = c.blit_rgba(APP_ICON_64_RGBA, 64, 64, r, 255);
 }
 
+/// Width of the background scan's part of the status strip.
+const REFRESH_W: f32 = 420.;
+
 impl State {
+	/// The scan running beside the open view, or its result waiting to be shown.
+	fn draw_refresh_status(&mut self, c: &mut Canvas<'_>, w: f32, y: f32, p: Palette) {
+		let r = area(w - REFRESH_W - 12., y, REFRESH_W, 24.);
+		let (line, act, label, color) = if let Some(job) = &self.refresh {
+			let scan = &job.m.scan;
+			let line = if scan.stage() == unstorage_scan::ScanStage::WaitingForApproval {
+				i18n::msg(Msg::ScanWaitingApproval).to_owned()
+			} else if job.m.phase.load(Relaxed) == 0 && !scan.assembling.load(Relaxed) {
+				let n = super::disc::grouped(scan.entries.load(Relaxed));
+				i18n::fmt(Msg::RefreshProgressFmt, &[("root", &job.label), ("n", &n)])
+			} else {
+				i18n::msg(Msg::RefreshFinishing).to_owned()
+			};
+			(line, Action::StopRefresh, Msg::RefreshStop, p.blue)
+		} else if self.fresh.is_some() && self.job.is_none() {
+			(i18n::msg(Msg::RefreshReady).to_owned(), Action::ShowFresh, Msg::RefreshShow, p.mint)
+		} else {
+			return;
+		};
+		let button = if matches!(act, Action::ShowFresh) { 150. } else { 64. };
+		text(c, r.x, y + 2., r.w - button - 12., 12., color, line, 1.);
+		draw_quiet_button(self, c, area(r.right() - button, y, button, 24.), act, i18n::msg(label), false, p);
+	}
+
 	pub(super) fn draw(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, dpi: f32) {
 		use Action::{
 			AskCompactVhdx, AskEmptyRecycleBin, Back, Cancel, ClearBasket, Close, Compare, Copy, CopyVhdxCompactCmd, CopyWslInspectCmd,
@@ -892,7 +919,12 @@ impl State {
 			c,
 			18.,
 			status_y + 2.,
-			w - 36.,
+			w - 36.
+				- if self.refresh.is_some() || self.fresh.is_some() {
+					REFRESH_W
+				} else {
+					0.
+				},
 			12.,
 			if self.notice.is_empty() { p.dim } else { p.accent },
 			status_msg,
@@ -1801,6 +1833,9 @@ impl State {
 				}
 			}
 		}
+
+		// After the tabs, because each of them starts by discarding what can be clicked below the top bar.
+		self.draw_refresh_status(c, w, status_y, p);
 
 		// ── Floating Right-Click Context Menu ──
 		if self.context_menu.is_some() && !executing_cleanup && self.modal == ModalKind::None {

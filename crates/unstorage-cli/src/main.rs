@@ -17,7 +17,7 @@ use unstorage_core::{
 use unstorage_gui::{arrange_observatory, category_badge_label};
 use unstorage_mcp::{MCP_TOOLS, McpServer, McpServerConfig};
 use unstorage_scan::{
-	CustodyStore, PreflightOptions, ScanOptions, SteamPlayState, VhdxInspectionMode, VolumeBackingKind, discover_steam_games,
+	CustodyStore, FileTableUse, PreflightOptions, ScanOptions, SteamPlayState, VhdxInspectionMode, VolumeBackingKind, discover_steam_games,
 	discover_system_storage_report, discover_wsl_vhdx_files, inspect_vhdx, preflight_cleanup_basket, scan_directory_with_options,
 };
 
@@ -63,6 +63,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		Some("--survey" | "--overview" | "--candidates" | "--proposals") => {
 			unstorage_gui::observatory::run_from_args(env::args_os().skip(1))?;
 		}
+		#[cfg(windows)]
+		Some(unstorage_scan::FILE_TABLE_COMMAND) => unstorage_scan::serve_file_table(&args[1..])?,
 		Some("scan") => cmd_scan(&args[1..])?,
 		Some("volumes") => cmd_volumes(),
 		Some("vhdx") => cmd_vhdx(&args[1..])?,
@@ -93,6 +95,7 @@ fn cmd_scan(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 	let mut threads = 0_usize;
 	let mut top_k = 10_usize;
 	let mut expand_vhdx = false;
+	let mut file_table = FileTableUse::default();
 
 	let mut idx = 0;
 	while idx < args.len() {
@@ -101,6 +104,8 @@ fn cmd_scan(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 				idx += 1;
 				save_path = Some(args.get(idx).ok_or("missing value for --save")?);
 			}
+			"--fast" => file_table = FileTableUse::AskForApproval,
+			"--no-fast" => file_table = FileTableUse::Never,
 			"--threads" | "-j" => {
 				idx += 1;
 				threads = args.get(idx).ok_or("missing value for --threads")?.parse()?;
@@ -119,9 +124,13 @@ fn cmd_scan(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 	let opts = ScanOptions {
 		threads,
 		expand_vhdx,
+		file_table,
 		..ScanOptions::default()
 	};
 	let report = scan_directory_with_options(Path::new(target), &opts)?;
+	if let Some(reason) = &report.file_table_error {
+		eprintln!("Walked the directories instead of reading the file table: {reason}");
+	}
 	println!(
 		"U.N. Storage scan complete in {} ms: {} nodes ({} dirs, {} unique segments, {} unreadable)",
 		report.elapsed_ms,
@@ -995,7 +1004,7 @@ fn print_usage() {
 	println!("U.N. Storage {} (USAGI.NETWORK)", env!("CARGO_PKG_VERSION"));
 	println!("Usage:");
 	println!("  unstorage [gui] [in.unsnap|path] [earlier.unsnap] [--proposals file.json]");
-	println!("  unstorage scan [path] [--threads N] [--expand-vhdx] [--save out.unsnap] [--top K]");
+	println!("  unstorage scan [path] [--fast] [--threads N] [--expand-vhdx] [--save out.unsnap] [--top K]");
 	println!("  unstorage volumes       Inspect deduplicated physical drives, cloud/virtual mounts, and .vhdx disks");
 	println!("  unstorage vhdx [path|--auto] [--distro name] [--save out.unsnap] [--top K]");
 	println!("  unstorage inspect <in.unsnap> [--top K]");

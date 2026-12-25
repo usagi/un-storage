@@ -44,6 +44,8 @@ fn clean_human_title(active_cat: usize, raw: &str) -> String {
 	s.to_owned()
 }
 
+const MCP_ROW_H: f32 = 42.;
+
 fn clean_human_subtitle(raw: &str) -> &str {
 	let s = raw.trim();
 	for prefix in [
@@ -1559,36 +1561,60 @@ impl State {
 		let mcp_list: Vec<_> = self.basket.mcp_proposals().to_vec();
 		if !mcp_list.is_empty() {
 			let mcp_bytes: u64 = mcp_list.iter().map(|i| i.reclaimable_bytes).sum();
-			let banner = area(panel.x + 14., cur_y, panel.w - 28., 34.);
+			let Some(d) = self.data.clone() else {
+				return;
+			};
+			let room = panel.bottom() - 54. - cur_y - 26. - if plan.items.is_empty() { 78. } else { 56. };
+			let rows = ((room / MCP_ROW_H).floor().max(1.) as usize).min(mcp_list.len());
+			let hidden = mcp_list.len() - rows;
+			let banner = area(panel.x + 14., cur_y, panel.w - 28., 26. + rows as f32 * MCP_ROW_H);
 			c.rect(banner, 6., p.sel, 0.);
-			let b_txt = i18n::fmt(
+			let mut head = i18n::fmt(
 				Msg::ConfirmMcpBannerFmt,
 				&[("n", &mcp_list.len().to_string()), ("bytes", &size(mcp_bytes))],
 			);
-			text(c, banner.x + 12., banner.y + 7., banner.w - 196., 11.5, p.accent, b_txt, 0.);
-			if self.job.is_none()
-				&& let Some(first_mcp) = mcp_list.first()
-			{
-				draw_button(
-					self,
-					c,
-					area(banner.right() - 180., banner.y + 3., 84., 28.),
-					Action::AdoptMcp(first_mcp.node),
-					i18n::msg(Msg::D2Adopt),
-					true,
-					p,
-				);
-				draw_button(
-					self,
-					c,
-					area(banner.right() - 90., banner.y + 3., 82., 28.),
-					Action::DismissMcp(first_mcp.node),
-					i18n::msg(Msg::D2Dismiss),
-					false,
-					p,
-				);
+			if hidden > 0 {
+				head = format!("{head}  {}", i18n::fmt(Msg::McpMoreFmt, &[("n", &hidden.to_string())]));
 			}
-			cur_y += 40.;
+			text(c, banner.x + 12., banner.y + 5., banner.w - 24., 11.5, p.accent, head, 0.);
+			for (slot, item) in mcp_list.iter().take(rows).enumerate() {
+				let y = banner.y + 26. + slot as f32 * MCP_ROW_H;
+				c.rect(area(banner.x + 8., y, banner.w - 16., 1.), 0., p.edge, 0.);
+				text(c, banner.x + 8., y + 5., 84., 12.5, p.accent, size(item.reclaimable_bytes), 1.);
+				let avail = (banner.w - 290.).max(120.);
+				let path = fit_path_middle(c, &d.path(item.node), 12., avail);
+				text(c, banner.x + 100., y + 4., avail, 12., p.ink, path, 0.);
+				// What the scan found comes first: the tool's own words are only a claim.
+				let said: String = item
+					.reason
+					.chars()
+					.map(|ch| if ch.is_control() { ' ' } else { ch })
+					.take(160)
+					.collect();
+				let why = format!(
+					"{}   {}",
+					super::draw::evidence_text(d.t.evidence[item.node.0 as usize]),
+					i18n::fmt(Msg::McpReasonFmt, &[("reason", &said)])
+				);
+				text(c, banner.x + 100., y + 22., avail, 10.5, p.dim, why, 0.);
+				if self.job.is_none() {
+					for (x, act, label, strong) in [
+						(180., Action::AdoptMcp(item.node), Msg::D2Adopt, false),
+						(90., Action::DismissMcp(item.node), Msg::D2Dismiss, false),
+					] {
+						draw_button(
+							self,
+							c,
+							area(banner.right() - x, y + 7., 82., 28.),
+							act,
+							i18n::msg(label),
+							strong,
+							p,
+						);
+					}
+				}
+			}
+			cur_y = banner.bottom() + 6.;
 		}
 
 		// ── Flat Hairline-Separated Staged Items ──
@@ -1739,7 +1765,18 @@ impl State {
 					p,
 				);
 			}
-			if ready_count > 0 {
+			if ready_count > 0 && self.refresh.is_some() {
+				text(
+					c,
+					panel.right() - 464.,
+					bottom_bar_y + 16.,
+					450.,
+					12.,
+					p.dim,
+					i18n::msg(Msg::RefreshBusyWait),
+					1.,
+				);
+			} else if ready_count > 0 {
 				let exec_msg = if direct_delete {
 					Msg::BtnDeleteNowFmt
 				} else {
@@ -2315,6 +2352,26 @@ impl State {
 		y += 31.;
 		c.rect(area(col_x, y, col_w, 1.), 0., p.edge, 0.);
 		y += 10.;
+
+		// Whole-drive scans from the file table
+		if cfg!(windows) {
+			text(c, col_x, y, col_w, 13., p.ink, i18n::msg(Msg::SetFastHeading), 0.);
+			y += 21.;
+			draw_checkbox(
+				self,
+				c,
+				area(col_x, y, col_w, 24.),
+				area(col_x + 2., y + 3., 18., 18.),
+				Action::ToggleFastDriveScan,
+				self.fast_drive_scan,
+				false,
+				p,
+			);
+			text(c, col_x + 30., y + 3., col_w - 32., 12., p.ink, i18n::msg(Msg::SetFastLabel), 0.);
+			y += 31.;
+			c.rect(area(col_x, y, col_w, 1.), 0., p.edge, 0.);
+			y += 10.;
+		}
 
 		// WSL Auto-Shrink
 		text(c, col_x, y, col_w, 13., p.ink, i18n::msg(Msg::SetWslHeading), 0.);

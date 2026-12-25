@@ -63,6 +63,16 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 </details>
 
 <details>
+<summary>Scan Speed, and Working While a Scan Runs</summary>
+
+- The app opens with the last record right away and scans again in the background. You can look around, search, and fill the Basket meanwhile. The new result takes over without losing your place or the Basket. Only carrying out a cleanup waits until the scan ends.
+- When you choose a whole NTFS drive to scan, Windows asks for administrator approval. With it, the app reads the drive's file table (the list of file names and sizes) in one go instead of opening every folder. It only reads and never writes.
+- Declining is fine: the scan then opens folders one by one and takes longer. The automatic scan at startup never asks.
+- To stop being asked, clear **Read NTFS drives quickly** under **Settings**. On the command line, use `unstorage scan C:\ --fast`.
+
+</details>
+
+<details>
 <summary>What Grew (Compare with Earlier Scans)</summary>
 
 - Every scan of a drive or folder keeps a record of names and sizes. File contents are never read.
@@ -112,6 +122,7 @@ unstorage export after.unsnap --format markdown
 
 - Only read-only inspection queries and two-stage basket proposal staging (`mcp_proposals`) are available.
 - Filenames inside sensitive directories (`.ssh`, `.gnupg`, `.aws`, `.kube`, etc.) are automatically redacted.
-- Staged proposals are never executed unless explicitly reviewed and adopted inside **3. Basket**.
+- Only caches and build output that the scan proves can be made again may be proposed. Source code, documents, whole projects, and anything unrecognized are refused, whatever reason the client gives.
+- Each proposal is shown with its location and why it was recognized. Staged proposals are never executed unless explicitly reviewed and adopted inside **3. Basket**.
 
 </details>

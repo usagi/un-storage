@@ -2,7 +2,6 @@
 //! cleanup classifier, two-stage human/MCP staging basket, `.unsnap` snapshot codec,
 //! instant time-diff engine, and streaming exporters for **U.N. Storage**.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 
 pub mod basket;
@@ -14,7 +13,7 @@ pub mod export;
 pub mod plan;
 pub mod snapshot;
 
-pub use basket::{CleanupBasket, PlannedAction, RecoveryBreakdown, StagedCandidate};
+pub use basket::{CleanupBasket, PlannedAction, RecoveryBreakdown, StagedCandidate, check_external_proposal, proposable_nodes};
 pub use cargo_output::{CargoOutput, CargoProfile, analyze_cargo_output};
 pub use diff::{DiffEntry, DiffKind, DiffOptions, SnapshotDiff, diff_trees};
 pub use discovery::{
@@ -53,12 +52,47 @@ impl NodeId {
 	}
 }
 
+/// Multiplies eight bytes at a time and mixes the high half back in. File names are not chosen to collide with it, and
+/// a bad case costs time only.
+#[allow(clippy::cast_possible_truncation)]
+fn hash_segment(segment: &str) -> usize {
+	const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+	let (words, rest) = segment.as_bytes().as_chunks::<8>();
+	let mut tail = [0; 8];
+	tail[..rest.len()].copy_from_slice(rest);
+	let mix = |h: u64, word: [u8; 8]| {
+		let h = (h ^ u64::from_le_bytes(word)).wrapping_mul(MULTIPLIER);
+		h ^ (h >> 32)
+	};
+	mix(words.iter().copied().fold(segment.len() as u64, mix), tail) as usize
+}
+
+/// What a name alone says about a directory or file called that. Names repeat, so this is worked out once per symbol.
+#[derive(Debug, Clone, Copy)]
+pub struct NameKind {
+	dir: (ReclaimCategory, ClassificationEvidence),
+	file: (ReclaimCategory, ClassificationEvidence),
+	sensitive_dir: bool,
+}
+
+impl NameKind {
+	#[must_use]
+	pub fn of(name: &str) -> Self {
+		Self {
+			dir: classify_segment_with_evidence(name, true),
+			file: classify_segment_with_evidence(name, false),
+			sensitive_dir: is_sensitive_directory_name(name),
+		}
+	}
+}
+
 /// Contiguous UTF-8 path-segment interner eliminating duplicate directory/file name allocations.
 #[derive(Debug, Default, Clone)]
 pub struct SegmentPool {
 	blob: String,
 	spans: Vec<(u32, u32)>,
-	lookup: HashMap<String, SymbolId>,
+	/// Open-addressing table of symbol numbers plus one; its length is a power of two and at most half of it is used.
+	table: Vec<u32>,
 }
 
 impl SegmentPool {
@@ -72,7 +106,7 @@ impl SegmentPool {
 		Self {
 			blob: String::with_capacity(blob_bytes),
 			spans: Vec::with_capacity(symbols),
-			lookup: HashMap::with_capacity(symbols),
+			table: vec![0; (symbols * 2).next_power_of_two()],
 		}
 	}
 
@@ -81,22 +115,56 @@ impl SegmentPool {
 	/// # Panics
 	/// Panics if total interned string bytes or symbol count exceed `u32::MAX`.
 	pub fn intern(&mut self, segment: &str) -> SymbolId {
-		if let Some(&id) = self.lookup.get(segment) {
-			return id;
+		if (self.spans.len() + 1) * 2 > self.table.len() {
+			self.grow();
 		}
+		let slot = match self.find(segment) {
+			Ok(id) => return id,
+			Err(slot) => slot,
+		};
 		let start = u32::try_from(self.blob.len()).expect("segment pool exceeded 4 GiB");
 		self.blob.push_str(segment);
 		let end = u32::try_from(self.blob.len()).expect("segment pool exceeded 4 GiB");
 		let id = SymbolId(u32::try_from(self.spans.len()).expect("symbol count exceeded u32::MAX"));
 		self.spans.push((start, end));
-		self.lookup.insert(segment.to_owned(), id);
+		self.table[slot] = id.0 + 1;
 		id
 	}
 
 	/// Looks up an already-interned symbol without mutating the pool ($O(1)$).
 	#[must_use]
 	pub fn lookup_symbol(&self, segment: &str) -> Option<SymbolId> {
-		self.lookup.get(segment).copied()
+		if self.table.is_empty() {
+			return None;
+		}
+		self.find(segment).ok()
+	}
+
+	/// The symbol of `segment`, or the free slot where it belongs.
+	fn find(&self, segment: &str) -> Result<SymbolId, usize> {
+		let mask = self.table.len() - 1;
+		let mut slot = hash_segment(segment) & mask;
+		while let Some(number) = self.table[slot].checked_sub(1) {
+			let id = SymbolId(number);
+			if self.resolve(id) == Some(segment) {
+				return Ok(id);
+			}
+			slot = (slot + 1) & mask;
+		}
+		Err(slot)
+	}
+
+	fn grow(&mut self) {
+		let mask = (self.table.len() * 2).max(64) - 1;
+		let mut table = vec![0; mask + 1];
+		for (id, segment) in self.iter() {
+			let mut slot = hash_segment(segment) & mask;
+			while table[slot] != 0 {
+				slot = (slot + 1) & mask;
+			}
+			table[slot] = id.0 + 1;
+		}
+		self.table = table;
 	}
 
 	#[must_use]
@@ -490,6 +558,39 @@ macro_rules! bitflags_lite {
 }
 use bitflags_lite;
 
+/// Names the classification pass looks for by spelling, worked out once per symbol instead of once per node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameMark {
+	None,
+	DotCargo,
+	/// Held items keep their build markers but must not be offered again.
+	DotTargetOrCustody,
+	DotLocal,
+	OtherDot,
+	Uproject,
+}
+
+impl NameMark {
+	fn of(name: &str) -> Self {
+		if name == CUSTODY_DIR_NAME || name.eq_ignore_ascii_case(".target") {
+			Self::DotTargetOrCustody
+		} else if name.eq_ignore_ascii_case(".cargo") {
+			Self::DotCargo
+		} else if name == ".local" {
+			Self::DotLocal
+		} else if std::path::Path::new(name)
+			.extension()
+			.is_some_and(|ext| ext.eq_ignore_ascii_case("uproject"))
+		{
+			Self::Uproject
+		} else if name.starts_with('.') {
+			Self::OtherDot
+		} else {
+			Self::None
+		}
+	}
+}
+
 /// Structure-of-Arrays (`SoA`) arena tree designed for 10M+ filesystem & `.vhdx` nodes.
 #[derive(Debug, Default, Clone)]
 pub struct ArenaTree {
@@ -572,6 +673,26 @@ impl ArenaTree {
 		logical_bytes: u64,
 		allocated_bytes: u64,
 		mtime_unix_secs: i64,
+		flags: NodeFlags,
+	) -> NodeId {
+		let sym = self.segments.intern(segment_name);
+		let kind = NameKind::of(segment_name);
+		self.add_symbol(parent, sym, kind, logical_bytes, allocated_bytes, mtime_unix_secs, flags)
+	}
+
+	/// Like [`Self::add_node`] for a name already in [`Self::segments`], with its [`NameKind`].
+	///
+	/// # Panics
+	/// Panics under the same conditions as [`Self::add_node`].
+	#[allow(clippy::too_many_arguments)]
+	pub fn add_symbol(
+		&mut self,
+		parent: NodeId,
+		sym: SymbolId,
+		kind: NameKind,
+		logical_bytes: u64,
+		allocated_bytes: u64,
+		mtime_unix_secs: i64,
 		mut flags: NodeFlags,
 	) -> NodeId {
 		let current_len = self.parent.len();
@@ -579,12 +700,11 @@ impl ArenaTree {
 		if parent.is_some() {
 			assert!((parent.0 as usize) < current_len, "parent NodeId must precede child NodeId");
 		}
-		let sym = self.segments.intern(segment_name);
 		let is_dir = flags.contains(NodeFlags::IS_DIR);
-		if is_dir && is_sensitive_directory_name(segment_name) {
+		if is_dir && kind.sensitive_dir {
 			flags = flags.union(NodeFlags::IS_SENSITIVE_DIR);
 		}
-		let (mut cat, mut ev) = classify_segment_with_evidence(segment_name, is_dir);
+		let (mut cat, mut ev) = if is_dir { kind.dir } else { kind.file };
 		if ev == ClassificationEvidence::ProtectedOperatingSystem {
 			let at_fs_root = parent == NodeId(0) || (parent.is_some() && self.node_name(parent) == "[rootfs]");
 			if !at_fs_root {
@@ -827,6 +947,7 @@ impl ArenaTree {
 		let sym_share = self.segments.lookup_symbol("share");
 
 		let node_count = self.parent.len();
+		let marks: Vec<NameMark> = self.segments.iter().map(|(_, name)| NameMark::of(name)).collect();
 		let mut in_dot_cargo = vec![false; node_count];
 		let mut in_dot_target = vec![false; node_count];
 		let mut in_project_local = vec![false; node_count];
@@ -855,16 +976,11 @@ impl ArenaTree {
 			}
 
 			let is_dir = self.flags[idx].contains(NodeFlags::IS_DIR);
-			let (is_dot_cargo_dir, is_dot_target_dir, is_dot_local_dir, starts_with_dot) = {
-				let seg_name = self.segments.resolve(self.name[idx]).unwrap_or("");
-				(
-					is_dir && seg_name.eq_ignore_ascii_case(".cargo"),
-					// Held items keep their build markers but must not be offered again.
-					is_dir && (seg_name.eq_ignore_ascii_case(".target") || seg_name == CUSTODY_DIR_NAME),
-					is_dir && seg_name == ".local",
-					seg_name.starts_with('.'),
-				)
-			};
+			let mark = marks[self.name[idx].0 as usize];
+			let is_dot_cargo_dir = is_dir && mark == NameMark::DotCargo;
+			let is_dot_target_dir = is_dir && mark == NameMark::DotTargetOrCustody;
+			let is_dot_local_dir = is_dir && mark == NameMark::DotLocal;
+			let starts_with_dot = !matches!(mark, NameMark::None | NameMark::Uproject);
 			if is_dot_cargo_dir {
 				in_dot_cargo[idx] = true;
 			}
@@ -939,13 +1055,7 @@ impl ArenaTree {
 				has_conda_meta |= c_is_dir && c_sym.is_some() && c_sym == sym_conda_meta;
 				has_assets |= c_is_dir && c_sym.is_some() && c_sym == sym_assets;
 				has_proj_settings |= c_is_dir && c_sym.is_some() && c_sym == sym_proj_settings;
-				if !c_is_dir && !has_uproject {
-					has_uproject = self.segments.resolve(self.name[c_idx]).is_some_and(|n| {
-						std::path::Path::new(n)
-							.extension()
-							.is_some_and(|ext| ext.eq_ignore_ascii_case("uproject"))
-					});
-				}
+				has_uproject |= !c_is_dir && marks[self.name[c_idx].0 as usize] == NameMark::Uproject;
 			}
 
 			if self.category[idx] == ReclaimCategory::RegularContent && idx > 0 {
