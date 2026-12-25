@@ -1,0 +1,81 @@
+# U.N. Storage
+
+[English](README.md) | **日本語** · [取扱説明書 (JA)](docs/manual.ja.md) · [User Manual (EN)](docs/manual.en.md)
+
+何がディスクを埋めているかを見て、前回から増えた物を知り、7 日間は取り消せる形で片付ける。Windows と GNU/Linux のデスクトップアプリ兼コマンドラインツールです。Safe Rust と [UNUIT](https://github.com/usagi/un-uit) で作っています。
+
+![円盤の画面。金色が空き、輪が使っている物、緑の縁が片付けられる物](assets/screenshots/disk-annular.png)
+
+## はじめかた
+
+- **Windows 10 / 11（x86_64）**: [Releases](https://github.com/usagi/un-storage/releases) から Windows 用の ZIP を取得し、展開して `unstorage.exe` を起動します。ほかに入れる物はありません。更新は同梱の UNPackageManager が受け持ちます。
+- **ソースから（Windows / GNU/Linux）**:
+
+```sh
+cargo run --release -p unstorage-cli
+```
+
+## できること
+
+### ドライブ全体を 1 枚の円盤で見る
+
+金色が空き、2 重の輪が使っている物、緑の縁が片付けられる物です。押すと選べ、ダブルクリックで中に入れます。
+
+### 増えた所を名指しする
+
+走査するたびに、名前と大きさの小さな記録を残します。次の走査では、大きなフォルダーではなく、増えた原因の場所を示します。
+
+![3 日前から増えた所](assets/screenshots/growth-annular.png)
+
+### 作り直せる物だけを勧める
+
+- ビルドの生成物、パッケージのフォルダー、アプリのキャッシュを、見分けた理由と一緒に示します。ビルドの道具が作ったと確かめられない物は、`target/` の中にあっても残します。
+- 中にリポジトリがあるフォルダーと、走査の後に変わった物は、丸ごと残します。
+
+| ② 減らす | 預かり中 |
+|---|---|
+| ![理由の付いた候補](assets/screenshots/tidy-lunar.png) | ![7 日間預かっている物](assets/screenshots/custody-annular.png) |
+
+### 7 日間預かる
+
+片付けた物は、同じドライブの中の預かり場所へ一瞬で移します。ワンクリックで元へ戻すことも、すぐに空けることもできます。7 日たった物は、次にアプリを開いた時に削除します。
+
+### WSL2 のディスクの中を見る
+
+`.vhdx` を直接開くので、Linux のフォルダーも Windows のフォルダーと並べて見られます。仮想ディスクの使っていない部分は、Windows の空きに戻せます。動いているほかの環境は止めません。
+
+### スクリプトや MCP クライアントから使う
+
+`unstorage` は、走査、記録の比較、JSONL / CSV / Markdown への出力、Model Context Protocol での読み取り専用の問い合わせにも対応します。MCP クライアントにできるのは提案までで、実行できるのは利用者だけです。詳しくは[取扱説明書](docs/manual.ja.md)をご覧ください。
+
+## 知っておいてほしいこと
+
+- **ファイルの中身は読みません。** 読むのは名前、大きさ、日付だけです。例外は `.vhdx` で、中の一覧を作るためにファイルシステムの構造を読みます。
+- **Windows のハードリンクと圧縮ファイル**は、元の大きさのまま数えます。合計がエクスプローラーと少し違うことがあります。
+- **テーマ**: 金環蝕・月蝕・白夜と、OS に合わせる自動。日本語と英語に対応します。
+
+![テーマ](assets/screenshots/themes-showcase.png)
+
+## クレート構成
+
+| クレート | 役割 |
+|---|---|
+| [`crates/unstorage-core`](crates/unstorage-core) | `SoA` アリーナ木、インターナー、根拠付き意味分類、3階層ディスカバリー、二段階お掃除バスケット、`.unsnap` 読み書き、時点差分、多形式ストリーミング出力 |
+| [`crates/unstorage-scan`](crates/unstorage-scan) | Windows / GNU/Linux 並列スキャナー、Safe Rust 製 MS-VHDX + `ext4` 透過解析器、Steam マニフェスト非破壊診断 |
+| [`crates/unstorage-mcp`](crates/unstorage-mcp) | 読み取り専用＋バスケット提案限定のローカル MCP (`stdio`, JSON-RPC 2.0) サーバー |
+| [`crates/unstorage-gui`](crates/unstorage-gui) | `UNUIT` ネイティブデスクトップ観測室（`--features observatory`） |
+| [`crates/unstorage-cli`](crates/unstorage-cli) | `unstorage` コマンドライン入口（`scan`, `vhdx`, `inspect`, `diff`, `export`, `suggest`, `mcp`） |
+
+## ビルドと試験
+
+Rust 1.100.1 以降が必要です。UNUIT を使うバイナリには [LICENSE.unuit](LICENSE.unuit) を同梱してください。配布用のファイルは `tools/unpm-release` で作ります。
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+```
+
+## ライセンス
+
+[MIT License](LICENSE) — Copyright (c) 2026 [USAGI.NETWORK](https://usagi.network/) / Usagi Ito.

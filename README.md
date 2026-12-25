@@ -1,0 +1,81 @@
+# U.N. Storage
+
+**English** | [日本語](README.ja.md) · [User Manual (EN)](docs/manual.en.md) · [取扱説明書 (JA)](docs/manual.ja.md)
+
+See what fills your disk, find out what grew since last time, and tidy it up with seven days to change your mind. A desktop app and command line tool for Windows and GNU/Linux, written in Safe Rust with [UNUIT](https://github.com/usagi/un-uit).
+
+![The disc: free space in gold, what fills the rest, and a green rim for what can be tidied up](assets/screenshots/disk-annular.png)
+
+## Quick Start
+
+- **Windows 10 / 11 (x86_64)**: Download the Windows ZIP from [Releases](https://github.com/usagi/un-storage/releases), extract it, and run `unstorage.exe`. Nothing else to install. The bundled UNPackageManager handles updates.
+- **From source (Windows and GNU/Linux)**:
+
+```sh
+cargo run --release -p unstorage-cli
+```
+
+## What It Does
+
+### Shows the whole drive on one disc
+
+Gold is free space. Two rings show what fills the rest, and the green rim marks what can be tidied up. Click to select, double-click to look inside.
+
+### Names what grew
+
+Every scan leaves a small record of names and sizes. The next scan points at the places that explain the growth, not just at the large folder around them.
+
+![What grew since three days ago](assets/screenshots/growth-annular.png)
+
+### Offers only what can be made again
+
+- Build output, package folders, and app caches are offered with the reason they were recognized. Files that a build tool did not demonstrably create stay, even inside `target/`.
+- Folders with a repository inside, and anything that changed after the scan, are kept whole.
+
+| Tidy Up | In Custody |
+|---|---|
+| ![Suggestions with their reasons](assets/screenshots/tidy-lunar.png) | ![Items held for seven days](assets/screenshots/custody-annular.png) |
+
+### Holds things for seven days
+
+Tidied items move into a holding folder on the same drive in an instant. Put them back with one click, or free the space right away. After seven days they are deleted the next time the app opens.
+
+### Looks inside WSL2 disks
+
+`.vhdx` files are opened directly, so Linux folders show up next to Windows ones. Unused space inside the virtual disk can be returned to Windows. Other running distributions are never stopped.
+
+### Works from scripts and MCP clients
+
+`unstorage` also scans, compares snapshots, exports JSONL / CSV / Markdown, and serves read-only queries over the Model Context Protocol. MCP clients can propose items, but only you can act on them. See the [manual](docs/manual.en.md).
+
+## Good to Know
+
+- **File contents are never read.** Only names, sizes, and dates are. The one exception is a `.vhdx` file, whose file system structures are read to list what is inside.
+- **Hard links and compressed files on Windows** are counted at their full size, so totals can differ slightly from Explorer.
+- **Themes**: Annular Eclipse, Lunar Eclipse, and Midnight Sun, or follow the system. Japanese and English.
+
+![Themes](assets/screenshots/themes-showcase.png)
+
+## Workspace Crates
+
+| Crate | Role |
+|---|---|
+| [`crates/unstorage-core`](crates/unstorage-core) | `SoA` arena tree, segment pool, evidence-backed semantic classifier, 3-tier discovery engine, two-stage cleanup basket, `.unsnap` codec, snapshot diff, and streaming exporters |
+| [`crates/unstorage-scan`](crates/unstorage-scan) | Parallel Windows / GNU/Linux metadata scanner, Safe Rust MS-VHDX + `ext4` inspector, and non-destructive Steam manifest advisor |
+| [`crates/unstorage-mcp`](crates/unstorage-mcp) | Scoped read-only & basket-staging Model Context Protocol (`stdio`, JSON-RPC 2.0) server |
+| [`crates/unstorage-gui`](crates/unstorage-gui) | Native desktop observatory built on `UNUIT` (`--features observatory`) |
+| [`crates/unstorage-cli`](crates/unstorage-cli) | `unstorage` CLI (`scan`, `vhdx`, `inspect`, `diff`, `export`, `suggest`, `mcp`) |
+
+## Build & Test
+
+Requires Rust 1.100.1 or later. Include [LICENSE.unuit](LICENSE.unuit) with binaries that use UNUIT. Release archives are built with `tools/unpm-release`.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+```
+
+## License
+
+[MIT License](LICENSE) — Copyright (c) 2026 [USAGI.NETWORK](https://usagi.network/) / Usagi Ito.

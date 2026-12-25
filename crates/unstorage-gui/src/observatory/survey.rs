@@ -1,0 +1,3241 @@
+//! Unified **U.N. Storage** v1.0 Disk Cleanup & Space Analyzer state machine.
+//!
+//! UI Design Engineering Architecture:
+//! - **Single Clean 3-Step Flow**: `① おすすめ` › `② マップ・探索` › `③ バスケット`
+//!   plus quiet right-aligned utilities (`対象切替`, `検索`, `記録`, `設定`).
+//! - **Explicit App Phase** (`AppPhase`): `Launcher`, `Scanning`, `Ready`, `Executing`, `ExecutionReport`.
+//! - **Single-Source Capability Matrix** (`capabilities::evaluate_node_capabilities`) shared across
+//!   checkboxes, detail inspector buttons, right-click context menus, and keyboard shortcuts.
+//! - **Zero-Modal Routine Work**: Rust `target/` 3-level selection and `Downloads` contents live
+//!   directly inside the Step 1 Right Inspector; modals are reserved for irreversible/WSL-stop confirmations
+//!   and live execution lockout.
+#![allow(
+	clippy::cast_precision_loss,
+	clippy::cast_possible_truncation,
+	clippy::cast_sign_loss,
+	clippy::too_many_lines,
+	clippy::many_single_char_names,
+	clippy::wildcard_imports
+)]
+
+mod atlas;
+pub(super) mod data;
+mod disc;
+mod draw;
+mod growth;
+mod overlays;
+#[cfg(test)]
+mod tests;
+mod window;
+
+use data::{Data, LauncherInventory, Meter};
+use std::{
+	collections::{HashMap, HashSet, VecDeque},
+	fs::File,
+	io::{BufWriter, Write as _},
+	path::{Path, PathBuf},
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering::Relaxed},
+	},
+	time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use unstorage_core::{
+	ArenaTree, ClassificationEvidence, CleanupBasket, DiscoveryInsight, ExportFilter, InsightKind, NodeFlags as Flags, NodeId as Id,
+	PlannedAction, ReclaimCategory, StagedCandidate, TrustTier, analyze_rust_target_trim, export_markdown_report, format_bytes as size,
+	split_virtual_guest_path,
+};
+use unstorage_scan::{
+	CustodyEntry, CustodyStore, ExecutionMode, ItemOutcome, PreflightOptions, ReleaseReport, ScanOptions, ScanProgress, SteamGameAdvice,
+	compact_vhdx_file, discover_steam_games, empty_system_recycle_bin, execute_cleanup_plan_deferred_trim, expand_vhdx_node_in_tree,
+	measure_recycle_bin_bytes, parse_wsl_virtual_target, preflight_cleanup_basket, query_volume_space, resolve_vhdx_host_path,
+	resolve_wsl_distro_for_vhdx, scan_with_progress, trim_wsl_distro, validate_wsl_guest_delete_path,
+};
+use unuit::{Bounds, area};
+use unuit_canvas::{Canvas, Fonts, Mode, Surface};
+use unuit_ui::Field;
+pub use window::run_with_args;
+use winit::event_loop::EventLoopProxy;
+
+use super::capabilities::{self, NodeCapabilities};
+use super::i18n::{self, Msg};
+use super::persistence::{
+	AppSettings, ExecutedItemLog, ExecutionLogEntry, append_execution_log, load_execution_logs, load_settings, save_settings,
+	write_run_detail_log,
+};
+use super::records::{Record, RecordStore};
+use super::unpm;
+
+pub(super) const CATEGORY_COUNT: usize = 7;
+pub(super) const APP_ICON_64_RGBA: &[u8] = include_bytes!("icon_64.rgba");
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum WorkspaceTab {
+	#[default]
+	Disk,
+	Suggestions,
+	Explorer,
+	Basket,
+	Custody,
+	History,
+	Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum AppPhase {
+	#[default]
+	Launcher,
+	Scanning,
+	Ready,
+	Executing,
+	ExecutionReport,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum ModalKind {
+	#[default]
+	None,
+	Locations,
+	ConfirmEmptyTrash,
+	ConfirmCompactVhdx(Id),
+	/// Permanent release of one held item, or of all of them (`None`).
+	ConfirmRelease(Option<usize>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ContextMenuState {
+	pub node: Id,
+	pub x: f32,
+	pub y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ExecutionReportData {
+	pub ok_count: usize,
+	pub failed_count: usize,
+	pub freed_bytes: u64,
+	pub trash_bytes: u64,
+	pub held_bytes: u64,
+	pub free_before: Option<u64>,
+	pub free_after: Option<u64>,
+	pub vhdx_before: Option<u64>,
+	pub vhdx_after: Option<u64>,
+	pub first_error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Action {
+	Back,
+	View(View),
+	Open(Id),
+	Scan,
+	Load,
+	Save,
+	Compare,
+	Find,
+	Missing,
+	SetTheme(usize),
+	SetVisualTier(u8),
+	Lang,
+	Unpm,
+	Cancel,
+	Up,
+	Copy,
+	RevealOs,
+	Locate,
+	Toggle(Id),
+	Tile(Id),
+	Fold,
+	Go(Id),
+	Row(Id),
+	Sort(usize),
+	Track(usize),
+	DragSplit,
+	Submit,
+	Close,
+	Reset,
+	// 3-Step Flow + Quiet Utilities
+	ShowLocations,
+	ShowDisk,
+	DiscPick(Id),
+	DiscOpen(Id),
+	DiscUp,
+	DiscReview(Id),
+	DiscGrowth(bool),
+	CompareRecord(usize),
+	ToggleKeepRecords,
+	DiscList(Id),
+	ShowInsights,
+	ShowBasket,
+	ShowCustody,
+	RestoreHeld(usize),
+	RevealHeld(usize),
+	AskRelease(Option<usize>),
+	ConfirmRelease(Option<usize>),
+	ShowHistory,
+	ShowSettings,
+	CloseOverlay,
+	CloseContextMenu,
+	LaunchVolume(usize),
+	LaunchQuick(usize),
+	InsightsTab(usize),
+	SelectInsight(usize),
+	PickInsightScope(Id, usize),
+	ApplyInsightScope(Id),
+	ToggleCheckInsight(usize),
+	StageArchiveInsight(usize),
+	AddAllSafeToBasket,
+	ToggleCheck(Id),
+	DirectDeleteSingle(Id),
+	StageArchive(Id),
+	RevealNodeOs(Id),
+	EditArchiveDest,
+	Unstage(Id),
+	ClearBasket,
+	BulkSelectCategory(usize),
+	SetDeleteMethod(bool),
+	SetDeleteDefault(bool),
+	ToggleAutoShrinkVhdx,
+	ToggleExcludeDotDirs,
+	ConfirmExecClean,
+	DismissReport,
+	SelectHistory(usize),
+	OpenHistoryDetailLog(usize),
+	AskEmptyRecycleBin,
+	ConfirmEmptyRecycleBin,
+	AskCompactVhdx(Id),
+	ConfirmCompactVhdx(Id),
+	OpenWindowsStorageSettings,
+	CopyHiberfilOffCmd,
+	CopyWslInspectCmd(Id),
+	CopyVhdxCompactCmd(Id),
+	JumpToNode(Id),
+	OpenSteam,
+	AdoptMcp(Id),
+	DismissMcp(Id),
+	ExportMarkdown,
+	ExportScript,
+}
+
+enum Output {
+	ActivateWindow,
+	Tree(Arc<Data>),
+	ExpandedVhdx(Arc<Data>, Id),
+	Compared(Arc<Data>),
+	Rows(Vec<Id>, String, usize, bool),
+	Saved(String),
+	Executed {
+		ok: usize,
+		untouched: usize,
+		direct_freed_bytes: u64,
+		trash_bytes: u64,
+		held_bytes: u64,
+		archive_bytes: u64,
+		completed_nodes: Vec<Id>,
+		failed_errors: Vec<(Id, String)>,
+		free_before: Option<u64>,
+		new_volume_free: Option<u64>,
+		vhdx_before: Option<u64>,
+		vhdx_after: Option<u64>,
+		sample_paths: Vec<String>,
+		executed_items: Vec<ExecutedItemLog>,
+	},
+	/// Items whose seven days were over at startup. Arrives outside any job.
+	CustodyDue(ReleaseReport),
+	HeldRestored(PathBuf),
+	HeldReleased {
+		report: ReleaseReport,
+		free_before: Option<u64>,
+		new_volume_free: Option<u64>,
+	},
+	RecycleBinEmptied {
+		recycle_node: Option<Id>,
+		remaining_bytes: u64,
+		free_before: Option<u64>,
+		new_volume_free: Option<u64>,
+	},
+	VhdxCompacted {
+		target_node: Id,
+		before_bytes: u64,
+		after_bytes: u64,
+		reclaimed_bytes: u64,
+		free_before: Option<u64>,
+		new_volume_free: Option<u64>,
+	},
+}
+
+type Answer = Result<Output, String>;
+
+struct Job {
+	began: Instant,
+	m: Arc<Meter>,
+	label: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum View {
+	#[default]
+	Fusion,
+	Layers,
+	Bars,
+	Lens,
+}
+
+struct Place {
+	root: Id,
+	selected: Option<Id>,
+	offset: [usize; 2],
+	sort: usize,
+	desc: bool,
+	query: String,
+	missing: bool,
+	rows: Vec<Id>,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+pub(super) struct State {
+	history: VecDeque<Place>,
+	view: View,
+	click: Option<(Id, Instant, f32, f32)>,
+	tree_page: usize,
+	sync_page: bool,
+	atlas: atlas::Atlas,
+	disc: disc::Disc,
+
+	data: Option<Arc<Data>>,
+	root: Id,
+	expanded: HashSet<Id>,
+	tree: Vec<(Id, usize)>,
+	rows: Vec<Id>,
+	selected: Option<Id>,
+	sort: usize,
+	desc: bool,
+	query: String,
+	offset: [usize; 2],
+	page: usize,
+	split: f32,
+	split_ratio: f32,
+	dragging_split: bool,
+	theme: usize,
+	os_light: bool,
+	editing: Option<Action>,
+	input: Field,
+	missing: bool,
+	notice: String,
+	job: Option<Job>,
+	hits: Vec<(Bounds, Action)>,
+	hover: Option<Action>,
+	press: Option<Action>,
+	tracks: [Option<(Bounds, f32)>; 2],
+	drag: Option<(usize, f32)>,
+	last_scan: Option<PathBuf>,
+
+	// v1.0 Unified Phase, Workspace Tabs, Modals, Context Menu & Persistent History
+	phase: AppPhase,
+	active_tab: WorkspaceTab,
+	modal: ModalKind,
+	context_menu: Option<ContextMenuState>,
+	insights_tab: usize,
+	insights_offset: usize,
+	selected_insight: Option<usize>,
+	insight_detail_scroll: usize,
+	insight_scope_choice: HashMap<Id, usize>,
+	basket_offset: usize,
+	history_offset: usize,
+	selected_history: Option<usize>,
+	history_logs: Vec<ExecutionLogEntry>,
+	last_report: Option<ExecutionReportData>,
+	prefer_direct_delete: bool,
+	custody: Vec<CustodyEntry>,
+	custody_offset: usize,
+	auto_compact_vhdx: bool,
+	exclude_dot_dirs: bool,
+	keep_records: bool,
+	/// Earlier records of the open scan root, newest first.
+	records: Vec<Record>,
+	launcher: Option<LauncherInventory>,
+	launcher_scroll: usize,
+	steam_games: Option<Vec<SteamGameAdvice>>,
+	basket: CleanupBasket,
+	basket_exact: HashMap<Id, PlannedAction>,
+	basket_branch_bytes: HashMap<Id, u64>,
+	staged_total_bytes: u64,
+	cleaned_nodes: HashSet<Id>,
+	live_recycle_bytes: Option<u64>,
+	live_free_bytes_override: Option<u64>,
+	live_vol_total_override: Option<u64>,
+	cached_plan: Option<unstorage_core::plan::ValidatedCleanupPlan>,
+	last_exec_errors: HashMap<Id, String>,
+	archive_dest: Option<PathBuf>,
+	pending_proposals_path: Option<PathBuf>,
+	win_geometry: (Option<f32>, Option<f32>, Option<i32>, Option<i32>),
+	has_unpm: bool,
+
+	// Expressive richness tier (1 = Simple, 2 = Middle, 3 = Rich) and cached atmosphere buffer
+	visual_tier: u8,
+	cache_atmosphere: bool,
+	atmo_cache: Vec<u32>,
+	atmo_key: (usize, usize, usize, u8),
+}
+
+impl Default for State {
+	fn default() -> Self {
+		Self {
+			atlas: atlas::Atlas::default(),
+			history: VecDeque::new(),
+			view: View::default(),
+			click: None,
+			tree_page: 1,
+			sync_page: false,
+
+			data: None,
+			root: Id(0),
+			expanded: HashSet::new(),
+			tree: vec![],
+			rows: vec![],
+			selected: None,
+			sort: 1,
+			desc: true,
+			query: String::new(),
+			offset: [0, 0],
+			page: 1,
+			split: 0.,
+			split_ratio: 0.255,
+			dragging_split: false,
+			theme: 3,
+			os_light: false,
+			editing: None,
+			input: Field::default(),
+			missing: false,
+			notice: i18n::diagnostic_note().unwrap_or_default(),
+			job: None,
+			hits: vec![],
+			hover: None,
+			press: None,
+			tracks: [None, None],
+			drag: None,
+			last_scan: None,
+
+			phase: AppPhase::Launcher,
+			disc: disc::Disc::default(),
+			active_tab: WorkspaceTab::Disk,
+			modal: ModalKind::None,
+			context_menu: None,
+			insights_tab: 0,
+			insights_offset: 0,
+			selected_insight: None,
+			insight_detail_scroll: 0,
+			insight_scope_choice: HashMap::new(),
+			basket_offset: 0,
+			history_offset: 0,
+			selected_history: None,
+			history_logs: Vec::new(),
+			last_report: None,
+			prefer_direct_delete: false,
+			custody: Vec::new(),
+			custody_offset: 0,
+			auto_compact_vhdx: false,
+			exclude_dot_dirs: true,
+			keep_records: true,
+			records: Vec::new(),
+			launcher: None,
+			launcher_scroll: 0,
+			steam_games: None,
+			basket: CleanupBasket::new(),
+			basket_exact: HashMap::new(),
+			basket_branch_bytes: HashMap::new(),
+			staged_total_bytes: 0,
+			cleaned_nodes: HashSet::new(),
+			live_recycle_bytes: None,
+			live_free_bytes_override: None,
+			live_vol_total_override: None,
+			cached_plan: None,
+			last_exec_errors: HashMap::new(),
+			archive_dest: None,
+			pending_proposals_path: None,
+			win_geometry: (None, None, None, None),
+			has_unpm: unpm::has_bundled_manager(),
+
+			visual_tier: 3,
+			cache_atmosphere: true,
+			atmo_cache: Vec::new(),
+			atmo_key: (0, 0, 0, 0),
+		}
+	}
+}
+
+/// Maps every [`DiscoveryInsight`] to one of 7 mutually-exclusive human-centered categories (`0..7`).
+pub(super) fn insight_category_index(ins: &DiscoveryInsight) -> usize {
+	match ins.kind {
+		InsightKind::SystemRecycleBin => 0,
+		InsightKind::WindowsUpdateAndSystemTemp => 1,
+		InsightKind::GpuDriverInstallerAndCache => 2,
+		InsightKind::RustTargetSurgical | InsightKind::RegenerableBuildOrAppCache => {
+			if ins.tier == TrustTier::ExternalToolHandoff {
+				6
+			} else {
+				3
+			}
+		}
+		InsightKind::DownloadsInstallers
+		| InsightKind::DownloadsExtractedArchive
+		| InsightKind::DownloadsLargeFiles
+		| InsightKind::DownloadsDocumentBundle => 4,
+		InsightKind::SequentialRunSeries
+		| InsightKind::ModelWeightsCluster
+		| InsightKind::GameMediaInDocuments
+		| InsightKind::DerivedGitWorktree
+		| InsightKind::AppDataOversizedProtected => 5,
+		InsightKind::SystemStorageFootprintGuide | InsightKind::ToolchainMultipleVersions | InsightKind::CondaEnvironmentHandoff => 6,
+	}
+}
+
+impl State {
+	fn ensure_launcher(&mut self) -> &LauncherInventory {
+		self.launcher.get_or_insert_with(data::discover_launcher_inventory)
+	}
+
+	pub(super) fn ensure_steam_games(&mut self) -> &[SteamGameAdvice] {
+		let now = current_unix_secs();
+		self.steam_games.get_or_insert_with(|| discover_steam_games(now, 180))
+	}
+
+	pub(super) fn effective_free_bytes(&self, d: &Data) -> u64 {
+		self.live_free_bytes_override.unwrap_or(d.t.volume_free_bytes)
+	}
+
+	pub(super) fn effective_volume_info(&self, d: &Data) -> (u64, u64) {
+		let total = self.live_vol_total_override.unwrap_or(d.t.volume_total_bytes);
+		let free = self.live_free_bytes_override.unwrap_or(d.t.volume_free_bytes);
+		(total, free)
+	}
+
+	pub(super) fn effective_target_label(d: &Data) -> String {
+		let raw = &d.t.root_path;
+		if raw.is_empty() {
+			return i18n::msg(Msg::HdrLocations).to_owned();
+		}
+		if raw.to_ascii_lowercase().contains(".vhdx") {
+			return format!("{} ▾", unstorage_core::friendly_display_path(raw));
+		}
+		if raw.len() <= 14 {
+			return format!("{raw} ▾");
+		}
+		let tail = raw.rsplit(['\\', '/']).find(|s| !s.is_empty()).unwrap_or(raw);
+		format!("{tail} ▾")
+	}
+
+	pub(super) fn live_recycle_bytes(&self) -> Option<u64> {
+		self.live_recycle_bytes
+	}
+
+	pub(super) fn basket_branch_bytes_for(&self, id: Id) -> u64 {
+		self.basket_branch_bytes.get(&id).copied().unwrap_or(0)
+	}
+
+	pub(super) fn capabilities(&self, d: &Data, id: Id) -> NodeCapabilities {
+		capabilities::evaluate_node_capabilities(self, d, id)
+	}
+
+	pub(super) fn effective_theme(&self) -> usize {
+		match self.theme {
+			0..=2 => self.theme,
+			_ => {
+				if self.os_light {
+					2
+				} else {
+					0
+				}
+			}
+		}
+	}
+
+	pub(super) fn apply_loaded_settings(&mut self, settings: AppSettings) {
+		self.theme = settings.theme.min(3);
+		self.visual_tier = settings.visual_tier.clamp(1, 3);
+		self.archive_dest = settings.archive_dest;
+		self.auto_compact_vhdx = settings.auto_compact_vhdx;
+		self.prefer_direct_delete = settings.prefer_direct_delete;
+		self.exclude_dot_dirs = settings.exclude_dot_dirs;
+		self.keep_records = settings.keep_records;
+		self.split_ratio = settings.split_ratio.clamp(0.18, 0.42);
+		self.win_geometry = (settings.win_width, settings.win_height, settings.win_x, settings.win_y);
+	}
+
+	pub(super) fn current_settings(&self) -> AppSettings {
+		AppSettings {
+			theme: self.theme.min(3),
+			visual_tier: self.visual_tier.clamp(1, 3),
+			archive_dest: self.archive_dest.clone(),
+			auto_compact_vhdx: self.auto_compact_vhdx,
+			prefer_direct_delete: self.prefer_direct_delete,
+			exclude_dot_dirs: self.exclude_dot_dirs,
+			keep_records: self.keep_records,
+			split_ratio: self.split_ratio.clamp(0.18, 0.42),
+			win_width: self.win_geometry.0,
+			win_height: self.win_geometry.1,
+			win_x: self.win_geometry.2,
+			win_y: self.win_geometry.3,
+		}
+	}
+
+	pub(super) fn persist_settings(&self) {
+		save_settings(&self.current_settings());
+	}
+
+	pub(super) fn load_persistent_state(&mut self) {
+		self.apply_loaded_settings(load_settings());
+		self.refresh_custody();
+		self.history_logs = load_execution_logs(200);
+		if !self.history_logs.is_empty() {
+			self.selected_history = Some(0);
+		}
+	}
+
+	pub(super) fn refresh_custody(&mut self) {
+		self.custody = CustodyStore::for_user().map_or_else(Vec::new, |store| store.entries());
+	}
+
+	pub(super) fn custody_total_bytes(&self) -> u64 {
+		self.custody.iter().fold(0, |sum, e| sum.saturating_add(e.bytes))
+	}
+
+	fn restore_held(&mut self, index: usize, bus: &EventLoopProxy<Answer>) {
+		let Some(entry) = self.custody.get(index).cloned() else {
+			return;
+		};
+		let label = entry.original.display().to_string();
+		self.start_exec(bus, label, move |m| {
+			m.phase(8, 1);
+			CustodyStore::for_user().ok_or("no custody folder")?.restore(&entry)?;
+			m.done.store(1, Relaxed);
+			Ok(Output::HeldRestored(entry.original))
+		});
+	}
+
+	fn release_held(&mut self, index: Option<usize>, bus: &EventLoopProxy<Answer>) {
+		let entries = match index {
+			Some(i) => self.custody.get(i).cloned().into_iter().collect(),
+			None => self.custody.clone(),
+		};
+		let Some(probe) = entries.first().map(|e| e.folder().to_path_buf()) else {
+			return;
+		};
+		let label = i18n::msg(Msg::CustodyReleasing).to_owned();
+		self.start_exec(bus, label, move |m| {
+			m.phase(8, entries.len());
+			let store = CustodyStore::for_user().ok_or("no custody folder")?;
+			let free_before = query_volume_space(&probe).map(|(_, free)| free);
+			let mut report = ReleaseReport::default();
+			for (i, entry) in entries.iter().enumerate() {
+				if m.scan.cancelled.load(Relaxed) {
+					break;
+				}
+				// One refused entry must not hide what was already deleted.
+				match store.release(entry) {
+					Ok(one) => {
+						report.freed_bytes = report.freed_bytes.saturating_add(one.freed_bytes);
+						report.in_use_count += one.in_use_count;
+						report.released.extend(one.released);
+					}
+					Err(_) => report.in_use_count += 1,
+				}
+				m.done.store(i + 1, Relaxed);
+			}
+			Ok(Output::HeldReleased {
+				report,
+				free_before,
+				new_volume_free: query_volume_space(&probe).map(|(_, free)| free),
+			})
+		});
+	}
+
+	/// Appends a release to the history so that every permanent deletion can be traced.
+	fn log_release(&mut self, report: &ReleaseReport, free_before: Option<u64>, free_after: Option<u64>) {
+		let items: Vec<ExecutedItemLog> = report
+			.released
+			.iter()
+			.map(|p| ExecutedItemLog {
+				status: "ok".to_owned(),
+				action: "release_custody".to_owned(),
+				path: p.to_string_lossy().into_owned(),
+				bytes: 0,
+				error: None,
+			})
+			.collect();
+		let ts = current_unix_secs();
+		let detail_log_path = write_run_detail_log(ts, &items);
+		self.record_execution_log(ExecutionLogEntry {
+			timestamp_unix: ts,
+			root_path: i18n::msg(Msg::HdrCustody).to_owned(),
+			ok_count: report.released.len(),
+			failed_count: report.in_use_count,
+			freed_bytes: report.freed_bytes,
+			free_before,
+			free_after,
+			sample_paths: items.iter().take(12).map(|i| i.path.clone()).collect(),
+			detail_log_path,
+			..ExecutionLogEntry::default()
+		});
+	}
+
+	fn first_insight_in_category(&self, d: &Data, cat: usize) -> Option<usize> {
+		let _ = self;
+		d.insights.iter().position(|i| insight_category_index(i) == cat)
+	}
+
+	pub(super) fn is_busy_executing(&self) -> bool {
+		self.phase == AppPhase::Executing || self.job.as_ref().is_some_and(|j| j.m.phase.load(Relaxed) == 8)
+	}
+
+	pub(super) fn recycle_bin_node(d: &Data) -> Option<(Id, u64)> {
+		for ins in &d.insights {
+			if ins.kind == InsightKind::SystemRecycleBin
+				&& let Some(nid) = ins.node
+			{
+				return Some((nid, ins.allocated_bytes));
+			}
+		}
+		for child in d.t.children_of(Id(0)) {
+			if d.t.node_name(child).eq_ignore_ascii_case("$Recycle.Bin") {
+				return Some((child, d.t.allocated_bytes[child.0 as usize]));
+			}
+		}
+		None
+	}
+
+	fn first_non_empty_category(&self, d: &Data) -> Option<usize> {
+		if d.insights.is_empty() {
+			return None;
+		}
+		for cat in 0..CATEGORY_COUNT {
+			if d.insights
+				.iter()
+				.any(|i| insight_category_index(i) == cat && !i.node.is_some_and(|n| self.is_node_cleaned(n)))
+			{
+				return Some(cat);
+			}
+		}
+		Some(0)
+	}
+
+	pub(super) fn probe_host_volume(root_path: &str) -> Option<(u64, u64)> {
+		let probe = resolve_vhdx_host_path(root_path, root_path).unwrap_or_else(|| PathBuf::from(root_path));
+		query_volume_space(&probe)
+	}
+
+	fn set_input_text(&mut self, text: &str) {
+		self.input.clear();
+		if !text.is_empty() {
+			let _ = self.input.insert(text);
+			let _ = self.input.key(unuit_ui::Key::SelectAll, false);
+		}
+	}
+
+	fn refresh_basket_visuals(&mut self) {
+		self.cached_plan = None;
+		self.basket_exact.clear();
+		self.basket_branch_bytes.clear();
+		self.staged_total_bytes = 0;
+
+		let Some(d) = &self.data else {
+			return;
+		};
+		let items = self.basket.items();
+		for cand in items {
+			if self.cleaned_nodes.contains(&cand.node) {
+				continue;
+			}
+			let covered_by_ancestor = items
+				.iter()
+				.any(|other| other.node != cand.node && d.t.is_ancestor(other.node, cand.node, false));
+			if covered_by_ancestor {
+				continue;
+			}
+			self.basket_exact.insert(cand.node, cand.action.clone());
+			self.staged_total_bytes = self.staged_total_bytes.saturating_add(cand.reclaimable_bytes);
+
+			let mut p = d.t.parent.get(cand.node.0 as usize).copied().unwrap_or(Id::NONE);
+			while p.is_some() {
+				let entry = self.basket_branch_bytes.entry(p).or_insert(0);
+				*entry = entry.saturating_add(cand.reclaimable_bytes);
+				p = d.t.parent.get(p.0 as usize).copied().unwrap_or(Id::NONE);
+			}
+		}
+	}
+
+	pub(super) fn staged_action_for(&self, mut id: Id) -> Option<&PlannedAction> {
+		if self.basket_exact.is_empty() {
+			return None;
+		}
+		let d = self.data.as_ref()?;
+		while id.is_some() {
+			if let Some(act) = self.basket_exact.get(&id) {
+				return Some(act);
+			}
+			id = d.t.parent.get(id.0 as usize).copied().unwrap_or(Id::NONE);
+		}
+		None
+	}
+
+	pub(super) fn is_node_staged(&self, id: Id) -> bool {
+		self.staged_action_for(id).is_some()
+	}
+
+	/// Returns `true` if `id` or all staged sub-nodes of a surgical `target/` are currently checked.
+	pub(super) fn is_target_or_branch_checked(&self, id: Id) -> bool {
+		self.is_node_staged(id) || self.basket_branch_bytes.get(&id).copied().unwrap_or(0) > 0
+	}
+
+	pub(super) fn is_node_cleaned(&self, mut id: Id) -> bool {
+		if self.cleaned_nodes.is_empty() {
+			return false;
+		}
+		let Some(d) = &self.data else {
+			return false;
+		};
+		while id.is_some() {
+			if self.cleaned_nodes.contains(&id) {
+				return true;
+			}
+			id = d.t.parent.get(id.0 as usize).copied().unwrap_or(Id::NONE);
+		}
+		false
+	}
+
+	pub(super) fn is_rust_surgical(d: &Data, id: Id) -> bool {
+		let idx = id.0 as usize;
+		d.dir(id)
+			&& !Self::is_protected_ui_container(d, id)
+			&& matches!(
+				d.t.evidence[idx],
+				ClassificationEvidence::RustCargoTarget | ClassificationEvidence::CachedirTagBuildOutput
+			)
+	}
+
+	pub(super) fn is_vhdx_slack_node(d: &Data, id: Id) -> bool {
+		let idx = id.0 as usize;
+		d.t.node_name(id) == "[vhdx-unreclaimed-slack]"
+			|| (d.t.category[idx] == ReclaimCategory::VirtualDiskSlack && !d.is_unexpanded_vhdx(id) && !d.dir(id))
+	}
+
+	pub(super) fn is_recycle_bin_node(d: &Data, id: Id) -> bool {
+		let idx = id.0 as usize;
+		d.t.parent.get(idx).copied() == Some(Id(0)) && d.t.node_name(id).eq_ignore_ascii_case("$Recycle.Bin")
+	}
+
+	pub(super) fn is_protected_ui_container(d: &Data, id: Id) -> bool {
+		let idx = id.0 as usize;
+		if id == Id(0)
+			|| d.hidden[idx]
+			|| d.t.flags[idx].contains(Flags::ACCESS_DENIED)
+			|| d.t.flags[idx].contains(Flags::IS_MANAGED_APP_BOUNDARY)
+			|| d.t.is_protected_or_inside_protected(id)
+		{
+			return true;
+		}
+		if !Self::is_vhdx_slack_node(d, id) && d.t.is_virtual_guest_node(id) {
+			let raw = d.path(id);
+			let Some((_, guest_path)) = parse_wsl_virtual_target(&raw, &d.t.root_path) else {
+				return true;
+			};
+			return validate_wsl_guest_delete_path(&guest_path).is_err();
+		}
+		let name_low = d.t.node_name(id).to_ascii_lowercase();
+		if matches!(name_low.as_str(), "[rootfs]" | "[ext4-fs-metadata]") {
+			return true;
+		}
+		let parent = d.t.parent.get(idx).copied().unwrap_or(Id::NONE);
+		if parent == Id(0)
+			&& matches!(
+				name_low.as_str(),
+				"users"
+					| "program files"
+					| "program files (x86)"
+					| "programdata"
+					| "perflogs"
+					| "documents and settings"
+					| "config.msi"
+					| "home"
+					| "usr"
+					| "var"
+					| "etc"
+					| "opt"
+					| "lib"
+					| "lib64"
+					| "bin"
+					| "sbin"
+			) {
+			return true;
+		}
+		if parent.is_some() {
+			let p_low = d.t.node_name(parent).to_ascii_lowercase();
+			let gp = d.t.parent.get(parent.0 as usize).copied().unwrap_or(Id::NONE);
+			// Protect `C:\Users\<user>` / `/home/<user>` home root directories themselves
+			if gp == Id(0) && matches!(p_low.as_str(), "users" | "home") {
+				return true;
+			}
+			// Protect top-level profile pillars (`AppData`, `Local`, `Roaming`, `LocalLow`, `Desktop`, `Documents`) from whole-folder check
+			let ggp = if gp.is_some() {
+				d.t.parent.get(gp.0 as usize).copied().unwrap_or(Id::NONE)
+			} else {
+				Id::NONE
+			};
+			if ggp == Id(0)
+				&& matches!(d.t.node_name(gp).to_ascii_lowercase().as_str(), "users" | "home")
+				&& matches!(
+					name_low.as_str(),
+					"appdata" | "desktop" | "documents" | "pictures" | "music" | "videos"
+				) {
+				return true;
+			}
+			if p_low == "appdata" && matches!(name_low.as_str(), "local" | "roaming" | "locallow") {
+				return true;
+			}
+		}
+		false
+	}
+
+	pub(super) fn can_check_node(&self, d: &Data, id: Id) -> bool {
+		self.capabilities(d, id).can_stage_delete
+	}
+
+	/// Returns the specific target nodes represented by an insight (`ins.target_nodes` for multi-file bundles like `Downloads*`,
+	/// or `ins.node` for single-folder insights) — NEVER stages the outer `Downloads` folder by mistake!
+	pub(super) fn insight_effective_targets<'a>(d: &'a Data, ins: &'a DiscoveryInsight) -> Vec<Id> {
+		let is_bundle = ins.target_nodes.len() > 1
+			|| (ins.target_nodes.len() == 1 && Some(ins.target_nodes[0]) != ins.node)
+			|| matches!(
+				ins.kind,
+				InsightKind::DownloadsInstallers
+					| InsightKind::DownloadsExtractedArchive
+					| InsightKind::DownloadsLargeFiles
+					| InsightKind::DownloadsDocumentBundle
+			);
+		if is_bundle && !ins.target_nodes.is_empty() {
+			ins.target_nodes.clone()
+		} else if let Some(nid) = ins.node {
+			vec![nid]
+		} else {
+			let _ = d;
+			Vec::new()
+		}
+	}
+
+	/// Returns expandable child nodes for inline `▼ ここで中身を見る` inspection inside Step 1!
+	pub(super) fn insight_inline_children(d: &Data, ins: &DiscoveryInsight) -> Vec<Id> {
+		let is_bundle = ins.target_nodes.len() > 1
+			|| (ins.target_nodes.len() == 1 && Some(ins.target_nodes[0]) != ins.node)
+			|| matches!(
+				ins.kind,
+				InsightKind::DownloadsInstallers
+					| InsightKind::DownloadsExtractedArchive
+					| InsightKind::DownloadsLargeFiles
+					| InsightKind::DownloadsDocumentBundle
+			);
+		let mut list: Vec<Id> = if is_bundle && !ins.target_nodes.is_empty() {
+			ins.target_nodes
+				.iter()
+				.copied()
+				.filter(|&n| d.t.allocated_bytes.get(n.0 as usize).copied().unwrap_or(0) > 0)
+				.collect()
+		} else if let Some(nid) = ins.node
+			&& d.dir(nid)
+			&& !Self::is_recycle_bin_node(d, nid)
+			&& ins.tier != TrustTier::ExternalToolHandoff
+		{
+			d.t.children_of(nid)
+				.filter(|&c| !d.hidden[c.0 as usize] && d.t.allocated_bytes[c.0 as usize] > 0)
+				.collect()
+		} else {
+			Vec::new()
+		};
+		list.sort_by_key(|&n| std::cmp::Reverse(d.t.allocated_bytes[n.0 as usize]));
+		list.truncate(64);
+		list
+	}
+
+	fn describe_node_reason(d: &Data, id: Id) -> String {
+		if let Some(ins) = d.insights.iter().find(|ins| ins.node == Some(id)) {
+			return ins.factual_title.clone();
+		}
+		let ev = d.t.evidence[id.0 as usize];
+		if ev != ClassificationEvidence::None {
+			return draw::evidence_text(ev).to_owned();
+		}
+		d.name(id).to_owned()
+	}
+
+	fn unstage_overlapping(&mut self, d: &Data, target: Id) {
+		let to_remove: Vec<Id> = self
+			.basket
+			.items()
+			.iter()
+			.filter(|c| d.t.is_ancestor(target, c.node, true) || d.t.is_ancestor(c.node, target, false))
+			.map(|c| c.node)
+			.collect();
+		for n in to_remove {
+			self.basket.unstage(n);
+		}
+		self.refresh_basket_visuals();
+	}
+
+	fn stage_single_for_delete(&mut self, d: &Data, id: Id) -> Result<u64, String> {
+		if Self::is_vhdx_slack_node(d, id) {
+			let idx = id.0 as usize;
+			let bytes = d.t.allocated_bytes[idx];
+			let reason = i18n::msg(Msg::StateVhdxSlack).to_owned();
+			self.unstage_overlapping(d, id);
+			self.basket
+				.stage(
+					&d.t,
+					StagedCandidate {
+						node: id,
+						action: PlannedAction::CompactVhdxSlack,
+						reclaimable_bytes: bytes,
+						reason,
+						proposed_by_mcp: false,
+					},
+				)
+				.map_err(str::to_owned)?;
+			self.refresh_basket_visuals();
+			return Ok(bytes);
+		}
+		if Self::is_rust_surgical(d, id) {
+			let now = if d.t.scanned_at_unix_secs > 0 {
+				d.t.scanned_at_unix_secs
+			} else {
+				current_unix_secs()
+			};
+			let plan = analyze_rust_target_trim(&d.t, id, now, 7);
+			// Default checkbox on a Rust `target/` uses Recommended Level 2 when it saves meaningful active build time,
+			// or full `target/` if everything is dormant!
+			let (nodes, total_bytes, reason) = if plan.dormant_profiles_bytes > 0
+				&& !plan.dormant_profile_nodes.is_empty()
+				&& plan.dormant_profiles_bytes < plan.full_clean_bytes
+			{
+				(
+					plan.dormant_profile_nodes,
+					plan.dormant_profiles_bytes,
+					plan.dormant_profiles_impact,
+				)
+			} else {
+				(plan.full_clean_nodes, plan.full_clean_bytes, plan.full_clean_impact)
+			};
+			if nodes.is_empty() {
+				return Err(i18n::msg(Msg::NoticeNoCargoOutput).to_owned());
+			}
+			let live_host_root = !d.t.root_path.is_empty() && Path::new(&d.t.root_path).exists();
+			self.unstage_overlapping(d, id);
+			let mut actual_staged = 0_u64;
+			for n in nodes {
+				if live_host_root && !d.t.is_virtual_guest_node(n) && !Path::new(&d.path(n)).exists() {
+					continue;
+				}
+				let nb = d.t.allocated_bytes[n.0 as usize];
+				self.basket
+					.stage(
+						&d.t,
+						StagedCandidate {
+							node: n,
+							action: PlannedAction::MoveToTrash,
+							reclaimable_bytes: nb,
+							reason: reason.to_owned(),
+							proposed_by_mcp: false,
+						},
+					)
+					.map_err(str::to_owned)?;
+				actual_staged = actual_staged.saturating_add(nb);
+			}
+			self.refresh_basket_visuals();
+			return Ok(if actual_staged > 0 { actual_staged } else { total_bytes });
+		}
+
+		let idx = id.0 as usize;
+		let bytes = d.t.allocated_bytes[idx];
+		let reason = Self::describe_node_reason(d, id);
+		self.unstage_overlapping(d, id);
+		self.basket
+			.stage(
+				&d.t,
+				StagedCandidate {
+					node: id,
+					action: PlannedAction::MoveToTrash,
+					reclaimable_bytes: bytes,
+					reason,
+					proposed_by_mcp: false,
+				},
+			)
+			.map_err(str::to_owned)?;
+		self.refresh_basket_visuals();
+		Ok(bytes)
+	}
+
+	pub(super) fn ensure_validated_plan(&mut self) -> Option<unstorage_core::plan::ValidatedCleanupPlan> {
+		let d = self.data.as_ref()?;
+		if self.cached_plan.is_none() {
+			self.cached_plan = Some(preflight_cleanup_basket(
+				&d.t,
+				&self.basket,
+				PreflightOptions {
+					allow_modified_since_scan: true,
+				},
+			));
+		}
+		self.cached_plan.clone()
+	}
+
+	fn load_mcp_proposals_file(&mut self, json_path: &Path) -> Result<(), String> {
+		let Some(d) = self.data.clone() else {
+			self.pending_proposals_path = Some(json_path.to_path_buf());
+			return Ok(());
+		};
+		let text = std::fs::read_to_string(json_path).map_err(|e| e.to_string())?;
+		let val: serde_json::Value =
+			serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("invalid proposals JSON: {e}"))?;
+		let entries = val
+			.get("pending_proposals")
+			.or_else(|| val.get("newly_staged"))
+			.and_then(serde_json::Value::as_array)
+			.ok_or("proposals JSON missing `pending_proposals` or `newly_staged` array")?;
+
+		for entry in entries {
+			let Some(path_str) = entry.get("path").and_then(serde_json::Value::as_str) else {
+				continue;
+			};
+			let Some(node) = d.t.resolve_subpath(path_str) else {
+				continue;
+			};
+			if d.t.is_virtual_guest_node(node) {
+				continue;
+			}
+			let reason = entry
+				.get("reason")
+				.and_then(serde_json::Value::as_str)
+				.unwrap_or("External MCP proposal")
+				.to_owned();
+			let action = match entry.get("action").and_then(serde_json::Value::as_str).unwrap_or("move_to_trash") {
+				"compact_vhdx_slack" | "compact_vhdx" => PlannedAction::CompactVhdxSlack,
+				"move_to_archive" | "archive" => {
+					let dst = entry
+						.get("archive_destination")
+						.and_then(serde_json::Value::as_str)
+						.unwrap_or("")
+						.to_owned();
+					PlannedAction::MoveToArchive { destination_root: dst }
+				}
+				_ => PlannedAction::MoveToTrash,
+			};
+			let _ = self.basket.stage(
+				&d.t,
+				StagedCandidate {
+					node,
+					action,
+					reclaimable_bytes: d.t.allocated_bytes[node.0 as usize],
+					reason,
+					proposed_by_mcp: true,
+				},
+			);
+		}
+		self.refresh_basket_visuals();
+		Ok(())
+	}
+
+	fn start(&mut self, bus: &EventLoopProxy<Answer>, label: String, f: impl FnOnce(&Meter) -> Answer + Send + 'static) {
+		self.start_inner(bus, label, AppPhase::Scanning, f);
+	}
+
+	fn start_exec(&mut self, bus: &EventLoopProxy<Answer>, label: String, f: impl FnOnce(&Meter) -> Answer + Send + 'static) {
+		self.start_inner(bus, label, AppPhase::Executing, f);
+	}
+
+	fn start_inner(
+		&mut self,
+		bus: &EventLoopProxy<Answer>,
+		label: String,
+		next_phase: AppPhase,
+		f: impl FnOnce(&Meter) -> Answer + Send + 'static,
+	) {
+		if self.job.is_some() {
+			self.notice = i18n::msg(Msg::JobBusyWait).into();
+			return;
+		}
+		self.editing = None;
+		self.input.blur();
+		self.context_menu = None;
+		self.modal = ModalKind::None;
+		self.phase = next_phase;
+		self.notice.clear();
+		let m = Arc::new(Meter::default());
+		self.job = Some(Job {
+			began: Instant::now(),
+			m: m.clone(),
+			label,
+		});
+		let tx = bus.clone();
+		std::thread::spawn(move || {
+			let result = f(&m);
+			let _ = tx.send_event(result);
+		});
+	}
+
+	fn record_execution_log(&mut self, entry: ExecutionLogEntry) {
+		append_execution_log(&entry);
+		self.history_logs.insert(0, entry);
+		self.history_logs.truncate(200);
+		self.selected_history = Some(0);
+	}
+
+	fn finish(&mut self, out: Answer) {
+		if matches!(out, Ok(Output::ActivateWindow)) {
+			return;
+		}
+		if let Ok(Output::CustodyDue(report)) = &out {
+			self.log_release(report, None, None);
+			self.refresh_custody();
+			if self.notice.is_empty() {
+				self.notice = i18n::fmt(
+					Msg::NoticeCustodyDueFmt,
+					&[("n", &report.released.len().to_string()), ("size", &size(report.freed_bytes))],
+				);
+			}
+			return;
+		}
+		let job = self.job.take();
+		let secs = job.as_ref().map_or(0., |j| j.began.elapsed().as_secs_f32());
+		let cancelled = job.is_some_and(|j| j.m.scan.cancelled.load(Relaxed));
+		self.press = None;
+		self.drag = None;
+		self.hover = None;
+		self.dragging_split = false;
+		match out {
+			Ok(Output::ActivateWindow | Output::CustodyDue(_)) => {}
+			Ok(Output::HeldRestored(original)) => {
+				self.refresh_custody();
+				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
+				if let Some(d) = self.data.clone() {
+					// The tree still lists the item, so it counts as present again.
+					self.cleaned_nodes.retain(|&n| !Path::new(&d.path(n)).starts_with(&original));
+				}
+				self.refresh_basket_visuals();
+				self.notice = i18n::fmt(Msg::NoticeHeldRestoredFmt, &[("path", &original.display().to_string())]);
+			}
+			Ok(Output::HeldReleased {
+				report,
+				free_before,
+				new_volume_free,
+			}) => {
+				self.log_release(&report, free_before, new_volume_free);
+				self.refresh_custody();
+				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
+				if let Some(free) = new_volume_free {
+					self.live_free_bytes_override = Some(free);
+				}
+				self.notice = i18n::fmt(
+					if report.in_use_count == 0 {
+						Msg::NoticeHeldReleasedFmt
+					} else {
+						Msg::NoticeHeldPartFmt
+					},
+					&[("size", &size(report.freed_bytes)), ("left", &report.in_use_count.to_string())],
+				);
+			}
+			Ok(Output::Saved(msg)) => {
+				self.phase = AppPhase::Ready;
+				self.notice = msg;
+			}
+			Ok(Output::RecycleBinEmptied {
+				recycle_node,
+				remaining_bytes,
+				free_before,
+				new_volume_free,
+			}) => {
+				self.live_recycle_bytes = Some(remaining_bytes);
+				if remaining_bytes < (16 << 20)
+					&& let Some(nid) = recycle_node
+				{
+					self.cleaned_nodes.insert(nid);
+				}
+				if let Some(free) = new_volume_free {
+					self.live_free_bytes_override = Some(free);
+				}
+				let freed_delta = match (free_before, new_volume_free) {
+					(Some(b), Some(a)) => a.saturating_sub(b),
+					_ => 0,
+				};
+				let root_path = self.data.as_ref().map_or_else(String::new, |d| d.t.root_path.clone());
+				let ts = current_unix_secs();
+				let rec_items = vec![ExecutedItemLog {
+					status: "ok".to_owned(),
+					action: "empty_recycle_bin".to_owned(),
+					path: "$Recycle.Bin".to_owned(),
+					bytes: freed_delta,
+					error: None,
+				}];
+				let detail_log_path = write_run_detail_log(ts, &rec_items);
+				self.record_execution_log(ExecutionLogEntry {
+					timestamp_unix: ts,
+					root_path,
+					ok_count: 1,
+					failed_count: 0,
+					freed_bytes: freed_delta,
+					trash_bytes: 0,
+					held_bytes: 0,
+					archive_bytes: 0,
+					vhdx_before: None,
+					vhdx_after: None,
+					free_before,
+					free_after: new_volume_free,
+					first_error: None,
+					sample_paths: vec!["$Recycle.Bin".to_owned()],
+					detail_log_path,
+				});
+				self.last_report = Some(ExecutionReportData {
+					ok_count: 1,
+					failed_count: 0,
+					freed_bytes: freed_delta,
+					trash_bytes: 0,
+					held_bytes: 0,
+					free_before,
+					free_after: new_volume_free,
+					vhdx_before: None,
+					vhdx_after: None,
+					first_error: None,
+				});
+				self.phase = AppPhase::ExecutionReport;
+				let free_txt = self
+					.data
+					.as_ref()
+					.map_or_else(|| "—".to_owned(), |d| size(self.effective_free_bytes(d)));
+				self.notice = i18n::fmt(Msg::NoticeRecycleEmptiedFmt, &[("free", &free_txt)]);
+			}
+			Ok(Output::VhdxCompacted {
+				target_node,
+				before_bytes,
+				after_bytes,
+				reclaimed_bytes,
+				free_before,
+				new_volume_free,
+			}) => {
+				self.cleaned_nodes.insert(target_node);
+				self.basket.unstage(target_node);
+				let mut sample_name = "ext4.vhdx".to_owned();
+				if let Some(d) = &self.data {
+					sample_name = d.path(target_node);
+					for child in d.t.children_of(target_node) {
+						if Self::is_vhdx_slack_node(d, child) {
+							self.cleaned_nodes.insert(child);
+							self.basket.unstage(child);
+						}
+					}
+				}
+				if let Some(free) = new_volume_free {
+					self.live_free_bytes_override = Some(free);
+				}
+				self.refresh_basket_visuals();
+				let root_path = self.data.as_ref().map_or_else(String::new, |d| d.t.root_path.clone());
+				let ts = current_unix_secs();
+				let vhdx_items = vec![ExecutedItemLog {
+					status: "ok".to_owned(),
+					action: "compact_vhdx".to_owned(),
+					path: sample_name.clone(),
+					bytes: reclaimed_bytes,
+					error: None,
+				}];
+				let detail_log_path = write_run_detail_log(ts, &vhdx_items);
+				self.record_execution_log(ExecutionLogEntry {
+					timestamp_unix: ts,
+					root_path,
+					ok_count: 1,
+					failed_count: 0,
+					freed_bytes: reclaimed_bytes,
+					trash_bytes: 0,
+					held_bytes: 0,
+					archive_bytes: 0,
+					vhdx_before: Some(before_bytes),
+					vhdx_after: Some(after_bytes),
+					free_before,
+					free_after: new_volume_free,
+					first_error: None,
+					sample_paths: vec![sample_name],
+					detail_log_path,
+				});
+				self.last_report = Some(ExecutionReportData {
+					ok_count: 1,
+					failed_count: 0,
+					freed_bytes: reclaimed_bytes,
+					trash_bytes: 0,
+					held_bytes: 0,
+					free_before,
+					free_after: new_volume_free,
+					vhdx_before: Some(before_bytes),
+					vhdx_after: Some(after_bytes),
+					first_error: None,
+				});
+				self.phase = AppPhase::ExecutionReport;
+				let free_txt = self
+					.data
+					.as_ref()
+					.map_or_else(|| "—".to_owned(), |d| size(self.effective_free_bytes(d)));
+				self.notice = i18n::fmt(
+					Msg::NoticeVhdxCompactedFmt,
+					&[
+						("gained", &size(reclaimed_bytes)),
+						("before", &size(before_bytes)),
+						("after", &size(after_bytes)),
+						("free", &free_txt),
+					],
+				);
+			}
+			Ok(Output::Executed {
+				ok,
+				untouched,
+				direct_freed_bytes,
+				trash_bytes,
+				held_bytes,
+				archive_bytes,
+				completed_nodes,
+				failed_errors,
+				free_before,
+				new_volume_free,
+				vhdx_before,
+				vhdx_after,
+				sample_paths,
+				executed_items,
+			}) => {
+				for n in completed_nodes {
+					self.cleaned_nodes.insert(n);
+					self.basket.unstage(n);
+					self.last_exec_errors.remove(&n);
+				}
+				self.last_exec_errors.clear();
+				let first_err = failed_errors.first().map(|(_, e)| e.clone());
+				for (nid, err) in failed_errors {
+					self.last_exec_errors.insert(nid, err);
+				}
+				if let Some(free) = new_volume_free {
+					self.live_free_bytes_override = Some(free);
+				}
+				if let Some(d) = &self.data
+					&& let Some(rem) = measure_recycle_bin_bytes(Path::new(&d.t.root_path))
+				{
+					self.live_recycle_bytes = Some(rem);
+					if rem < (16 << 20)
+						&& let Some((rid, _)) = Self::recycle_bin_node(d)
+					{
+						self.cleaned_nodes.insert(rid);
+					}
+				}
+				self.refresh_custody();
+				self.refresh_basket_visuals();
+				let root_path = self.data.as_ref().map_or_else(String::new, |d| d.t.root_path.clone());
+				let ts = current_unix_secs();
+				let detail_log_path = write_run_detail_log(ts, &executed_items);
+				self.record_execution_log(ExecutionLogEntry {
+					timestamp_unix: ts,
+					root_path,
+					ok_count: ok,
+					failed_count: untouched,
+					freed_bytes: direct_freed_bytes,
+					trash_bytes,
+					held_bytes,
+					archive_bytes,
+					vhdx_before,
+					vhdx_after,
+					free_before,
+					free_after: new_volume_free,
+					first_error: first_err.clone(),
+					sample_paths,
+					detail_log_path,
+				});
+				self.last_report = Some(ExecutionReportData {
+					ok_count: ok,
+					failed_count: untouched,
+					freed_bytes: direct_freed_bytes,
+					trash_bytes,
+					held_bytes,
+					free_before,
+					free_after: new_volume_free,
+					vhdx_before,
+					vhdx_after,
+					first_error: first_err.clone(),
+				});
+				self.active_tab = WorkspaceTab::Basket;
+				self.basket_offset = 0;
+				self.phase = AppPhase::ExecutionReport;
+				if ok == 0 && untouched > 0 {
+					let detail = first_err.unwrap_or_default();
+					self.notice = if detail.is_empty() {
+						i18n::fmt(Msg::ReportFailedFmt, &[("fail", &untouched.to_string())])
+					} else {
+						format!("{}: {detail}", i18n::fmt(Msg::ReportFailedFmt, &[("fail", &untouched.to_string())]))
+					};
+				} else {
+					self.notice = i18n::fmt(
+						Msg::NoticeExecDoneFmt,
+						&[
+							("ok", &ok.to_string()),
+							("freed", &size(direct_freed_bytes)),
+							("held", &size(held_bytes.saturating_add(trash_bytes))),
+							("arch", &size(archive_bytes)),
+							("untouched", &untouched.to_string()),
+						],
+					);
+				}
+			}
+			_ if cancelled => {
+				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
+				self.notice = i18n::msg(Msg::JobCancelledKeep).into();
+			}
+			Err(e) => {
+				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
+				self.notice = e;
+			}
+			Ok(Output::ExpandedVhdx(data, vhdx_node)) => {
+				atlas::invalidate(&mut self.atlas);
+				self.notice = i18n::fmt(
+					Msg::NoticeScanDoneFmt,
+					&[
+						("secs", &format!("{secs:.1}")),
+						("nodes", &data.t.len().to_string()),
+						("denied", &data.denied.to_string()),
+					],
+				);
+				self.data = Some(data);
+				self.refresh_basket_visuals();
+				self.active_tab = WorkspaceTab::Explorer;
+				self.modal = ModalKind::None;
+				self.phase = AppPhase::Ready;
+				self.go(vhdx_node, None);
+			}
+			Ok(Output::Compared(data)) => {
+				self.data = Some(data);
+				self.disc.show_growth(true);
+				self.phase = AppPhase::Ready;
+			}
+			Ok(Output::Tree(data)) => {
+				self.records = RecordStore::for_user().map_or_else(Vec::new, |s| s.list(&data.t.root_path));
+				self.records.retain(|r| r.scanned_at < data.t.scanned_at_unix_secs);
+				self.last_scan = Some(PathBuf::from(&data.t.root_path));
+				let record_age_secs = current_unix_secs().saturating_sub(data.t.scanned_at_unix_secs);
+				let nodes = disc::grouped(data.t.len());
+				#[allow(clippy::cast_precision_loss)]
+				let opened_record = record_age_secs as f32 > secs + 3.;
+				self.notice = if opened_record {
+					let age = disc::age_text(record_age_secs);
+					i18n::fmt(Msg::NoticeRecordOpenedFmt, &[("age", &age), ("nodes", &nodes)])
+				} else {
+					i18n::fmt(
+						Msg::NoticeScanDoneFmt,
+						&[
+							("secs", &format!("{secs:.1}")),
+							("nodes", &nodes),
+							("denied", &data.denied.to_string()),
+						],
+					)
+				};
+				self.sort = if data.earlier.is_some() { 5 } else { 1 };
+				self.desc = true;
+				let folded = self.atlas.folded;
+				self.atlas = atlas::Atlas::default();
+				self.disc = disc::Disc::default();
+				self.atlas.folded = folded;
+				self.root = Id(0);
+				self.query.clear();
+				self.missing = false;
+				self.history.clear();
+				self.click = None;
+				self.sync_page = true;
+				self.basket = CleanupBasket::new();
+				self.last_exec_errors.clear();
+				self.last_report = None;
+				self.cleaned_nodes.clear();
+				self.insight_scope_choice.clear();
+				self.insight_detail_scroll = 0;
+				self.insights_offset = 0;
+				self.basket_offset = 0;
+				let host_space = Self::probe_host_volume(&data.t.root_path);
+				self.live_vol_total_override = host_space.map(|(tot, _)| tot);
+				self.live_free_bytes_override = host_space.map(|(_, free)| free);
+				self.live_recycle_bytes = measure_recycle_bin_bytes(Path::new(&data.t.root_path));
+				if self.live_recycle_bytes.is_some_and(|b| b < (16 << 20))
+					&& let Some((rid, _)) = Self::recycle_bin_node(&data)
+				{
+					self.cleaned_nodes.insert(rid);
+				}
+				if self.archive_dest.is_none() {
+					let suggested_arch = data::suggest_default_archive_root(&self.ensure_launcher().storage.clone(), &data.t.root_path);
+					self.archive_dest = suggested_arch;
+				}
+				if data.earlier.is_none()
+					&& let Some(cat) = self.first_non_empty_category(&data)
+				{
+					self.insights_tab = cat;
+					self.selected_insight = self.first_insight_in_category(&data, cat);
+					self.active_tab = WorkspaceTab::Disk;
+				} else {
+					self.active_tab = if data.earlier.is_some() {
+						WorkspaceTab::Explorer
+					} else {
+						WorkspaceTab::Disk
+					};
+					self.selected_insight = None;
+				}
+				self.modal = ModalKind::None;
+				self.context_menu = None;
+				self.phase = AppPhase::Ready;
+				self.data = Some(data);
+				self.refresh_basket_visuals();
+				self.expanded.clear();
+				self.offset = [0; 2];
+				if let Some(prop) = self.pending_proposals_path.take()
+					&& let Err(e) = self.load_mcp_proposals_file(&prop)
+				{
+					self.notice = e;
+				}
+				self.go(Id(0), None);
+			}
+			Ok(Output::Rows(v, q, col, desc)) => {
+				if q != self.query {
+					self.remember();
+				}
+				self.missing = false;
+				self.sync_page = true;
+				self.rows = v;
+				self.sort = col;
+				self.desc = desc;
+				self.query = q;
+				self.selected = self
+					.selected
+					.filter(|n| self.rows.contains(n))
+					.or_else(|| self.rows.first().copied());
+				self.offset[1] = 0;
+				self.active_tab = WorkspaceTab::Explorer;
+				self.phase = AppPhase::Ready;
+				self.notice = i18n::fmt(
+					Msg::NoticeRowsDoneFmt,
+					&[("rows", &self.rows.len().to_string()), ("secs", &format!("{secs:.2}"))],
+				);
+			}
+		}
+	}
+
+	fn rebuild(&mut self) {
+		let Some(d) = &self.data else {
+			return;
+		};
+		self.tree.clear();
+		let mut stack = vec![(Id(0), 0)];
+		while let Some((id, depth)) = stack.pop() {
+			self.tree.push((id, depth));
+			if self.expanded.contains(&id) {
+				stack.extend(d.folders(id).into_iter().rev().map(|n| (n, depth + 1)));
+			}
+		}
+		self.clamp();
+	}
+
+	fn remember(&mut self) {
+		let place = Place {
+			root: self.root,
+			selected: self.selected,
+			offset: self.offset,
+			sort: self.sort,
+			desc: self.desc,
+			query: std::mem::take(&mut self.query),
+			missing: self.missing,
+			rows: std::mem::take(&mut self.rows),
+		};
+		self.history.push_back(place);
+		while self.history.len() > 1
+			&& (self.history.len() > 48 || self.history.iter().map(|p| p.rows.capacity()).sum::<usize>() > 8_000_000)
+		{
+			self.history.pop_front();
+		}
+	}
+
+	fn back(&mut self) {
+		if let Some(p) = self.history.pop_back() {
+			self.root = p.root;
+			self.selected = p.selected;
+			self.sort = p.sort;
+			self.desc = p.desc;
+			self.query = p.query;
+			self.rows = p.rows;
+			self.missing = p.missing;
+			self.hover = None;
+			self.click = None;
+			if let Some(d) = &self.data {
+				let mut a = self.root;
+				while a.is_some() {
+					self.expanded.insert(a);
+					a = d.t.parent[a.0 as usize];
+				}
+			}
+			self.rebuild();
+			self.offset = p.offset;
+			self.sync_page = false;
+		}
+	}
+
+	fn go(&mut self, n: Id, focus: Option<Id>) {
+		self.sync_page = true;
+		self.hover = None;
+		self.click = None;
+		if self.data.is_some() && (self.root != n || !self.query.is_empty() || self.missing) {
+			self.remember();
+		}
+		let Some(d) = &self.data else {
+			return;
+		};
+		self.missing = false;
+		self.root = n;
+		self.query.clear();
+		let mut a = n;
+		while a.is_some() {
+			self.expanded.insert(a);
+			a = d.t.parent[a.0 as usize];
+		}
+		self.rows = d
+			.rows(n, "", self.sort, self.desc, &Meter::default())
+			.expect("in-memory local listing");
+		self.selected = focus.filter(|f| self.rows.contains(f)).or_else(|| self.rows.first().copied());
+		self.offset[1] = 0;
+		self.rebuild();
+		self.reveal();
+	}
+
+	fn reveal(&mut self) {
+		for (k, index) in [
+			self.tree.iter().position(|&(id, _)| id == self.root),
+			self.selected.and_then(|n| self.rows.iter().position(|&i| i == n)),
+		]
+		.into_iter()
+		.enumerate()
+		{
+			if let Some(i) = index
+				&& !(self.offset[k]..self.offset[k] + self.pages(k)).contains(&i)
+			{
+				self.offset[k] = i.saturating_sub(2);
+			}
+		}
+		self.clamp();
+	}
+
+	fn count(&self, k: usize) -> usize {
+		if k == 0 {
+			self.tree.len()
+		} else if self.missing {
+			self.data.as_ref().map_or(0, |d| d.vanished.len())
+		} else {
+			self.rows.len()
+		}
+	}
+
+	fn pages(&self, k: usize) -> usize {
+		if k == 0 { self.tree_page } else { self.page }
+	}
+
+	fn clamp(&mut self) {
+		for k in 0..2 {
+			self.offset[k] = self.offset[k].min(self.count(k).saturating_sub(self.pages(k)));
+		}
+	}
+
+	fn scroll(&mut self, k: usize, by: isize) {
+		if self.is_busy_executing() || self.context_menu.is_some() {
+			return;
+		}
+		match self.modal {
+			ModalKind::Locations => {
+				self.launcher_scroll = self.launcher_scroll.saturating_add_signed(by);
+				return;
+			}
+			ModalKind::ConfirmEmptyTrash | ModalKind::ConfirmCompactVhdx(_) | ModalKind::ConfirmRelease(_) => return,
+			ModalKind::None => {}
+		}
+		if self.active_tab == WorkspaceTab::Custody {
+			self.custody_offset = self
+				.custody_offset
+				.saturating_add_signed(by)
+				.min(self.custody.len().saturating_sub(1));
+			return;
+		}
+		if self.data.is_none() {
+			self.launcher_scroll = self.launcher_scroll.saturating_add_signed(by);
+			return;
+		}
+		match self.active_tab {
+			WorkspaceTab::Suggestions => {
+				if k == 2 {
+					self.insight_detail_scroll = self.insight_detail_scroll.saturating_add_signed(by);
+				} else {
+					self.insights_offset = self.insights_offset.saturating_add_signed(by);
+				}
+			}
+			WorkspaceTab::Basket => {
+				self.basket_offset = self.basket_offset.saturating_add_signed(by);
+			}
+			WorkspaceTab::History => {
+				self.history_offset = self.history_offset.saturating_add_signed(by);
+			}
+			WorkspaceTab::Disk => self.disc.step(by.signum()),
+			WorkspaceTab::Settings | WorkspaceTab::Custody => {}
+			WorkspaceTab::Explorer => {
+				self.sync_page = false;
+				self.offset[k.min(1)] = self.offset[k.min(1)].saturating_add_signed(by);
+				self.clamp();
+				self.hover = None;
+			}
+		}
+	}
+
+	fn hit(&self, x: f32, y: f32) -> Option<Action> {
+		if let Some((_, a)) = self.hits.iter().rev().find(|(b, _)| b.contains(x, y)) {
+			return Some(*a);
+		}
+		if self.modal == ModalKind::None && self.active_tab == WorkspaceTab::Disk && self.data.is_some() {
+			return self.disc.hit(x, y);
+		}
+		if self.modal == ModalKind::None && self.context_menu.is_none() && self.active_tab == WorkspaceTab::Explorer {
+			let mut best: Option<(f32, Action)> = None;
+			for &(b, a) in self.hits.iter().rev() {
+				if matches!(a, Action::Tile(_)) && y >= b.y && y <= b.bottom() && b.w < 8.0 {
+					let dist = (x - (b.x + b.w * 0.5)).abs();
+					if dist <= 4.0 && best.is_none_or(|(d, _)| dist < d) {
+						best = Some((dist, a));
+					}
+				}
+			}
+			if let Some((_, a)) = best {
+				return Some(a);
+			}
+		}
+		None
+	}
+
+	fn drag_to(&mut self, k: usize, y: f32) {
+		self.sync_page = false;
+		if let Some((r, h)) = self.tracks[k] {
+			let f = ((y - r.y) / (r.h - h).max(1.)).clamp(0., 1.);
+			self.offset[k] = (f * self.count(k).saturating_sub(self.pages(k)) as f32).round() as usize;
+		}
+	}
+
+	fn submit(&mut self, bus: &EventLoopProxy<Answer>) {
+		let Some(action) = self.editing else {
+			return;
+		};
+		let v = self.input.value().trim().trim_matches('"').to_owned();
+		if action == Action::Find {
+			if v.is_empty() {
+				self.editing = None;
+				self.input.blur();
+				self.go(self.root, None);
+				return;
+			}
+			if let Some(d) = self.data.clone() {
+				let label = i18n::fmt(Msg::NavSearchFmt, &[("q", &v)]);
+				self.start(bus, label, move |m| Ok(Output::Rows(d.rows(Id(0), &v, 1, true, m)?, v, 1, true)));
+			}
+			return;
+		}
+		let p = PathBuf::from(v);
+		if !p.is_absolute() {
+			self.notice = i18n::msg(Msg::NoticeNeedAbsPath).into();
+			return;
+		}
+		if action == Action::EditArchiveDest {
+			self.editing = None;
+			self.input.blur();
+			self.notice = i18n::fmt(Msg::NoticeArchiveSetFmt, &[("path", &p.display().to_string())]);
+			self.archive_dest = Some(p);
+			self.cached_plan = None;
+			self.persist_settings();
+			if self.data.is_some() && self.active_tab != WorkspaceTab::Settings {
+				self.active_tab = WorkspaceTab::Basket;
+				self.basket_offset = 0;
+			}
+			return;
+		}
+		let label = p.display().to_string();
+		let exclude_dot_dirs = self.exclude_dot_dirs;
+		match action {
+			Action::Scan | Action::Load => {
+				self.launch_path(p, bus);
+			}
+			Action::Save => {
+				if let Some(d) = self.data.clone() {
+					self.start(bus, label, move |m| data::save(&d.t, &p, m).map(Output::Saved));
+				}
+			}
+			Action::Compare => {
+				let current = self.data.clone();
+				self.start(bus, label, move |m| {
+					let t = data::load(&p, m)?;
+					let other = current.ok_or_else(|| i18n::msg(Msg::NoticeNeedOpenFirst).to_owned())?;
+					let data = if other.t.scanned_at_unix_secs >= t.scanned_at_unix_secs {
+						Data::new_with_options(other.t.clone(), Some(&t), m, exclude_dot_dirs)?
+					} else {
+						Data::new_with_options(Arc::new(t), Some(&other.t), m, exclude_dot_dirs)?
+					};
+					Ok(Output::Tree(Arc::new(data)))
+				});
+			}
+			_ => {}
+		}
+	}
+
+	fn launch_path(&mut self, p: PathBuf, bus: &EventLoopProxy<Answer>) {
+		let label = p.display().to_string();
+		let exclude_dot_dirs = self.exclude_dot_dirs;
+		self.last_scan = Some(p.clone());
+		let keep_record = self.keep_records && p.is_dir();
+		self.start(bus, label, move |m| {
+			let t = Arc::new(data::open_any_target(&p, m)?);
+			let data = Data::new_with_options(t.clone(), None, m, exclude_dot_dirs)?;
+			if keep_record && let Some(store) = RecordStore::for_user() {
+				// The result is shown right away. A failed record only means there is nothing to compare with later.
+				std::thread::spawn(move || store.keep(&t));
+			}
+			Ok(Output::Tree(Arc::new(data)))
+		});
+	}
+
+	fn compare_with_record(&mut self, index: usize, bus: &EventLoopProxy<Answer>) {
+		let (Some(d), Some(record)) = (self.data.clone(), self.records.get(index).cloned()) else {
+			return;
+		};
+		let label = i18n::msg(Msg::GrowthLoading).to_owned();
+		self.start(bus, label, move |m| {
+			let old = data::load(&record.path, m)?;
+			Ok(Output::Compared(Arc::new(d.with_earlier(&old, m)?)))
+		});
+	}
+
+	fn copy_wsl_inspect_cmd(&mut self, id: Id) {
+		let Some(d) = &self.data else {
+			return;
+		};
+		let raw = d.path(id);
+		let guest = split_virtual_guest_path(&raw).map_or_else(|| "/".to_owned(), |(_, g)| g);
+		let escaped = guest.replace('\'', "'\\''");
+		let cmd = format!("wsl -- sh -lc 'cd '\''{escaped}'\'' && pwd && du -sh .'");
+		self.notice = match arboard::Clipboard::new().and_then(|mut c| c.set_text(cmd.clone())) {
+			Ok(()) => i18n::fmt(Msg::NoticeCopiedWslCmdFmt, &[("cmd", &cmd)]),
+			Err(e) => e.to_string(),
+		};
+	}
+
+	fn copy_vhdx_compact_cmd(&mut self, id: Id) {
+		let Some(d) = &self.data else {
+			return;
+		};
+		let raw = d.path(id);
+		let vhdx_path = raw
+			.strip_suffix(r"\[vhdx-unreclaimed-slack]")
+			.or_else(|| raw.strip_suffix("/[vhdx-unreclaimed-slack]"))
+			.unwrap_or(&raw);
+		let cmd = format!(
+			"# 1) Stop WSL safely, then compact virtual disk slack (run Optimize-VHD in elevated PowerShell):\nwsl --shutdown\nOptimize-VHD -Path \"{vhdx_path}\" -Mode Full"
+		);
+		self.notice = match arboard::Clipboard::new().and_then(|mut c| c.set_text(cmd)) {
+			Ok(()) => i18n::msg(Msg::NoticeCopiedVhdxCmd).into(),
+			Err(e) => e.to_string(),
+		};
+	}
+
+	fn bulk_select(&mut self, mode: usize) {
+		let Some(d) = self.data.clone() else {
+			return;
+		};
+		let active_cat = self.insights_tab;
+		let now = if d.t.scanned_at_unix_secs > 0 {
+			d.t.scanned_at_unix_secs
+		} else {
+			current_unix_secs()
+		};
+		let mut added_bytes = 0_u64;
+		for ins in &d.insights {
+			if insight_category_index(ins) != active_cat || ins.tier != TrustTier::DirectBasketSafe {
+				continue;
+			}
+			let Some(nid) = ins.node else {
+				continue;
+			};
+			if !self.can_check_node(&d, nid) {
+				continue;
+			}
+			if !d.t.is_virtual_guest_node(nid) && !Path::new(&d.path(nid)).exists() {
+				continue;
+			}
+			match mode {
+				// 1 = 30d+ idle caches only
+				1 => {
+					let mtime = d.t.mtime_unix_secs[nid.0 as usize];
+					if mtime <= 0 || now.saturating_sub(mtime) < 30 * 86_400 {
+						continue;
+					}
+					if let Ok(b) = self.stage_single_for_delete(&d, nid) {
+						added_bytes = added_bytes.saturating_add(b);
+					}
+				}
+				// 2 = incremental caches only across Rust `target/`
+				2 => {
+					if !Self::is_rust_surgical(&d, nid) {
+						continue;
+					}
+					let plan = analyze_rust_target_trim(&d.t, nid, now, 7);
+					if plan.incremental_nodes.is_empty() {
+						continue;
+					}
+					self.unstage_overlapping(&d, nid);
+					for sub in plan.incremental_nodes {
+						let _ = self.basket.stage(
+							&d.t,
+							StagedCandidate {
+								node: sub,
+								action: PlannedAction::MoveToTrash,
+								reclaimable_bytes: d.t.allocated_bytes[sub.0 as usize],
+								reason: plan.incremental_only_impact.to_owned(),
+								proposed_by_mcp: false,
+							},
+						);
+					}
+					added_bytes = added_bytes.saturating_add(plan.incremental_only_bytes);
+				}
+				// 0 = all safe items in the current category
+				_ => {
+					if let Ok(b) = self.stage_single_for_delete(&d, nid) {
+						added_bytes = added_bytes.saturating_add(b);
+					}
+				}
+			}
+		}
+		self.refresh_basket_visuals();
+		if added_bytes > 0 {
+			self.notice = i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))]);
+		}
+	}
+
+	fn add_all_safe_to_basket(&mut self) {
+		let Some(d) = self.data.clone() else {
+			return;
+		};
+		let now = if d.t.scanned_at_unix_secs > 0 {
+			d.t.scanned_at_unix_secs
+		} else {
+			current_unix_secs()
+		};
+		let mut added_bytes = 0_u64;
+		for ins in &d.insights {
+			if ins.tier != TrustTier::DirectBasketSafe || ins.kind == InsightKind::SystemRecycleBin {
+				continue;
+			}
+			let Some(nid) = ins.node else {
+				continue;
+			};
+			if !self.can_check_node(&d, nid) {
+				continue;
+			}
+			if !d.t.is_virtual_guest_node(nid) && !Path::new(&d.path(nid)).exists() {
+				continue;
+			}
+			// For build caches in global 1-click sweep, keep active <7d projects warm by only auto-adding 7d+ idle or surgical dormant profiles
+			if Self::is_rust_surgical(&d, nid) {
+				let plan = analyze_rust_target_trim(&d.t, nid, now, 7);
+				if plan.dormant_profiles_bytes == 0 && !plan.kept_active_profiles.is_empty() {
+					continue;
+				}
+				if let Ok(b) = self.stage_single_for_delete(&d, nid) {
+					added_bytes = added_bytes.saturating_add(b);
+				}
+			} else if ins.kind == InsightKind::RegenerableBuildOrAppCache {
+				let mtime = d.t.mtime_unix_secs[nid.0 as usize];
+				if mtime > 0 && now.saturating_sub(mtime) < 7 * 86_400 {
+					continue;
+				}
+				if let Ok(b) = self.stage_single_for_delete(&d, nid) {
+					added_bytes = added_bytes.saturating_add(b);
+				}
+			} else if let Ok(b) = self.stage_single_for_delete(&d, nid) {
+				added_bytes = added_bytes.saturating_add(b);
+			}
+		}
+		self.refresh_basket_visuals();
+		if added_bytes > 0 {
+			self.notice = i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))]);
+		}
+	}
+
+	fn act(&mut self, a: Action, bus: &EventLoopProxy<Answer>) {
+		use Action::{
+			AddAllSafeToBasket, AdoptMcp, ApplyInsightScope, AskCompactVhdx, AskEmptyRecycleBin, AskRelease, Back, BulkSelectCategory,
+			Cancel, ClearBasket, Close, CloseContextMenu, CloseOverlay, Compare, CompareRecord, ConfirmCompactVhdx, ConfirmEmptyRecycleBin,
+			ConfirmExecClean, ConfirmRelease, Copy, CopyHiberfilOffCmd, CopyVhdxCompactCmd, CopyWslInspectCmd, DirectDeleteSingle,
+			DiscGrowth, DiscList, DiscOpen, DiscPick, DiscReview, DiscUp, DismissMcp, DismissReport, DragSplit, EditArchiveDest,
+			ExportMarkdown, ExportScript, Find, Fold, Go, InsightsTab, JumpToNode, Lang, LaunchQuick, LaunchVolume, Load, Locate, Missing,
+			Open, OpenHistoryDetailLog, OpenSteam, OpenWindowsStorageSettings, PickInsightScope, Reset, RestoreHeld, RevealHeld,
+			RevealNodeOs, RevealOs, Row, Save, Scan, SelectHistory, SelectInsight, SetDeleteDefault, SetDeleteMethod, SetTheme,
+			SetVisualTier, ShowBasket, ShowCustody, ShowDisk, ShowHistory, ShowInsights, ShowLocations, ShowSettings, Sort, StageArchive,
+			StageArchiveInsight, Submit, Tile, Toggle, ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight, ToggleExcludeDotDirs,
+			ToggleKeepRecords, Track, Unpm, Unstage, Up, View,
+		};
+		self.notice.clear();
+		if self.job.is_some() && !matches!(a, Cancel | SetTheme(_) | SetVisualTier(_) | Lang) {
+			self.notice = i18n::msg(Msg::JobBusyWait).into();
+			return;
+		}
+		if !matches!(a, CloseContextMenu) {
+			self.context_menu = None;
+		}
+		match a {
+			CloseContextMenu => {
+				self.context_menu = None;
+			}
+			ShowLocations => {
+				self.editing = None;
+				self.input.blur();
+				self.launcher = Some(data::discover_launcher_inventory());
+				self.launcher_scroll = 0;
+				self.modal = if self.modal == ModalKind::Locations && self.data.is_some() {
+					ModalKind::None
+				} else {
+					ModalKind::Locations
+				};
+			}
+			ShowInsights => {
+				let Some(d) = self.data.clone() else {
+					self.notice = i18n::msg(Msg::NoticeNeedOpenFirst).into();
+					return;
+				};
+				if self.insights_tab >= CATEGORY_COUNT {
+					self.insights_tab = self.first_non_empty_category(&d).unwrap_or(0);
+				}
+				if self.insights_tab == 6 {
+					let _ = self.ensure_steam_games();
+				}
+				if self.selected_insight.is_none() {
+					self.selected_insight = self.first_insight_in_category(&d, self.insights_tab);
+				}
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::Suggestions;
+			}
+			ShowDisk => {
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::Disk;
+			}
+			DiscPick(id) => self.disc.pick(id),
+			DiscOpen(id) => {
+				if let Some(d) = &self.data
+					&& d.dir(id)
+					&& !d.hidden[id.0 as usize]
+					&& d.t.children_of(id).next().is_some()
+				{
+					self.disc.open(id);
+					self.hover = None;
+				}
+			}
+			DiscUp => {
+				if let Some(d) = self.data.clone() {
+					self.disc.up(&d);
+					self.hover = None;
+				}
+			}
+			DiscReview(id) => self.review_from_disc(id),
+			DiscGrowth(on) => {
+				let compared = self.data.as_ref().is_some_and(|d| d.earlier.is_some());
+				if on && !compared && !self.records.is_empty() {
+					self.compare_with_record(0, bus);
+				} else {
+					self.disc.show_growth(on);
+				}
+			}
+			CompareRecord(index) => self.compare_with_record(index, bus),
+			ToggleKeepRecords => {
+				self.keep_records = !self.keep_records;
+				self.persist_settings();
+			}
+			DiscList(id) => {
+				if let Some(d) = self.data.clone() {
+					self.active_tab = WorkspaceTab::Explorer;
+					self.go(d.t.parent[id.0 as usize], Some(id));
+				}
+			}
+			ShowCustody => {
+				self.refresh_custody();
+				self.custody_offset = 0;
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::Custody;
+			}
+			RestoreHeld(index) => self.restore_held(index, bus),
+			RevealHeld(index) => {
+				if let Some(entry) = self.custody.get(index)
+					&& let Err(e) = unpm::reveal_in_file_manager(&entry.folder().join("payload").to_string_lossy())
+				{
+					self.notice = e;
+				}
+			}
+			AskRelease(index) => self.modal = ModalKind::ConfirmRelease(index),
+			ConfirmRelease(index) => {
+				self.modal = ModalKind::None;
+				self.release_held(index, bus);
+			}
+			ShowHistory => {
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::History;
+				if self.selected_history.is_none() && !self.history_logs.is_empty() {
+					self.selected_history = Some(0);
+				}
+			}
+			ShowSettings => {
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::Settings;
+			}
+			CloseOverlay => {
+				if self.modal != ModalKind::None {
+					self.modal = ModalKind::None;
+				} else if self.active_tab == WorkspaceTab::Basket
+					|| self.active_tab == WorkspaceTab::Custody
+					|| self.active_tab == WorkspaceTab::History
+					|| self.active_tab == WorkspaceTab::Settings
+				{
+					self.active_tab = WorkspaceTab::Disk;
+				} else if self.active_tab == WorkspaceTab::Disk {
+					// Going up is all Esc does here; at the drive it stays put and never closes the window.
+					if let Some(d) = self.data.clone() {
+						self.disc.up(&d);
+					}
+				} else {
+					self.active_tab = WorkspaceTab::Disk;
+				}
+			}
+			InsightsTab(tab) => {
+				let t = tab.min(CATEGORY_COUNT - 1);
+				if t == 6 {
+					let _ = self.ensure_steam_games();
+				}
+				self.insights_tab = t;
+				self.insights_offset = 0;
+				self.insight_detail_scroll = 0;
+				self.selected_insight = self.data.as_ref().and_then(|d| self.first_insight_in_category(d, t));
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::Suggestions;
+			}
+			SelectInsight(ins_idx) => {
+				self.selected_insight = Some(ins_idx);
+				self.insight_detail_scroll = 0;
+			}
+			PickInsightScope(target, choice) => {
+				self.insight_scope_choice.insert(target, choice.min(2));
+			}
+			ApplyInsightScope(target) => {
+				if let Some(d) = self.data.clone() {
+					let now = if d.t.scanned_at_unix_secs > 0 {
+						d.t.scanned_at_unix_secs
+					} else {
+						current_unix_secs()
+					};
+					let plan = analyze_rust_target_trim(&d.t, target, now, 7);
+					let default_choice = if plan.dormant_profiles_bytes > plan.incremental_only_bytes {
+						1
+					} else if plan.incremental_only_bytes > 0 {
+						0
+					} else {
+						2
+					};
+					let choice = self.insight_scope_choice.get(&target).copied().unwrap_or(default_choice);
+					let (nodes, total_bytes, reason) = match choice {
+						0 if !plan.incremental_nodes.is_empty() => {
+							(plan.incremental_nodes, plan.incremental_only_bytes, plan.incremental_only_impact)
+						}
+						1 if !plan.dormant_profile_nodes.is_empty() => (
+							plan.dormant_profile_nodes,
+							plan.dormant_profiles_bytes,
+							plan.dormant_profiles_impact,
+						),
+						_ => (plan.full_clean_nodes, plan.full_clean_bytes, plan.full_clean_impact),
+					};
+					self.unstage_overlapping(&d, target);
+					for n in nodes {
+						let _ = self.basket.stage(
+							&d.t,
+							StagedCandidate {
+								node: n,
+								action: PlannedAction::MoveToTrash,
+								reclaimable_bytes: d.t.allocated_bytes[n.0 as usize],
+								reason: reason.to_owned(),
+								proposed_by_mcp: false,
+							},
+						);
+					}
+					self.refresh_basket_visuals();
+					self.notice = i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(total_bytes))]);
+				}
+			}
+			AddAllSafeToBasket => self.add_all_safe_to_basket(),
+			ToggleCheckInsight(ins_idx) => {
+				let Some(d) = self.data.clone() else {
+					return;
+				};
+				let Some(ins) = d.insights.get(ins_idx).cloned() else {
+					return;
+				};
+				let targets = Self::insight_effective_targets(&d, &ins);
+				if targets.is_empty() {
+					return;
+				}
+				if targets.len() == 1 && Some(targets[0]) == ins.node {
+					self.act(ToggleCheck(targets[0]), bus);
+					return;
+				}
+				let any_checked = targets.iter().any(|&n| self.is_target_or_branch_checked(n));
+				if any_checked {
+					for n in targets {
+						self.unstage_overlapping(&d, n);
+					}
+					self.notice = i18n::msg(Msg::NoticeUnchecked).into();
+				} else {
+					for n in targets {
+						if !self.can_check_node(&d, n) {
+							continue;
+						}
+						self.unstage_overlapping(&d, n);
+						let _ = self.basket.stage(
+							&d.t,
+							StagedCandidate {
+								node: n,
+								action: PlannedAction::MoveToTrash,
+								reclaimable_bytes: d.t.allocated_bytes[n.0 as usize],
+								reason: ins.factual_title.clone(),
+								proposed_by_mcp: false,
+							},
+						);
+					}
+					self.refresh_basket_visuals();
+					self.notice = i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))]);
+				}
+			}
+			StageArchiveInsight(ins_idx) => {
+				let Some(dest) = self.archive_dest.clone() else {
+					self.editing = Some(EditArchiveDest);
+					self.set_input_text("");
+					return;
+				};
+				let Some(d) = self.data.clone() else {
+					return;
+				};
+				let Some(ins) = d.insights.get(ins_idx).cloned() else {
+					return;
+				};
+				let targets = Self::insight_effective_targets(&d, &ins);
+				let dest_str = dest.to_string_lossy().into_owned();
+				let mut added = 0_u64;
+				for n in targets {
+					let caps = self.capabilities(&d, n);
+					if !caps.can_stage_archive {
+						continue;
+					}
+					let bytes = d.t.allocated_bytes[n.0 as usize];
+					self.unstage_overlapping(&d, n);
+					if self
+						.basket
+						.stage(
+							&d.t,
+							StagedCandidate {
+								node: n,
+								action: PlannedAction::MoveToArchive {
+									destination_root: dest_str.clone(),
+								},
+								reclaimable_bytes: bytes,
+								reason: ins.factual_title.clone(),
+								proposed_by_mcp: false,
+							},
+						)
+						.is_ok()
+					{
+						added = added.saturating_add(bytes);
+					}
+				}
+				self.refresh_basket_visuals();
+				if added > 0 {
+					self.notice = i18n::fmt(Msg::NoticeCheckedArchFmt, &[("dest", &dest_str), ("size", &size(added))]);
+				}
+			}
+			LaunchVolume(idx) => {
+				let inv = self.ensure_launcher().clone();
+				let ordered = data::ordered_launcher_volumes(&inv.storage);
+				if let Some(entry) = ordered.get(idx) {
+					let p = entry.entry.path.clone();
+					self.launch_path(p, bus);
+				}
+			}
+			LaunchQuick(idx) => {
+				let inv = self.ensure_launcher().clone();
+				if let Some(q) = inv.quick_folders.get(idx) {
+					let p = q.path.clone();
+					self.launch_path(p, bus);
+				}
+			}
+			Scan | Load | Save | Compare | Find | EditArchiveDest => {
+				if self.data.is_none() && !matches!(a, Scan | Load | EditArchiveDest) {
+					self.notice = i18n::msg(Msg::NoticeNeedOpenFirst).into();
+					return;
+				}
+				self.modal = ModalKind::None;
+				self.editing = Some(a);
+				let initial = match a {
+					Find => self.query.clone(),
+					Scan => self.last_scan.as_ref().map_or_else(String::new, |p| p.display().to_string()),
+					EditArchiveDest => self.archive_dest.as_ref().map_or_else(String::new, |p| p.display().to_string()),
+					_ => String::new(),
+				};
+				self.set_input_text(&initial);
+			}
+			Missing => {
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::Explorer;
+				self.missing = !self.missing;
+				self.offset[1] = 0;
+			}
+			Up if self.missing => {
+				self.missing = false;
+				self.offset[1] = 0;
+			}
+			Close => {
+				self.input.blur();
+				self.editing = None;
+			}
+			Submit => self.submit(bus),
+			Cancel => {
+				if let Some(j) = &self.job {
+					j.m.scan.cancelled.store(true, Relaxed);
+				}
+			}
+			SetTheme(t) => {
+				self.theme = t.min(3);
+				self.persist_settings();
+			}
+			SetVisualTier(t) => {
+				self.visual_tier = t.clamp(1, 3);
+				self.persist_settings();
+			}
+			Lang => i18n::cycle(),
+			Unpm => match unpm::launch_bundled_manager() {
+				Ok(msg) | Err(msg) => self.notice = msg,
+			},
+			Reset => {
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::Explorer;
+				self.expanded.clear();
+				self.go(Id(0), None);
+			}
+			Toggle(n) => {
+				if !self.expanded.remove(&n) {
+					self.expanded.insert(n);
+				}
+				self.rebuild();
+			}
+			Back => self.back(),
+			Open(id) | Tile(id) => self.enter_or_expand(id, bus),
+			View(view) => self.set_view(view),
+			Fold => {
+				self.sync_page = true;
+				self.atlas.folded = true;
+				self.reveal();
+			}
+			Go(n) => {
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::Explorer;
+				self.go(n, None);
+			}
+			JumpToNode(n) => {
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::Explorer;
+				if let Some(d) = &self.data {
+					if d.dir(n) {
+						let parent = d.t.parent[n.0 as usize];
+						if parent.is_some() {
+							self.go(parent, Some(n));
+						} else {
+							self.go(n, None);
+						}
+					} else {
+						self.go(d.t.parent[n.0 as usize], Some(n));
+					}
+				}
+			}
+			Row(id) => {
+				self.selected = Some(id);
+				self.reveal_list();
+			}
+			Up => {
+				if self.modal != ModalKind::None {
+					self.modal = ModalKind::None;
+					return;
+				}
+				if self.active_tab != WorkspaceTab::Explorer {
+					self.active_tab = WorkspaceTab::Explorer;
+					return;
+				}
+				if let Some(d) = &self.data {
+					if !self.query.is_empty() {
+						self.go(self.root, None);
+					} else if self.root != Id(0) {
+						self.go(d.t.parent[self.root.0 as usize], Some(self.root));
+					}
+				}
+			}
+			Locate => {
+				if let (Some(d), Some(id)) = (&self.data, self.selected) {
+					self.go(d.t.parent[id.0 as usize], Some(id));
+				}
+			}
+			Copy => {
+				if let (Some(d), Some(id)) = (&self.data, self.selected) {
+					self.notice = match arboard::Clipboard::new().and_then(|mut c| c.set_text(d.path(id))) {
+						Ok(()) => i18n::msg(Msg::NoticeCopiedPath).into(),
+						Err(e) => e.to_string(),
+					};
+				}
+			}
+			CopyWslInspectCmd(id) => self.copy_wsl_inspect_cmd(id),
+			CopyVhdxCompactCmd(id) => self.copy_vhdx_compact_cmd(id),
+			CopyHiberfilOffCmd => {
+				self.notice = match arboard::Clipboard::new().and_then(|mut c| c.set_text("powercfg /h off")) {
+					Ok(()) => i18n::msg(Msg::NoticeCopiedHiberfilCmd).into(),
+					Err(e) => e.to_string(),
+				};
+			}
+			OpenWindowsStorageSettings => {
+				#[cfg(windows)]
+				{
+					if let Err(e) = unpm::open_external_uri("ms-settings:storagesense") {
+						self.notice = e;
+					} else {
+						self.notice = i18n::msg(Msg::NoticeOpenedWinStorage).into();
+					}
+				}
+			}
+			RevealOs => {
+				if let (Some(d), Some(id)) = (&self.data, self.selected) {
+					if d.t.is_virtual_guest_node(id) {
+						self.copy_wsl_inspect_cmd(id);
+						return;
+					}
+					if let Err(e) = unpm::reveal_in_file_manager(&d.path(id)) {
+						self.notice = e;
+					}
+				}
+			}
+			RevealNodeOs(id) => {
+				if let Some(d) = &self.data {
+					if d.t.is_virtual_guest_node(id) {
+						self.copy_wsl_inspect_cmd(id);
+					} else if let Err(e) = unpm::reveal_in_file_manager(&d.path(id)) {
+						self.notice = e;
+					}
+				}
+			}
+			OpenSteam => {
+				if let Err(e) = unpm::open_external_uri("steam://nav/games") {
+					self.notice = e;
+				}
+			}
+			ToggleCheck(id) | DirectDeleteSingle(id) => {
+				let Some(d) = self.data.clone() else {
+					return;
+				};
+				let caps = self.capabilities(&d, id);
+				if caps.can_empty_recycle_bin {
+					self.modal = ModalKind::ConfirmEmptyTrash;
+					return;
+				}
+				if caps.is_staged || caps.is_partial {
+					if matches!(a, DirectDeleteSingle(_)) {
+						self.cached_plan = None;
+						self.active_tab = WorkspaceTab::Basket;
+						self.basket_offset = 0;
+					} else {
+						self.unstage_overlapping(&d, id);
+						self.notice = i18n::msg(Msg::NoticeUnchecked).into();
+					}
+				} else if caps.can_stage_delete {
+					match self.stage_single_for_delete(&d, id) {
+						Ok(_) => {
+							self.notice = i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))]);
+						}
+						Err(e) => self.notice = e,
+					}
+				}
+			}
+			StageArchive(id) => {
+				if let Some(d) = &self.data
+					&& Self::is_vhdx_slack_node(d, id)
+				{
+					self.modal = ModalKind::ConfirmCompactVhdx(id);
+					return;
+				}
+				let Some(dest) = self.archive_dest.clone() else {
+					self.editing = Some(EditArchiveDest);
+					self.set_input_text("");
+					return;
+				};
+				if let Some(d) = self.data.clone() {
+					if !self.capabilities(&d, id).can_stage_archive {
+						return;
+					}
+					let idx = id.0 as usize;
+					let bytes = d.t.allocated_bytes[idx];
+					let dest_str = dest.to_string_lossy().into_owned();
+					let reason = Self::describe_node_reason(&d, id);
+					self.unstage_overlapping(&d, id);
+					match self.basket.stage(
+						&d.t,
+						StagedCandidate {
+							node: id,
+							action: PlannedAction::MoveToArchive {
+								destination_root: dest_str.clone(),
+							},
+							reclaimable_bytes: bytes,
+							reason,
+							proposed_by_mcp: false,
+						},
+					) {
+						Ok(()) => {
+							self.refresh_basket_visuals();
+							self.notice = i18n::fmt(Msg::NoticeCheckedArchFmt, &[("dest", &dest_str), ("size", &size(bytes))]);
+						}
+						Err(e) => self.notice = e.to_owned(),
+					}
+				}
+			}
+			Unstage(id) => {
+				if let Some(d) = self.data.clone() {
+					self.last_exec_errors.remove(&id);
+					self.unstage_overlapping(&d, id);
+					self.notice = i18n::msg(Msg::NoticeUnchecked).into();
+				}
+			}
+			BulkSelectCategory(mode) => self.bulk_select(mode),
+			ShowBasket => {
+				if self.data.is_none() {
+					self.notice = i18n::msg(Msg::NoticeNeedOpenFirst).into();
+					return;
+				}
+				self.cached_plan = None;
+				self.modal = ModalKind::None;
+				self.active_tab = WorkspaceTab::Basket;
+				self.basket_offset = 0;
+			}
+			SetDeleteMethod(direct) => {
+				self.prefer_direct_delete = direct;
+			}
+			SetDeleteDefault(direct) => {
+				self.prefer_direct_delete = direct;
+				self.persist_settings();
+			}
+			ToggleAutoShrinkVhdx => {
+				self.auto_compact_vhdx = !self.auto_compact_vhdx;
+				self.persist_settings();
+			}
+			ToggleExcludeDotDirs => {
+				self.exclude_dot_dirs = !self.exclude_dot_dirs;
+				self.persist_settings();
+				if let Some(d) = self.data.clone() {
+					self.data = Some(d.with_recomputed_insights(self.exclude_dot_dirs));
+					self.selected_insight = None;
+					self.insights_offset = 0;
+					self.refresh_basket_visuals();
+				}
+			}
+			DismissReport => {
+				self.last_report = None;
+				if self.phase == AppPhase::ExecutionReport {
+					self.phase = AppPhase::Ready;
+				}
+			}
+			SelectHistory(idx) => {
+				if idx < self.history_logs.len() {
+					self.selected_history = Some(idx);
+				}
+			}
+			OpenHistoryDetailLog(idx) => {
+				if let Some(path) = self.history_logs.get(idx).and_then(|e| e.detail_log_path.as_deref()) {
+					if let Err(err) = unpm::reveal_in_file_manager(path) {
+						self.notice = err;
+					}
+				} else {
+					"Full detail log file is not recorded for this entry.".clone_into(&mut self.notice);
+				}
+			}
+			AskEmptyRecycleBin => {
+				if self.data.is_some() {
+					self.modal = ModalKind::ConfirmEmptyTrash;
+				}
+			}
+			ConfirmEmptyRecycleBin => self.execute_empty_recycle_bin(bus),
+			AskCompactVhdx(id) => {
+				if self.data.is_some() {
+					self.modal = ModalKind::ConfirmCompactVhdx(id);
+				}
+			}
+			ConfirmCompactVhdx(id) => self.execute_compact_vhdx_now(id, bus),
+			AdoptMcp(id) => {
+				let _ = self.basket.adopt_mcp_proposal(id);
+				self.refresh_basket_visuals();
+			}
+			DismissMcp(id) => {
+				let _ = self.basket.dismiss_mcp_proposal(id);
+				self.refresh_basket_visuals();
+			}
+			ClearBasket => {
+				self.basket = CleanupBasket::new();
+				self.last_exec_errors.clear();
+				self.refresh_basket_visuals();
+				if self.active_tab == WorkspaceTab::Basket {
+					self.active_tab = WorkspaceTab::Suggestions;
+				}
+			}
+			ExportMarkdown => self.export_markdown_file(),
+			ExportScript => self.export_safe_script_file(),
+			ConfirmExecClean => {
+				let direct = self.prefer_direct_delete;
+				self.execute_cleanup_batch(bus, direct);
+			}
+			Sort(i) => {
+				if let Some(d) = self.data.clone() {
+					let desc = if self.sort == i { !self.desc } else { i != 0 };
+					let q = self.query.clone();
+					let root = self.root;
+					self.start(bus, "sort".into(), move |m| {
+						Ok(Output::Rows(d.rows(root, &q, i, desc, m)?, q, i, desc))
+					});
+				}
+			}
+			Track(_) | DragSplit => {}
+		}
+	}
+
+	fn export_markdown_file(&mut self) {
+		let Some(d) = &self.data else {
+			return;
+		};
+		let out_path = unique_export_path("unstorage-report", "md");
+		match File::create_new(&out_path) {
+			Ok(file) => {
+				let mut writer = BufWriter::new(file);
+				if let Err(e) = export_markdown_report(&d.t, Some(&self.basket), None, ExportFilter::default(), &mut writer) {
+					self.notice = e.to_string();
+					return;
+				}
+				let len = out_path.metadata().map_or(0, |m| m.len());
+				self.notice = i18n::fmt(
+					Msg::NoticeSavedFmt,
+					&[("size", &size(len)), ("path", &out_path.display().to_string())],
+				);
+			}
+			Err(e) => self.notice = e.to_string(),
+		}
+	}
+
+	fn export_safe_script_file(&mut self) {
+		let Some(d) = &self.data else {
+			return;
+		};
+		let plan = preflight_cleanup_basket(&d.t, &self.basket, PreflightOptions::default());
+		let (ext, script) = if cfg!(windows) {
+			("ps1", plan.render_powershell_script(false))
+		} else {
+			("sh", plan.render_posix_sh_script(false))
+		};
+		let out_path = unique_export_path("unstorage-cleanup", ext);
+		match File::create_new(&out_path) {
+			Ok(mut file) => {
+				if let Err(e) = file.write_all(script.as_bytes()) {
+					self.notice = e.to_string();
+					return;
+				}
+				self.notice = i18n::fmt(
+					Msg::NoticeSavedFmt,
+					&[("size", &size(script.len() as u64)), ("path", &out_path.display().to_string())],
+				);
+			}
+			Err(e) => self.notice = e.to_string(),
+		}
+	}
+
+	fn execute_empty_recycle_bin(&mut self, bus: &EventLoopProxy<Answer>) {
+		let Some(d) = self.data.clone() else {
+			return;
+		};
+		let recycle_node = Self::recycle_bin_node(&d).map(|(nid, _)| nid);
+		let root_path = PathBuf::from(&d.t.root_path);
+		let free_before = query_volume_space(&root_path).map(|(_, free)| free);
+		let label = i18n::msg(Msg::Cat0Recycle).to_owned();
+		self.start_exec(bus, label, move |m| {
+			m.phase(8, 1);
+			let remaining_bytes = empty_system_recycle_bin(&root_path)?;
+			m.done.store(1, Relaxed);
+			let new_volume_free = query_volume_space(&root_path).map(|(_, free)| free);
+			Ok(Output::RecycleBinEmptied {
+				recycle_node,
+				remaining_bytes,
+				free_before,
+				new_volume_free,
+			})
+		});
+	}
+
+	fn execute_compact_vhdx_now(&mut self, id: Id, bus: &EventLoopProxy<Answer>) {
+		let Some(d) = self.data.clone() else {
+			return;
+		};
+		let raw_src = d.path(id);
+		let Some(vhdx_host) = resolve_vhdx_host_path(&raw_src, &d.t.root_path) else {
+			self.notice = "圧縮対象の .vhdx ファイルパスを特定できませんでした".into();
+			return;
+		};
+		let root_path = PathBuf::from(&d.t.root_path);
+		let free_before = Self::probe_host_volume(&d.t.root_path).map(|(_, free)| free);
+		let label = vhdx_host.display().to_string();
+		self.start_exec(bus, label, move |m| {
+			m.phase(8, 1);
+			let rep = compact_vhdx_file(&vhdx_host)?;
+			m.done.store(1, Relaxed);
+			let probe_root = if root_path.as_os_str().is_empty() {
+				&rep.vhdx_path
+			} else {
+				&root_path
+			};
+			let probe_host = resolve_vhdx_host_path(&probe_root.to_string_lossy(), &probe_root.to_string_lossy())
+				.unwrap_or_else(|| rep.vhdx_path.clone());
+			let new_volume_free = query_volume_space(&probe_host).map(|(_, free)| free);
+			Ok(Output::VhdxCompacted {
+				target_node: id,
+				before_bytes: rep.before_bytes,
+				after_bytes: rep.after_bytes,
+				reclaimed_bytes: rep.reclaimed_bytes,
+				free_before,
+				new_volume_free,
+			})
+		});
+	}
+
+	fn execute_cleanup_batch(&mut self, bus: &EventLoopProxy<Answer>, direct_delete: bool) {
+		let Some(d) = self.data.clone() else {
+			return;
+		};
+		let basket_snapshot = self.basket.clone();
+		let root_path = PathBuf::from(&d.t.root_path);
+		let auto_shrink_vhdx = self.auto_compact_vhdx;
+		let free_before = Self::probe_host_volume(&d.t.root_path).map(|(_, free)| free);
+		let mode = if direct_delete {
+			ExecutionMode::ExecuteDirectDelete
+		} else {
+			ExecutionMode::HoldInCustody
+		};
+		self.last_exec_errors.clear();
+		let label = i18n::msg(Msg::ExecModalTitle).to_owned();
+		self.start_exec(bus, label, move |m| {
+			let plan = preflight_cleanup_basket(
+				&d.t,
+				&basket_snapshot,
+				PreflightOptions {
+					allow_modified_since_scan: true,
+				},
+			);
+			let sample_paths: Vec<String> = plan
+				.items
+				.iter()
+				.take(12)
+				.map(|it| unstorage_core::friendly_display_path(&it.source_path))
+				.collect();
+			let mut vhdx_jobs: Vec<(Option<Id>, PathBuf)> = Vec::new();
+			let non_vhdx_items: Vec<_> = plan
+				.items
+				.iter()
+				.filter(|item| {
+					if matches!(item.action, PlannedAction::CompactVhdxSlack) && item.is_executable() {
+						if let Some(vhdx_host) = resolve_vhdx_host_path(&item.source_path, &plan.root_path) {
+							vhdx_jobs.push((Some(item.node), vhdx_host));
+						}
+						false
+					} else {
+						true
+					}
+				})
+				.cloned()
+				.collect();
+
+			let total_steps = (non_vhdx_items.len() + usize::from(!vhdx_jobs.is_empty() || auto_shrink_vhdx)).max(1);
+			m.phase(8, total_steps);
+			let mut ok = 0_usize;
+			let mut untouched = 0_usize;
+			let mut direct_freed_bytes = 0_u64;
+			let mut trash_bytes = 0_u64;
+			let mut held_bytes = 0_u64;
+			let mut archive_bytes = 0_u64;
+			let mut completed_nodes = Vec::new();
+			let mut failed_errors: Vec<(Id, String)> = Vec::new();
+			let mut executed_items: Vec<ExecutedItemLog> = Vec::new();
+			let mut touched_wsl_distros: HashSet<String> = HashSet::new();
+			let mut compacted_distros: HashSet<String> = HashSet::new();
+			let mut vhdx_before_sum: Option<u64> = None;
+			let mut vhdx_after_sum: Option<u64> = None;
+
+			for (idx, item) in non_vhdx_items.iter().enumerate() {
+				if m.scan.cancelled.load(Relaxed) {
+					let rem = &non_vhdx_items[idx..];
+					untouched += rem.len();
+					for left in rem {
+						executed_items.push(ExecutedItemLog {
+							status: "cancelled".to_owned(),
+							action: "pending".to_owned(),
+							path: left.source_path.clone(),
+							bytes: 0,
+							error: Some("cancelled by user".to_owned()),
+						});
+					}
+					break;
+				}
+				m.done.store(idx, Relaxed);
+				let single_plan = unstorage_core::plan::ValidatedCleanupPlan {
+					root_path: plan.root_path.clone(),
+					scanned_at_unix_secs: plan.scanned_at_unix_secs,
+					items: vec![item.clone()],
+					executable_immediate_freed_bytes: 0,
+					executable_trash_bytes: 0,
+					blocked_item_count: usize::from(!item.is_executable()),
+					missing_item_count: 0,
+					unconfirmed_mcp_proposal_count: 0,
+				};
+				let sum = execute_cleanup_plan_deferred_trim(&single_plan, mode);
+				ok += sum.succeeded_count;
+				untouched += sum.failed_untouched_count + sum.skipped_blocked_count;
+				direct_freed_bytes = direct_freed_bytes.saturating_add(sum.direct_freed_bytes);
+				trash_bytes = trash_bytes.saturating_add(sum.trash_moved_bytes);
+				held_bytes = held_bytes.saturating_add(sum.held_bytes);
+				archive_bytes = archive_bytes.saturating_add(sum.archive_moved_bytes);
+				for outcome in sum.outcomes {
+					match outcome {
+						ItemOutcome::DeletedDirectly {
+							source_path,
+							freed_bytes,
+							locked_skipped_count,
+							kept_count,
+						} => {
+							executed_items.push(ExecutedItemLog {
+								status: "ok".to_owned(),
+								action: "delete_direct".to_owned(),
+								path: source_path.to_string_lossy().into_owned(),
+								bytes: freed_bytes,
+								error: (locked_skipped_count + kept_count > 0)
+									.then(|| format!("in use: {locked_skipped_count}, kept: {kept_count}")),
+							});
+						}
+						ItemOutcome::HeldInCustody {
+							source_path,
+							bytes,
+							locked_skipped_count,
+							kept_count,
+						} => {
+							executed_items.push(ExecutedItemLog {
+								status: "ok".to_owned(),
+								action: "hold_custody".to_owned(),
+								path: source_path.to_string_lossy().into_owned(),
+								bytes,
+								error: (locked_skipped_count + kept_count > 0)
+									.then(|| format!("in use: {locked_skipped_count}, kept: {kept_count}")),
+							});
+						}
+						ItemOutcome::MovedToTrash {
+							source_path,
+							bytes,
+							kept_count,
+							..
+						} => {
+							executed_items.push(ExecutedItemLog {
+								status: "ok".to_owned(),
+								action: "move_to_trash".to_owned(),
+								path: source_path.to_string_lossy().into_owned(),
+								bytes,
+								error: (kept_count > 0).then(|| format!("kept: {kept_count}")),
+							});
+						}
+						ItemOutcome::MovedToArchive {
+							source_path,
+							destination_path,
+							bytes,
+						} => {
+							executed_items.push(ExecutedItemLog {
+								status: "ok".to_owned(),
+								action: "move_to_archive".to_owned(),
+								path: format!("{} -> {}", source_path.display(), destination_path.display()),
+								bytes,
+								error: None,
+							});
+						}
+						ItemOutcome::VhdxCompacted {
+							vhdx_path,
+							reclaimed_bytes,
+							..
+						} => {
+							executed_items.push(ExecutedItemLog {
+								status: "ok".to_owned(),
+								action: "compact_vhdx".to_owned(),
+								path: vhdx_path.to_string_lossy().into_owned(),
+								bytes: reclaimed_bytes,
+								error: None,
+							});
+						}
+						ItemOutcome::ManualVhdxCompactionRequired {
+							vhdx_path,
+							projected_slack_bytes,
+						} => {
+							executed_items.push(ExecutedItemLog {
+								status: "manual".to_owned(),
+								action: "compact_vhdx_manual".to_owned(),
+								path: vhdx_path.to_string_lossy().into_owned(),
+								bytes: projected_slack_bytes,
+								error: None,
+							});
+						}
+						ItemOutcome::DryRunReady {
+							source_path,
+							projected_bytes,
+						} => {
+							executed_items.push(ExecutedItemLog {
+								status: "dry_run".to_owned(),
+								action: "dry_run".to_owned(),
+								path: source_path.to_string_lossy().into_owned(),
+								bytes: projected_bytes,
+								error: None,
+							});
+						}
+						ItemOutcome::FailedUntouched { source_path, error } => {
+							executed_items.push(ExecutedItemLog {
+								status: "failed".to_owned(),
+								action: "untouched".to_owned(),
+								path: source_path.to_string_lossy().into_owned(),
+								bytes: 0,
+								error: Some(error.clone()),
+							});
+							failed_errors.push((item.node, error));
+						}
+						ItemOutcome::SkippedBlocked { source_path, reason } => {
+							executed_items.push(ExecutedItemLog {
+								status: "skipped".to_owned(),
+								action: "blocked".to_owned(),
+								path: source_path.to_string_lossy().into_owned(),
+								bytes: 0,
+								error: Some(reason.clone()),
+							});
+							failed_errors.push((item.node, reason));
+						}
+					}
+				}
+				if sum.succeeded_count > 0 {
+					completed_nodes.push(item.node);
+					if let Some((vhdx_host, _)) = parse_wsl_virtual_target(&item.source_path, &plan.root_path) {
+						if direct_delete && let Ok(distro) = resolve_wsl_distro_for_vhdx(&vhdx_host) {
+							touched_wsl_distros.insert(distro);
+						}
+						if auto_shrink_vhdx {
+							vhdx_jobs.push((None, vhdx_host));
+						}
+					}
+				}
+				m.done.store(idx + 1, Relaxed);
+			}
+
+			if !m.scan.cancelled.load(Relaxed) && !vhdx_jobs.is_empty() {
+				let mut seen_vhdx: HashSet<String> = HashSet::new();
+				for (opt_node, vhdx_host) in vhdx_jobs {
+					let key = vhdx_host.to_string_lossy().to_ascii_lowercase();
+					if seen_vhdx.insert(key) {
+						match compact_vhdx_file(&vhdx_host) {
+							Ok(rep) => {
+								if let Some(d_name) = rep.distro {
+									compacted_distros.insert(d_name);
+								}
+								vhdx_before_sum = Some(vhdx_before_sum.unwrap_or(0).saturating_add(rep.before_bytes));
+								vhdx_after_sum = Some(vhdx_after_sum.unwrap_or(0).saturating_add(rep.after_bytes));
+								executed_items.push(ExecutedItemLog {
+									status: "ok".to_owned(),
+									action: "compact_vhdx".to_owned(),
+									path: vhdx_host.to_string_lossy().into_owned(),
+									bytes: rep.reclaimed_bytes,
+									error: None,
+								});
+								if opt_node.is_some() {
+									ok += 1;
+									direct_freed_bytes = direct_freed_bytes.saturating_add(rep.reclaimed_bytes);
+								}
+								if let Some(nid) = opt_node {
+									completed_nodes.push(nid);
+								}
+								for idx_n in 0..d.t.len() {
+									let nid = Id(idx_n as u32);
+									if Self::is_vhdx_slack_node(&d, nid)
+										&& resolve_vhdx_host_path(&d.t.node_path(nid), &d.t.root_path)
+											.is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&vhdx_host.to_string_lossy()))
+									{
+										completed_nodes.push(nid);
+									}
+								}
+							}
+							Err(err) if opt_node.is_none() => {
+								executed_items.push(ExecutedItemLog {
+									status: "skipped".to_owned(),
+									action: "compact_vhdx_auto".to_owned(),
+									path: vhdx_host.to_string_lossy().into_owned(),
+									bytes: 0,
+									error: Some(err),
+								});
+							}
+							Err(err) => {
+								executed_items.push(ExecutedItemLog {
+									status: "failed".to_owned(),
+									action: "compact_vhdx".to_owned(),
+									path: vhdx_host.to_string_lossy().into_owned(),
+									bytes: 0,
+									error: Some(err.clone()),
+								});
+								untouched += 1;
+								if let Some(nid) = opt_node {
+									failed_errors.push((nid, err));
+								}
+							}
+						}
+					} else if let Some(nid) = opt_node {
+						ok += 1;
+						completed_nodes.push(nid);
+					}
+				}
+				m.done.store(total_steps, Relaxed);
+			}
+
+			// Run `fstrim /` ONCE per unique WSL2 distro whose files were deleted without a full VHDX compaction.
+			for distro in touched_wsl_distros {
+				if !compacted_distros.contains(&distro) {
+					trim_wsl_distro(&distro);
+				}
+			}
+
+			let probe_host = resolve_vhdx_host_path(&d.t.root_path, &d.t.root_path).unwrap_or_else(|| root_path.clone());
+			let new_volume_free = query_volume_space(&probe_host).map(|(_, free)| free);
+			Ok(Output::Executed {
+				ok,
+				untouched,
+				direct_freed_bytes,
+				trash_bytes,
+				held_bytes,
+				archive_bytes,
+				completed_nodes,
+				failed_errors,
+				free_before,
+				new_volume_free,
+				vhdx_before: vhdx_before_sum,
+				vhdx_after: vhdx_after_sum,
+				sample_paths,
+				executed_items,
+			})
+		});
+	}
+
+	fn set_view(&mut self, view: View) {
+		let visible = self
+			.selected
+			.is_some_and(|id| self.rows.iter().skip(self.offset[1]).take(self.page).any(|&n| n == id));
+		self.view = view;
+		self.atlas.folded = false;
+		self.hover = None;
+		self.sync_page = visible;
+	}
+
+	fn pointer_action(&mut self, a: Action, x: f32, y: f32) -> Action {
+		let last = self.click.take();
+		if let Action::Row(n) | Action::DiscPick(n) = a {
+			if let Some((id, time, px, py)) = last
+				&& id == n
+				&& time.elapsed().as_millis() <= 450
+				&& (x - px).abs() <= 5.
+				&& (y - py).abs() <= 5.
+			{
+				return if matches!(a, Action::DiscPick(_)) {
+					Action::DiscOpen(n)
+				} else {
+					Action::Open(n)
+				};
+			}
+			self.click = Some((n, Instant::now(), x, y));
+		}
+		a
+	}
+
+	fn enter_or_expand(&mut self, n: Id, bus: &EventLoopProxy<Answer>) {
+		let Some(d) = self.data.clone() else {
+			return;
+		};
+		self.hover = None;
+		if d.dir(n) {
+			self.go(n, None);
+		} else if d.is_unexpanded_vhdx(n) {
+			let vhdx_path = PathBuf::from(d.path(n));
+			let label = vhdx_path.display().to_string();
+			let earlier_unix = d.earlier;
+			let before_clone = d.before.clone();
+			let vanished_clone = d.vanished.clone();
+			let exclude_dot_dirs = self.exclude_dot_dirs;
+			self.start(bus, label, move |m| {
+				m.phase(7, 1);
+				let mut cloned = (*d.t).clone();
+				expand_vhdx_node_in_tree(&mut cloned, n, &vhdx_path, None).map_err(|e| e.to_string())?;
+				let mut next_data = Data::new_with_options(Arc::new(cloned), None, m, exclude_dot_dirs)?;
+				if let Some(ts) = earlier_unix {
+					next_data.earlier = Some(ts);
+					next_data.before = before_clone;
+					next_data.before.resize(next_data.t.len(), 0);
+					next_data.vanished = vanished_clone;
+				}
+				Ok(Output::ExpandedVhdx(Arc::new(next_data), n))
+			});
+		} else {
+			self.go(d.t.parent[n.0 as usize], Some(n));
+		}
+	}
+
+	fn reveal_list(&mut self) {
+		if let Some(index) = self.selected.and_then(|id| self.rows.iter().position(|&n| n == id)) {
+			if index < self.offset[1] {
+				self.offset[1] = index;
+			} else if index >= self.offset[1] + self.page {
+				self.offset[1] = (index + 1).saturating_sub(self.page);
+			}
+		}
+	}
+}
+
+fn current_unix_secs() -> i64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
+fn unique_export_path(prefix: &str, ext: &str) -> PathBuf {
+	let ts = current_unix_secs();
+	let base_dir = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+	for seq in 0..1000_u32 {
+		let file_name = if seq == 0 {
+			format!("{prefix}-{ts}.{ext}")
+		} else {
+			format!("{prefix}-{ts}-{seq}.{ext}")
+		};
+		let candidate = base_dir.join(file_name);
+		if !candidate.exists() {
+			return candidate;
+		}
+	}
+	base_dir.join(format!("{prefix}-{ts}-fallback.{ext}"))
+}

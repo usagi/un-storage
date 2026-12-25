@@ -1,0 +1,503 @@
+use super::super::capabilities::evaluate_node_capabilities;
+use super::super::i18n::{self, Msg};
+use super::super::persistence::{
+	AppSettings, ExecutedItemLog, ExecutionLogEntry, append_execution_log_to, load_execution_logs_from, load_settings_from,
+	save_settings_to, write_run_detail_log_to,
+};
+use super::*;
+use unstorage_core::ColdDataPolicy;
+
+fn build_sample_state() -> (State, Id, Id, Id, Id, Id, Id, Id) {
+	let now = 1_800_000_000_i64;
+	let mut t = ArenaTree::with_capacity(24);
+	t.root_path = "C:/workspace/project".into();
+	t.scanned_at_unix_secs = now;
+	t.volume_total_bytes = 1_000_000_000_000;
+	t.volume_free_bytes = 250_000_000_000;
+	let root = t.add_node(Id::NONE, "project", 0, 0, now, Flags::IS_DIR);
+	let bin = t.add_node(root, "$Recycle.Bin", 0, 0, now, Flags::IS_DIR);
+	t.add_node(bin, "deleted.iso", 4_000_000_000, 4_000_000_000, now, Flags::default());
+	let git = t.add_node(root, ".git", 0, 0, now, Flags::IS_DIR);
+	let git_obj = t.add_node(git, "objects.pack", 1024, 4096, now, Flags::default());
+	t.add_node(root, "Cargo.toml", 512, 4096, now, Flags::default());
+	let target = t.add_node(root, "target", 0, 0, now, Flags::IS_DIR);
+	let debug = t.add_node(target, "debug", 0, 0, now, Flags::IS_DIR);
+	let inc = t.add_node(debug, "incremental", 0, 0, now, Flags::IS_DIR);
+	t.add_node(inc, "cache.bin", 250_000_000, 250_003_456, now, Flags::default());
+	t.add_node(debug, "app.exe", 120_000_000, 120_001_536, now, Flags::default());
+	t.add_node(debug, "app.d", 0, 0, now, Flags::default());
+	t.add_node(debug, ".cargo-lock", 0, 0, now, Flags::default());
+	t.add_node(debug, "deps", 0, 0, now, Flags::IS_DIR);
+	let vhdx = t.add_node(root, "ext4.vhdx", 0, 0, now, Flags::IS_DIR.union(Flags::IS_VIRTUAL_FS_MOUNT));
+	let slack = t.add_node(
+		vhdx,
+		"[vhdx-unreclaimed-slack]",
+		5_000_000_000,
+		5_000_000_000,
+		now,
+		Flags::default(),
+	);
+	t.category[slack.0 as usize] = unstorage_core::ReclaimCategory::VirtualDiskSlack;
+	let rootfs = t.add_node(vhdx, "[rootfs]", 0, 0, now, Flags::IS_DIR);
+	let home = t.add_node(rootfs, "home", 0, 0, now, Flags::IS_DIR);
+	let devuser = t.add_node(home, "dev", 0, 0, now, Flags::IS_DIR);
+	let wsl_work = t.add_node(devuser, "build-out", 0, 0, now, Flags::IS_DIR);
+	t.add_node(wsl_work, "weights.bin", 2_000_000_000, 2_000_000_000, now, Flags::default());
+	t.rollup_subtree_sizes();
+	t.refine_semantic_categories(now, ColdDataPolicy::default());
+
+	let m = Meter::default();
+	let d = Arc::new(Data::new(Arc::new(t), None, &m).unwrap());
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d)));
+	(s, bin, git_obj, target, inc, slack, devuser, wsl_work)
+}
+
+#[test]
+fn equal_sizes_share_rank() {
+	let leaders = [Id(2), Id(1), Id(0), Id(3), Id(4), Id(5)];
+	let sizes = [40, 50, 50, 30, 20, 10];
+	assert_eq!(
+		std::array::from_fn::<_, 6, _>(|i| atlas::place(&leaders, &sizes, i)),
+		[1, 1, 3, 4, 5, 6]
+	);
+}
+
+#[test]
+fn cancellation_does_not_publish_a_partial_scan() {
+	let p = ScanProgress::default();
+	p.cancelled.store(true, Relaxed);
+	let e = scan_with_progress(Path::new("."), &ScanOptions::default(), &p).unwrap_err();
+	assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn capability_matrix_enforces_safety_and_execution_lockout() {
+	let (mut s, bin, git_obj, target, inc, slack, devuser, wsl_work) = build_sample_state();
+	let d = s.data.clone().unwrap();
+
+	// Protected OS/VCS/home root
+	let cap_git = evaluate_node_capabilities(&s, &d, git_obj);
+	assert!(cap_git.is_protected);
+	assert!(!cap_git.can_stage_delete);
+	assert!(!cap_git.can_stage_archive);
+
+	let cap_home = evaluate_node_capabilities(&s, &d, devuser);
+	assert!(cap_home.is_protected);
+	assert!(!cap_home.can_stage_delete);
+	assert!(cap_home.can_copy_wsl_cmd);
+
+	// WSL2 user directory
+	let cap_wsl = evaluate_node_capabilities(&s, &d, wsl_work);
+	assert!(cap_wsl.can_stage_delete);
+	assert!(cap_wsl.can_stage_archive);
+	assert!(cap_wsl.can_copy_wsl_cmd);
+	assert!(!cap_wsl.can_open_in_os);
+
+	// VHDX slack
+	let cap_slack = evaluate_node_capabilities(&s, &d, slack);
+	assert!(cap_slack.can_compact_vhdx_now);
+	assert!(cap_slack.can_stage_delete);
+	assert!(!cap_slack.can_stage_archive);
+	assert!(!cap_slack.can_open_in_os);
+
+	// Rust target surgical scope
+	let cap_target = evaluate_node_capabilities(&s, &d, target);
+	assert!(cap_target.can_pick_rust_scope);
+	assert!(cap_target.can_stage_delete);
+
+	// Recycle bin: non-empty vs empty
+	s.cleaned_nodes.remove(&bin);
+	s.live_recycle_bytes = Some(4_000_000_000);
+	let cap_bin_full = evaluate_node_capabilities(&s, &d, bin);
+	assert!(cap_bin_full.can_empty_recycle_bin);
+	assert!(!cap_bin_full.can_stage_delete);
+
+	s.live_recycle_bytes = Some(1024);
+	let cap_bin_empty = evaluate_node_capabilities(&s, &d, bin);
+	assert!(!cap_bin_empty.can_empty_recycle_bin);
+	assert!(cap_bin_empty.is_cleaned);
+
+	// Executing phase locks out every mutating operation
+	s.phase = AppPhase::Executing;
+	let cap_inc_busy = evaluate_node_capabilities(&s, &d, inc);
+	assert!(!cap_inc_busy.can_stage_delete);
+	assert!(!cap_inc_busy.can_stage_archive);
+	assert!(!evaluate_node_capabilities(&s, &d, slack).can_compact_vhdx_now);
+	assert!(!evaluate_node_capabilities(&s, &d, target).can_pick_rust_scope);
+}
+
+#[test]
+fn persistence_round_trip_and_unknown_keys() {
+	let tmp_dir = std::env::temp_dir().join(format!("unstorage-persist-test-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&tmp_dir);
+	std::fs::create_dir_all(&tmp_dir).unwrap();
+
+	let settings_path = tmp_dir.join("settings.json");
+	let cfg = AppSettings {
+		theme: 3,
+		visual_tier: 2,
+		archive_dest: Some(PathBuf::from("D:/Archive")),
+		auto_compact_vhdx: false,
+		prefer_direct_delete: false,
+		exclude_dot_dirs: false,
+		keep_records: false,
+		split_ratio: 0.31,
+		win_width: Some(1500.0),
+		win_height: Some(900.0),
+		win_x: Some(40),
+		win_y: Some(60),
+	};
+	save_settings_to(&settings_path, &cfg).unwrap();
+
+	// Inject an unknown future key and confirm graceful forward-compatible load
+	let mut raw = std::fs::read_to_string(&settings_path).unwrap();
+	let pos = raw.rfind('}').unwrap();
+	raw.insert_str(pos, ", \"future_field\": \"keep_ignoring\"\n");
+	std::fs::write(&settings_path, raw).unwrap();
+
+	let loaded = load_settings_from(&settings_path);
+	assert_eq!(loaded.theme, 3);
+	assert_eq!(loaded.visual_tier, 2);
+	assert_eq!(loaded.archive_dest, Some(PathBuf::from("D:/Archive")));
+	assert!(!loaded.auto_compact_vhdx);
+	assert!(!loaded.prefer_direct_delete);
+	assert!(!loaded.exclude_dot_dirs);
+	assert!(!loaded.keep_records);
+	assert!((loaded.split_ratio - 0.31).abs() < 0.001);
+	assert_eq!(loaded.win_width, Some(1500.0));
+	assert_eq!(loaded.win_height, Some(900.0));
+	assert_eq!(loaded.win_x, Some(40));
+	assert_eq!(loaded.win_y, Some(60));
+
+	// Files from before the safer defaults must not carry the old direct-delete default over.
+	std::fs::write(&settings_path, r#"{"prefer_direct_delete": true, "auto_compact_vhdx": true}"#).unwrap();
+	let migrated = load_settings_from(&settings_path);
+	assert!(!migrated.prefer_direct_delete);
+	assert!(!migrated.auto_compact_vhdx);
+	let chosen = AppSettings {
+		prefer_direct_delete: true,
+		..AppSettings::default()
+	};
+	save_settings_to(&settings_path, &chosen).unwrap();
+	assert!(load_settings_from(&settings_path).prefer_direct_delete);
+
+	// Lossless per-run detail log (50 items -> 50 lines, zero truncation!)
+	let detail_items: Vec<ExecutedItemLog> = (0..50)
+		.map(|i| ExecutedItemLog {
+			status: if i == 49 { "failed" } else { "ok" }.to_owned(),
+			action: "delete_direct".to_owned(),
+			path: format!("C:/workspace/proj_{i}/target"),
+			bytes: 1024 * (i + 1),
+			error: (i == 49).then(|| "Access denied".to_owned()),
+		})
+		.collect();
+	let detail_path = write_run_detail_log_to(&tmp_dir, 1_700_003_600, &detail_items).unwrap();
+	let detail_lines: Vec<_> = std::fs::read_to_string(&detail_path).unwrap().lines().map(str::to_owned).collect();
+	assert_eq!(detail_lines.len(), 50);
+	assert!(detail_lines[49].contains("proj_49/target"));
+	assert!(detail_lines[49].contains("Access denied"));
+
+	// Execution log append-only round-trip (newest first)
+	let log_path = tmp_dir.join("history.jsonl");
+	append_execution_log_to(
+		&log_path,
+		&ExecutionLogEntry {
+			timestamp_unix: 1_700_000_000,
+			root_path: "C:/workspace".into(),
+			ok_count: 3,
+			failed_count: 0,
+			freed_bytes: 1_000_000,
+			trash_bytes: 0,
+			held_bytes: 0,
+			archive_bytes: 0,
+			vhdx_before: None,
+			vhdx_after: None,
+			free_before: Some(10_000),
+			free_after: Some(1_010_000),
+			first_error: None,
+			sample_paths: vec!["C:/workspace/target".into()],
+			detail_log_path: None,
+		},
+	)
+	.unwrap();
+	append_execution_log_to(
+		&log_path,
+		&ExecutionLogEntry {
+			timestamp_unix: 1_700_003_600,
+			root_path: "C:/workspace/ext4.vhdx".into(),
+			ok_count: 1,
+			failed_count: 1,
+			freed_bytes: 500_000,
+			trash_bytes: 0,
+			held_bytes: 0,
+			archive_bytes: 0,
+			vhdx_before: Some(2_000_000),
+			vhdx_after: Some(1_500_000),
+			free_before: Some(1_010_000),
+			free_after: Some(1_510_000),
+			first_error: Some("Access denied".into()),
+			sample_paths: vec!["[WSL2] /home/dev/cache".into()],
+			detail_log_path: Some(detail_path.to_string_lossy().into_owned()),
+		},
+	)
+	.unwrap();
+	let logs = load_execution_logs_from(&log_path, 10);
+	assert_eq!(logs.len(), 2);
+	assert_eq!(logs[0].failed_count, 1);
+	assert_eq!(logs[0].first_error.as_deref(), Some("Access denied"));
+	assert_eq!(logs[0].detail_log_path.as_deref(), Some(detail_path.to_string_lossy().as_ref()));
+	assert_eq!(logs[1].ok_count, 3);
+	assert_eq!(logs[1].detail_log_path, None);
+
+	let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
+	let (mut s, _bin, _git_obj, target, inc, slack, _devuser, _wsl_work) = build_sample_state();
+	i18n::set_pref_for_test(1);
+	assert_eq!(i18n::msg(Msg::HdrHistory), "記録");
+	assert_eq!(i18n::msg(Msg::HdrSettings), "設定");
+	i18n::set_pref_for_test(2);
+	assert_eq!(i18n::msg(Msg::HdrHistory), "History");
+	assert_eq!(i18n::msg(Msg::HdrSettings), "Settings");
+
+	// Stage `inc` into Basket + seed history log + ExecutionReport banner
+	s.basket
+		.stage(
+			&s.data.as_ref().unwrap().t,
+			StagedCandidate {
+				node: inc,
+				action: PlannedAction::MoveToTrash,
+				reclaimable_bytes: 250_003_456,
+				proposed_by_mcp: false,
+				reason: "Rust incremental cache".into(),
+			},
+		)
+		.unwrap();
+	s.refresh_basket_visuals();
+	assert!(s.basket_exact.contains_key(&inc));
+	assert_eq!(s.basket_branch_bytes_for(target), 250_003_456);
+	s.history_logs.push(ExecutionLogEntry {
+		timestamp_unix: 1_800_000_000,
+		root_path: "C:/workspace/project".into(),
+		ok_count: 2,
+		failed_count: 1,
+		freed_bytes: 500_000_000,
+		trash_bytes: 0,
+		held_bytes: 0,
+		archive_bytes: 0,
+		vhdx_before: Some(10_000_000_000),
+		vhdx_after: Some(9_500_000_000),
+		free_before: Some(250_000_000_000),
+		free_after: Some(250_500_000_000),
+		first_error: Some("Permission denied".into()),
+		sample_paths: vec!["C:/workspace/project/target".into()],
+		detail_log_path: Some("C:/workspace/runs/run-1800000000.jsonl".into()),
+	});
+	s.selected_history = Some(0);
+	s.last_report = Some(ExecutionReportData {
+		ok_count: 2,
+		failed_count: 1,
+		freed_bytes: 500_000_000,
+		trash_bytes: 0,
+		held_bytes: 0,
+		free_before: Some(250_000_000_000),
+		free_after: Some(250_500_000_000),
+		vhdx_before: Some(10_000_000_000),
+		vhdx_after: Some(9_500_000_000),
+		first_error: Some("Permission denied".into()),
+	});
+
+	let held_dir = std::env::temp_dir().join(format!("unstorage-custody-ui-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&held_dir);
+	let store = CustodyStore::at(held_dir.join("home"));
+	for name in ["first", "second"] {
+		let item = held_dir.join("work").join(name).join("target");
+		std::fs::create_dir_all(&item).unwrap();
+		std::fs::write(item.join("a.rlib"), vec![0; 4096]).unwrap();
+		store.hold(&item, i64::MAX).unwrap();
+	}
+	s.custody = store.entries();
+	assert_eq!(s.custody.len(), 2);
+	let _ = std::fs::remove_dir_all(&held_dir);
+
+	let d = s.data.clone().unwrap();
+	let mut old = (*d.t).clone();
+	old.scanned_at_unix_secs -= 86_400;
+	for node in [target, Id(0)] {
+		old.allocated_bytes[node.0 as usize] -= 200_000_000;
+	}
+	let compared = Arc::new(d.with_earlier(&old, &Meter::default()).unwrap());
+	s.records = (1..9)
+		.map(|days| Record {
+			path: PathBuf::from("record.unsnap"),
+			scanned_at: d.t.scanned_at_unix_secs - days * 86_400,
+			allocated_bytes: 1,
+		})
+		.collect();
+
+	let Ok(mut fonts) = Fonts::system() else {
+		return;
+	};
+	fonts.tabular_digits(true);
+	for &(win_w, win_h) in &[(1080_f32, 620_f32), (1420_f32, 854_f32)] {
+		for pref in [1_usize, 2_usize] {
+			i18n::set_pref_for_test(pref);
+			for dpi in [1_f32, 1.25, 1.5, 2.] {
+				let width = (win_w * dpi) as usize;
+				let mut pixels = vec![0; width * (win_h * dpi) as usize];
+				s.modal = ModalKind::None;
+				s.context_menu = None;
+
+				// Explorer × 4 views × 3 themes
+				s.active_tab = WorkspaceTab::Explorer;
+				for view in [View::Fusion, View::Layers, View::Bars, View::Lens] {
+					s.set_view(view);
+					for theme in 0..3 {
+						s.theme = theme;
+						let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+						s.draw(&mut c, win_w, win_h, dpi);
+						assert_hits_valid(&s, win_w, win_h, dpi, &format!("Explorer/{view:?}/t{theme}/p{pref}"));
+					}
+				}
+
+				// Explorer + Context Menu
+				s.theme = 0;
+				s.context_menu = Some(ContextMenuState {
+					node: target,
+					x: win_w - 40.,
+					y: win_h - 40.,
+				});
+				{
+					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+					s.draw(&mut c, win_w, win_h, dpi);
+					assert_hits_valid(&s, win_w, win_h, dpi, &format!("ContextMenu/p{pref}"));
+				}
+				s.context_menu = None;
+
+				// Suggestions (all 7 categories), Basket (with ExecutionReport), History, Settings
+				for tab_idx in 0..CATEGORY_COUNT {
+					s.active_tab = WorkspaceTab::Suggestions;
+					s.insights_tab = tab_idx;
+					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+					s.draw(&mut c, win_w, win_h, dpi);
+					assert_hits_valid(&s, win_w, win_h, dpi, &format!("Suggestions/c{tab_idx}/p{pref}"));
+				}
+				for tab in [
+					WorkspaceTab::Disk,
+					WorkspaceTab::Basket,
+					WorkspaceTab::Custody,
+					WorkspaceTab::History,
+					WorkspaceTab::Settings,
+				] {
+					s.active_tab = tab;
+					for tier in [1_u8, 2, 3] {
+						s.visual_tier = tier;
+						s.theme = 3;
+						let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+						s.draw(&mut c, win_w, win_h, dpi);
+						assert_hits_valid(&s, win_w, win_h, dpi, &format!("{tab:?}/tier{tier}/p{pref}"));
+					}
+				}
+				s.visual_tier = 3;
+				s.theme = 0;
+
+				// Disk › What Grew, before and after a comparison
+				s.active_tab = WorkspaceTab::Disk;
+				s.disc.show_growth(true);
+				for data in [d.clone(), compared.clone()] {
+					s.data = Some(data);
+					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+					s.draw(&mut c, win_w, win_h, dpi);
+					assert_hits_valid(&s, win_w, win_h, dpi, &format!("Growth/p{pref}"));
+				}
+				s.disc.show_growth(false);
+				s.data = Some(d.clone());
+
+				// Modals
+				for modal in [
+					ModalKind::Locations,
+					ModalKind::ConfirmEmptyTrash,
+					ModalKind::ConfirmCompactVhdx(slack),
+					ModalKind::ConfirmRelease(Some(0)),
+					ModalKind::ConfirmRelease(None),
+				] {
+					s.modal = modal;
+					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+					s.draw(&mut c, win_w, win_h, dpi);
+					assert_hits_valid(&s, win_w, win_h, dpi, &format!("{modal:?}/p{pref}"));
+				}
+				s.modal = ModalKind::None;
+			}
+		}
+	}
+	i18n::set_pref_for_test(0);
+}
+
+fn assert_hits_valid(s: &State, win_w: f32, win_h: f32, dpi: f32, ctx: &str) {
+	for (b, a) in &s.hits {
+		assert!(
+			b.x >= -0.1 && b.y >= -0.1 && b.right() <= win_w + 0.2 && b.bottom() <= win_h + 0.2,
+			"out of bounds in {ctx} ({win_w}x{win_h} dpi={dpi}): {a:?} {b:?}"
+		);
+		// Skip backdrop-close polygons that intentionally sit beneath modal/menu panels,
+		// and background controls covered by the floating context menu dismiss catcher.
+		if matches!(a, Action::CloseOverlay | Action::CloseContextMenu) && (b.w > 200. || b.h > 200.) {
+			continue;
+		}
+		let mid = |x: f32| ((x * dpi).floor() + 0.5) / dpi;
+		assert_eq!(
+			s.hit(mid(b.x + b.w * 0.5), mid(b.y + b.h * 0.5)),
+			Some(*a),
+			"center hit mismatch in {ctx} ({win_w}x{win_h} dpi={dpi}): {a:?} {b:?}"
+		);
+	}
+}
+
+#[test]
+fn progress_and_real_tree_navigation() {
+	let m = Meter::default();
+	let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+	let rep = scan_with_progress(&dir, &ScanOptions::default(), &m.scan).unwrap();
+	assert_eq!(m.scan.pending.load(Relaxed), 0);
+	assert_eq!(m.scan.folders.load(Relaxed), rep.directories_scanned);
+	assert_eq!(m.scan.entries.load(Relaxed) + 1, rep.tree.len());
+	assert_eq!(m.scan.assembled.load(Relaxed), rep.tree.len());
+	let d = Arc::new(Data::new(Arc::new(rep.tree), None, &m).unwrap());
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d.clone())));
+	let n = s.rows.iter().copied().find(|&n| d.dir(n)).unwrap();
+	s.go(n, None);
+	assert!(s.expanded.contains(&Id(0)) && s.expanded.contains(&n));
+	s.go(Id(0), Some(n));
+	assert_eq!(s.selected, Some(n));
+	assert!(s.expanded.contains(&n));
+	let a = d.rows(Id(0), "*.rs", 0, false, &m).unwrap();
+	assert!(a.len() > 1);
+	assert!(a.windows(2).all(|w| d.name(w[0]) <= d.name(w[1])));
+	assert!(
+		a.iter()
+			.all(|&n| Path::new(d.name(n)).extension().is_some_and(|v| v.eq_ignore_ascii_case("rs")))
+	);
+}
+
+#[test]
+fn disappearing_items_and_search() {
+	let mut t = ArenaTree::with_capacity(4);
+	let root = t.add_node(Id::NONE, "root", 0, 0, 0, Flags::IS_DIR);
+	t.root_path = "root".into();
+	let mut old = t.clone();
+	old.add_node(root, "gone", 128, 128, 0, Flags::default());
+	old.rollup_subtree_sizes();
+	let dir = t.add_node(root, "dir", 0, 0, 0, Flags::IS_DIR);
+	let f = t.add_node(dir, "Report.PDF", 456, 512, 0, Flags::default());
+	t.rollup_subtree_sizes();
+	let m = Meter::default();
+	let d = Data::new(Arc::new(t), Some(&old), &m).unwrap();
+	assert_eq!(d.vanished.len(), 1);
+	assert_eq!(d.delta(root), 384);
+	assert_eq!(d.rows(root, ".pdf", 1, true, &m).unwrap(), vec![f]);
+	assert_eq!(d.rows(root, "", 1, true, &m).unwrap(), vec![dir]);
+}

@@ -1,0 +1,202 @@
+//! Records kept after every scan so that the next scan can show what grew.
+//!
+//! `<app data>/records/<scan root>/<unix seconds>-<allocated bytes>.unsnap`. Files are thinned out with age, which
+//! bounds the space one scan root can take to a handful of records.
+
+use std::fs;
+use std::io::{BufWriter, Write as _};
+use std::path::{Path, PathBuf};
+
+use unstorage_core::{ArenaTree, save_unsnap};
+
+const DAY: i64 = 86_400;
+/// Besides the newest records, the oldest one of each age range stays, so it can age into the next range.
+const AGE_RANGES: [(i64, i64); 6] = [
+	(DAY, 3 * DAY),
+	(3 * DAY, 7 * DAY),
+	(7 * DAY, 14 * DAY),
+	(14 * DAY, 30 * DAY),
+	(30 * DAY, 90 * DAY),
+	(90 * DAY, 180 * DAY),
+];
+const NEWEST_KEPT: usize = 2;
+/// A record is skipped when it would take a noticeable part of what little space is left.
+const MIN_FREE_BYTES: u64 = 2 << 30;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Record {
+	pub path: PathBuf,
+	pub scanned_at: i64,
+	pub allocated_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RecordStore {
+	dir: PathBuf,
+}
+
+impl RecordStore {
+	pub(super) fn for_user() -> Option<Self> {
+		super::persistence::app_data_dir().map(|d| Self::at(d.join("records")))
+	}
+
+	pub(super) const fn at(dir: PathBuf) -> Self {
+		Self { dir }
+	}
+
+	/// Records of `root_path`, newest first.
+	pub(super) fn list(&self, root_path: &str) -> Vec<Record> {
+		let mut found: Vec<Record> = fs::read_dir(self.folder(root_path))
+			.into_iter()
+			.flatten()
+			.flatten()
+			.filter_map(|e| parse(e.path()))
+			.collect();
+		found.sort_unstable_by_key(|r| std::cmp::Reverse(r.scanned_at));
+		found
+	}
+
+	/// Total size of all records of every scan root.
+	pub(super) fn total_bytes(&self) -> u64 {
+		fs::read_dir(&self.dir)
+			.into_iter()
+			.flatten()
+			.flatten()
+			.filter_map(|d| fs::read_dir(d.path()).ok())
+			.flat_map(Iterator::flatten)
+			.filter_map(|f| f.metadata().ok())
+			.map(|m| m.len())
+			.sum()
+	}
+
+	/// Writes `tree` and thins out older records of the same root.
+	pub(super) fn keep(&self, tree: &ArenaTree) -> Result<(), String> {
+		if tree.scanned_at_unix_secs <= 0 || tree.root_path.is_empty() {
+			return Ok(());
+		}
+		let folder = self.folder(&tree.root_path);
+		fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+		if unstorage_scan::query_volume_space(&folder).is_some_and(|(_, free)| free < MIN_FREE_BYTES) {
+			return Ok(());
+		}
+		let name = format!("{}-{}", tree.scanned_at_unix_secs, tree.allocated_bytes[0]);
+		let partial = folder.join(format!("{name}.partial"));
+		let written = fs::File::create(&partial)
+			.map_err(|e| e.to_string())
+			.and_then(|f| {
+				let mut out = BufWriter::with_capacity(256 * 1024, f);
+				save_unsnap(tree, &mut out).map_err(|e| e.to_string())?;
+				out.flush().map_err(|e| e.to_string())
+			})
+			.and_then(|()| fs::rename(&partial, folder.join(format!("{name}.unsnap"))).map_err(|e| e.to_string()));
+		if written.is_err() {
+			let _ = fs::remove_file(&partial);
+		}
+		written?;
+		self.thin_out(&tree.root_path, tree.scanned_at_unix_secs);
+		Ok(())
+	}
+
+	/// Deletes only files whose names this store produced itself.
+	fn thin_out(&self, root_path: &str, now: i64) {
+		let all = self.list(root_path);
+		let keep = worth_keeping(&all.iter().map(|r| r.scanned_at).collect::<Vec<_>>(), now);
+		for (record, keep) in all.iter().zip(keep) {
+			if !keep {
+				let _ = fs::remove_file(&record.path);
+			}
+		}
+	}
+
+	fn folder(&self, root_path: &str) -> PathBuf {
+		let normal = root_path.replace('\\', "/").trim_end_matches('/').to_lowercase();
+		let readable: String = normal
+			.chars()
+			.map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+			.take(40)
+			.collect();
+		// FNV-1a keeps different roots apart after shortening and never changes between builds.
+		let hash = normal
+			.bytes()
+			.fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+		self.dir.join(format!("{readable}-{hash:016x}"))
+	}
+}
+
+fn parse(path: PathBuf) -> Option<Record> {
+	if path.extension()? != "unsnap" {
+		return None;
+	}
+	let (at, bytes) = Path::new(path.file_stem()?).to_str()?.split_once('-')?;
+	Some(Record {
+		scanned_at: at.parse().ok()?,
+		allocated_bytes: bytes.parse().ok()?,
+		path,
+	})
+}
+
+/// For scan times sorted newest first, whether each one stays.
+fn worth_keeping(newest_first: &[i64], now: i64) -> Vec<bool> {
+	let mut keep = vec![false; newest_first.len()];
+	keep.iter_mut().take(NEWEST_KEPT).for_each(|k| *k = true);
+	for (from, to) in AGE_RANGES {
+		if let Some(oldest) = newest_first.iter().rposition(|&at| (from..to).contains(&(now - at))) {
+			keep[oldest] = true;
+		}
+	}
+	keep
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use unstorage_core::{NodeFlags, NodeId};
+
+	#[test]
+	fn daily_records_thin_out_but_keep_reaching_back() {
+		let mut kept: Vec<i64> = Vec::new();
+		for day in 0..200 {
+			let now = 1_800_000_000 + day * DAY;
+			kept.insert(0, now);
+			let keep = worth_keeping(&kept, now);
+			let mut keep = keep.into_iter();
+			kept.retain(|_| keep.next().unwrap());
+			assert!(kept.len() <= NEWEST_KEPT + AGE_RANGES.len());
+		}
+		let ages: Vec<i64> = kept.iter().map(|at| (1_800_000_000 + 199 * DAY - at) / DAY).collect();
+		assert_eq!(ages[..2], [0, 1]);
+		assert!(
+			ages.iter().any(|a| (5..14).contains(a)) && ages.iter().any(|a| *a >= 30),
+			"{ages:?}"
+		);
+	}
+
+	#[test]
+	fn records_are_listed_per_root_and_foreign_files_stay() {
+		let dir = std::env::temp_dir().join(format!("unstorage-records-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		let store = RecordStore::at(dir.clone());
+		let tree = |root: &str, at: i64| {
+			let mut t = ArenaTree::with_capacity(2);
+			t.root_path = root.into();
+			t.scanned_at_unix_secs = at;
+			let r = t.add_node(NodeId::NONE, "r", 0, 0, at, NodeFlags::IS_DIR);
+			t.add_node(r, "a", 4096, 4096, at, NodeFlags::default());
+			t.rollup_subtree_sizes();
+			t
+		};
+		let now = 1_800_000_000;
+		for age in [40, 39, 2] {
+			store.keep(&tree("C:/work", now - age)).unwrap();
+		}
+		store.keep(&tree("C:/other", now)).unwrap();
+		fs::write(store.folder("C:/work").join("notes.unsnap"), "mine").unwrap();
+		store.keep(&tree("C:/work", now)).unwrap();
+		let listed = store.list(r"c:\WORK\");
+		assert_eq!(listed.iter().map(|r| now - r.scanned_at).collect::<Vec<_>>(), [0, 2]);
+		assert_eq!(listed[0].allocated_bytes, 4096);
+		assert!(store.folder("C:/work").join("notes.unsnap").exists());
+		assert!(store.total_bytes() > 0);
+		let _ = fs::remove_dir_all(&dir);
+	}
+}

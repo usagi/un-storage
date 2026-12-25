@@ -1,0 +1,495 @@
+use super::*;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use unstorage_core::{
+	ClassificationEvidence, DiscoveryInsight, DiscoveryOptions, EcosystemOptions, EcosystemReport, analyze_ecosystems, discover_insights,
+};
+use unstorage_scan::{DetailedStorageEntry, SystemStorageReport, discover_system_storage_report, expand_vhdx_node_in_tree};
+
+use super::super::i18n::{self, Msg};
+
+#[derive(Default)]
+pub(in crate::observatory) struct Meter {
+	pub scan: ScanProgress,
+	pub done: AtomicUsize,
+	pub total: AtomicUsize,
+	pub phase: AtomicUsize,
+}
+
+impl Meter {
+	pub fn check(&self) -> Result<(), String> {
+		if self.scan.cancelled.load(Relaxed) {
+			Err(i18n::msg(Msg::JobCancelledKeep).into())
+		} else {
+			Ok(())
+		}
+	}
+
+	pub fn phase(&self, p: usize, total: usize) {
+		self.done.store(0, Relaxed);
+		self.total.store(total, Relaxed);
+		self.phase.store(p, Relaxed);
+	}
+
+	pub fn description(&self) -> String {
+		let n = self.done.load(Relaxed);
+		let total = self.total.load(Relaxed);
+		if self.scan.cancelled.load(Relaxed) {
+			return i18n::msg(Msg::JobCancelling).into();
+		}
+		match self.phase.load(Relaxed) {
+			0 if !self.scan.assembling.load(Relaxed) => i18n::fmt(
+				Msg::JobPhaseScanFmt,
+				&[
+					("dirs", &self.scan.folders.load(Relaxed).to_string()),
+					("entries", &self.scan.entries.load(Relaxed).to_string()),
+					("bytes", &size(self.scan.provisional_bytes.load(Relaxed))),
+					("pending", &self.scan.pending.load(Relaxed).to_string()),
+					("denied", &self.scan.denied.load(Relaxed).to_string()),
+				],
+			),
+			0 => {
+				let a = self.scan.assembled.load(Relaxed);
+				let all = self.scan.entries.load(Relaxed) + 1;
+				if a >= all {
+					i18n::msg(Msg::JobPhaseRollup).into()
+				} else {
+					i18n::fmt(Msg::JobPhaseAssembleFmt, &[("done", &a.to_string()), ("total", &all.to_string())])
+				}
+			}
+			1 if n == total => i18n::msg(Msg::JobPhaseLoadUnpack).into(),
+			1 => i18n::fmt(Msg::JobPhaseLoadFmt, &[("done", &size(n as u64)), ("total", &size(total as u64))]),
+			2 => i18n::fmt(Msg::JobPhaseCompareFmt, &[("done", &n.to_string()), ("total", &total.to_string())]),
+			3 => i18n::fmt(Msg::JobPhaseSearchFmt, &[("done", &n.to_string()), ("total", &total.to_string())]),
+			4 => i18n::fmt(Msg::JobPhaseSortFmt, &[("total", &total.to_string())]),
+			5 => i18n::fmt(Msg::JobPhaseSaveFmt, &[("total", &total.to_string())]),
+			7 => i18n::msg(Msg::JobPhaseVhdx).into(),
+			8 => i18n::fmt(Msg::JobPhaseExecFmt, &[("done", &n.to_string()), ("total", &total.to_string())]),
+			_ => i18n::fmt(Msg::JobPhaseIndexFmt, &[("done", &n.to_string()), ("total", &total.to_string())]),
+		}
+	}
+}
+
+struct Reader<'a>(std::fs::File, &'a Meter);
+
+impl Read for Reader<'_> {
+	fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+		self.1.check().map_err(std::io::Error::other)?;
+		let n = self.0.read(b)?;
+		self.1.done.fetch_add(n, Relaxed);
+		Ok(n)
+	}
+}
+
+pub(super) fn load(path: &Path, m: &Meter) -> Result<ArenaTree, String> {
+	let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+	m.phase(
+		1,
+		usize::try_from(file.metadata().map_err(|e| e.to_string())?.len()).unwrap_or(usize::MAX),
+	);
+	let t = unstorage_core::load_unsnap(Reader(file, m)).map_err(|e| e.to_string())?;
+	m.check()?;
+	if t.is_empty() {
+		return Err("Empty .unsnap record".into());
+	}
+	Ok(t)
+}
+
+/// Opens a directory (parallel scan), `.unsnap` snapshot, or `.vhdx` image (9P-free `ext4` + slack inspection).
+pub(super) fn open_any_target(path: &Path, m: &Meter) -> Result<ArenaTree, String> {
+	if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("unsnap")) {
+		return load(path, m);
+	}
+	if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vhdx")) {
+		m.phase(7, 1);
+		let mut tree = scan_with_progress(path, &ScanOptions::default(), &m.scan)
+			.map_err(|e| e.to_string())?
+			.tree;
+		m.check()?;
+		expand_vhdx_node_in_tree(&mut tree, Id(0), path, None).map_err(|e| e.to_string())?;
+		m.check()?;
+		return Ok(tree);
+	}
+	if path.is_dir() {
+		let tree = scan_with_progress(
+			path,
+			&ScanOptions {
+				threads: 8,
+				..ScanOptions::default()
+			},
+			&m.scan,
+		)
+		.map_err(|e| e.to_string())?
+		.tree;
+		return Ok(tree);
+	}
+	Err(format!("Unsupported target path: {}", path.display()))
+}
+
+pub(super) fn save(t: &ArenaTree, path: &Path, m: &Meter) -> Result<String, String> {
+	if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("unsnap")) {
+		return Err(if i18n::is_ja() {
+			"保存先には .unsnap 拡張子を指定してください".into()
+		} else {
+			"Destination path must end with .unsnap".into()
+		});
+	}
+	m.phase(5, t.len());
+	let mut buf = Vec::new();
+	unstorage_core::save_unsnap(t, &mut buf).map_err(|e| e.to_string())?;
+	m.check()?;
+	let mut file = std::fs::File::create_new(path).map_err(|e| {
+		if i18n::is_ja() {
+			format!("保存できません（既存の記録は上書きしません） · {e}")
+		} else {
+			format!("Cannot save (existing .unsnap is never overwritten) · {e}")
+		}
+	})?;
+	if let Err(e) = file.write_all(&buf).and_then(|()| file.sync_all()) {
+		drop(file);
+		let _ = std::fs::remove_file(path);
+		return Err(e.to_string());
+	}
+	Ok(i18n::fmt(
+		Msg::NoticeSavedFmt,
+		&[("size", &size(buf.len() as u64)), ("path", &path.display().to_string())],
+	))
+}
+
+#[derive(Clone)]
+pub(super) struct QuickFolder {
+	pub label: String,
+	pub path: PathBuf,
+}
+
+#[derive(Default, Clone)]
+pub(super) struct LauncherInventory {
+	pub storage: SystemStorageReport,
+	pub quick_folders: Vec<QuickFolder>,
+}
+
+pub(super) fn discover_launcher_inventory() -> LauncherInventory {
+	let storage = discover_system_storage_report();
+	let mut quick_folders = Vec::new();
+	let home = std::env::var_os("USERPROFILE")
+		.or_else(|| std::env::var_os("HOME"))
+		.map(PathBuf::from);
+	if let Some(h) = &home {
+		for name in ["Downloads", "Documents", "projects"] {
+			let p = h.join(name);
+			if p.is_dir() {
+				quick_folders.push(QuickFolder {
+					label: format!("{name}  ({})", p.display()),
+					path: p,
+				});
+			}
+		}
+	}
+	#[cfg(windows)]
+	if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+		&& local.is_dir()
+	{
+		quick_folders.push(QuickFolder {
+			label: format!("AppData\\Local  ({})", local.display()),
+			path: local,
+		});
+	}
+	LauncherInventory { storage, quick_folders }
+}
+
+pub(super) fn ordered_launcher_volumes(report: &SystemStorageReport) -> Vec<&DetailedStorageEntry> {
+	let mut list: Vec<&DetailedStorageEntry> = report.entries.iter().collect();
+	list.sort_by_key(|d| match d.backing {
+		unstorage_scan::VolumeBackingKind::PhysicalLocal => 0_u8,
+		unstorage_scan::VolumeBackingKind::VirtualDiskFile => 1_u8,
+		unstorage_scan::VolumeBackingKind::CloudOrVirtualMount => 2_u8,
+	});
+	list
+}
+
+/// Suggests an archive destination folder on a *different* physical local drive with the most free space (>= 10 GiB).
+pub(super) fn suggest_default_archive_root(report: &SystemStorageReport, current_root: &str) -> Option<PathBuf> {
+	let cur_norm = current_root.replace('\\', "/");
+	let cur_drive = cur_norm
+		.as_bytes()
+		.get(..2)
+		.filter(|b| b[1] == b':')
+		.map(|b| char::from(b[0].to_ascii_uppercase()));
+
+	report
+		.entries
+		.iter()
+		.filter(|d| {
+			d.backing == unstorage_scan::VolumeBackingKind::PhysicalLocal
+				&& d.counted_in_physical_total
+				&& d.entry.free_bytes >= (10_u64 << 30)
+		})
+		.filter(|d| {
+			let p_str = d.entry.path.to_string_lossy();
+			if let Some(cd) = cur_drive
+				&& let Some(b0) = p_str.as_bytes().first()
+				&& p_str.as_bytes().get(1) == Some(&b':')
+			{
+				return char::from(b0.to_ascii_uppercase()) != cd;
+			}
+			!cur_norm.starts_with(&p_str.replace('\\', "/"))
+		})
+		.max_by_key(|d| d.entry.free_bytes)
+		.map(|best| best.entry.path.join("UNStorage-Archive"))
+}
+
+pub(in crate::observatory) struct Data {
+	pub t: Arc<ArenaTree>,
+	pub before: Vec<u64>,
+	pub vanished: Vec<(Id, String, u64)>,
+	pub denied: usize,
+	pub hidden: Vec<bool>,
+	pub branches: Vec<bool>,
+	pub earlier: Option<i64>,
+	pub ecosystem: EcosystemReport,
+	pub insights: Vec<DiscoveryInsight>,
+}
+
+impl Data {
+	pub fn new(t: Arc<ArenaTree>, old: Option<&ArenaTree>, m: &Meter) -> Result<Self, String> {
+		Self::new_with_options(t, old, m, true)
+	}
+
+	pub fn new_with_options(t: Arc<ArenaTree>, old: Option<&ArenaTree>, m: &Meter, exclude_dot_dirs: bool) -> Result<Self, String> {
+		let mut hidden = vec![false; t.len()];
+		let mut branches = vec![false; t.len()];
+		let mut denied = 0;
+		m.phase(6, t.len());
+		for (i, f) in t.flags.iter().enumerate() {
+			if i % 16384 == 0 {
+				m.check()?;
+				m.done.store(i, Relaxed);
+			}
+			if f.contains(Flags::ACCESS_DENIED) {
+				denied += 1;
+			}
+			hidden[i] = f.contains(Flags::IS_SENSITIVE_DIR) || (i > 0 && hidden[t.parent[i].0 as usize]);
+			if i > 0 && !hidden[i] && f.contains(Flags::IS_DIR) {
+				branches[t.parent[i].0 as usize] = true;
+			}
+		}
+		m.check()?;
+		let ecosystem = analyze_ecosystems(
+			&t,
+			EcosystemOptions {
+				max_hotspots: 12,
+				..EcosystemOptions::default()
+			},
+		);
+		let insights = discover_insights(
+			&t,
+			DiscoveryOptions {
+				limit: 200,
+				exclude_dot_dirs,
+				..DiscoveryOptions::default()
+			},
+		);
+
+		let mut d = Self {
+			t,
+			before: vec![],
+			vanished: vec![],
+			denied,
+			hidden,
+			branches,
+			earlier: None,
+			ecosystem,
+			insights,
+		};
+		if let Some(old) = old {
+			d.compare(old, m)?;
+		}
+		Ok(d)
+	}
+
+	#[must_use]
+	pub fn with_recomputed_insights(&self, exclude_dot_dirs: bool) -> Arc<Self> {
+		let insights = discover_insights(
+			&self.t,
+			DiscoveryOptions {
+				limit: 200,
+				exclude_dot_dirs,
+				..DiscoveryOptions::default()
+			},
+		);
+		Arc::new(Self {
+			t: self.t.clone(),
+			before: self.before.clone(),
+			vanished: self.vanished.clone(),
+			denied: self.denied,
+			hidden: self.hidden.clone(),
+			branches: self.branches.clone(),
+			earlier: self.earlier,
+			ecosystem: self.ecosystem.clone(),
+			insights,
+		})
+	}
+
+	/// The same tree compared with `old`; everything already known about the tree is reused.
+	pub fn with_earlier(&self, old: &ArenaTree, m: &Meter) -> Result<Self, String> {
+		let mut next = Self {
+			t: self.t.clone(),
+			before: vec![],
+			vanished: vec![],
+			denied: self.denied,
+			hidden: self.hidden.clone(),
+			branches: self.branches.clone(),
+			earlier: None,
+			ecosystem: self.ecosystem.clone(),
+			insights: self.insights.clone(),
+		};
+		next.compare(old, m)?;
+		Ok(next)
+	}
+
+	fn compare(&mut self, old: &ArenaTree, m: &Meter) -> Result<(), String> {
+		let t = &self.t;
+		if t.root_path != old.root_path || old.scanned_at_unix_secs > t.scanned_at_unix_secs {
+			return Err(if i18n::is_ja() {
+				"同じ走査範囲の、現在より前の記録を指定してください".into()
+			} else {
+				"Specify an earlier .unsnap snapshot of the exact same scan root.".into()
+			});
+		}
+		self.earlier = Some(old.scanned_at_unix_secs);
+		self.before = vec![0; t.len()];
+		self.before[0] = old.allocated_bytes[0];
+		let mut prev = vec![Id::NONE; t.len()];
+		prev[0] = Id(0);
+		let mut table = HashMap::new();
+		m.phase(2, t.len());
+
+		for i in 0..t.len() {
+			if i % 8192 == 0 {
+				m.check()?;
+				m.done.store(i, Relaxed);
+			}
+			let parent = Id(u32::try_from(i).map_err(|e| e.to_string())?);
+			if !prev[i].is_some() || self.hidden[i] || !old.first_child[prev[i].0 as usize].is_some() {
+				continue;
+			}
+			table.clear();
+			for n in old.children_of(prev[i]) {
+				table.insert(old.node_name(n), n);
+			}
+			for n in t.children_of(parent) {
+				if let Some(v) = table.remove(t.node_name(n)) {
+					prev[n.0 as usize] = v;
+					self.before[n.0 as usize] = old.allocated_bytes[v.0 as usize];
+				}
+			}
+			for (name, v) in table.drain() {
+				if !old.flags[v.0 as usize].contains(Flags::IS_SENSITIVE_DIR) {
+					self.vanished.push((parent, name.to_owned(), old.allocated_bytes[v.0 as usize]));
+				}
+			}
+			if table.capacity() > 8192 {
+				table = HashMap::new();
+			}
+		}
+		self.vanished.sort_unstable_by_key(|item| std::cmp::Reverse(item.2));
+		Ok(())
+	}
+
+	pub fn name(&self, id: Id) -> &str {
+		if self.hidden[id.0 as usize] {
+			if i18n::is_ja() { "[非表示]" } else { "[Redacted]" }
+		} else {
+			self.t.node_name(id)
+		}
+	}
+
+	pub fn path(&self, id: Id) -> String {
+		if self.hidden[id.0 as usize] {
+			if i18n::is_ja() { "[非表示]".into() } else { "[Redacted]".into() }
+		} else if id == Id(0) && !self.t.root_path.is_empty() {
+			self.t.root_path.clone()
+		} else {
+			self.t.node_path(id)
+		}
+	}
+
+	pub fn delta(&self, id: Id) -> i128 {
+		let i = id.0 as usize;
+		i128::from(self.t.allocated_bytes[i]) - i128::from(self.before.get(i).copied().unwrap_or(0))
+	}
+
+	pub fn folders(&self, id: Id) -> Vec<Id> {
+		let mut v: Vec<_> = self.t.children_of(id).filter(|n| self.dir(*n)).collect();
+		v.sort_unstable_by_key(|n| std::cmp::Reverse(self.t.allocated_bytes[n.0 as usize]));
+		v
+	}
+
+	pub fn dir(&self, id: Id) -> bool {
+		!self.hidden[id.0 as usize] && self.t.flags[id.0 as usize].contains(Flags::IS_DIR)
+	}
+
+	pub fn is_unexpanded_vhdx(&self, id: Id) -> bool {
+		let idx = id.0 as usize;
+		if self.hidden[idx] || self.t.first_child[idx].is_some() || self.t.flags[idx].contains(Flags::IS_DIR) {
+			return false;
+		}
+		self.t.evidence[idx] == ClassificationEvidence::VhdxVirtualDisk
+			|| Path::new(self.t.node_name(id))
+				.extension()
+				.is_some_and(|e| e.eq_ignore_ascii_case("vhdx"))
+	}
+
+	pub fn rows(&self, scope: Id, q: &str, col: usize, desc: bool, m: &Meter) -> Result<Vec<Id>, String> {
+		let t = &self.t;
+		let mut v: Vec<Id> = if q.is_empty() {
+			t.children_of(scope).collect()
+		} else {
+			let needle = q.to_lowercase();
+			let mut hits = vec![false; t.segments.len()];
+
+			m.phase(3, t.segments.len() + t.len());
+			for (symbol, name) in t.segments.iter() {
+				if symbol.0 % 8192 == 0 {
+					m.done.store(symbol.0 as usize, Relaxed);
+					m.check()?;
+				}
+				let lower = name.to_lowercase();
+				hits[symbol.0 as usize] = if let Some(suffix) = needle.strip_prefix('*') {
+					lower.ends_with(suffix)
+				} else if let Some(prefix) = needle.strip_suffix('*') {
+					lower.starts_with(prefix)
+				} else {
+					lower.contains(&needle)
+				};
+			}
+			let mut out = Vec::new();
+			for (i, s) in t.name.iter().enumerate().skip(1) {
+				if i % 16384 == 0 {
+					m.check()?;
+					m.done.store(i + t.segments.len(), Relaxed);
+				}
+				if !self.hidden[i] && hits[s.0 as usize] {
+					out.push(Id(u32::try_from(i).map_err(|e| e.to_string())?));
+				}
+			}
+			out
+		};
+		m.check()?;
+		m.phase(4, v.len());
+		v.sort_unstable_by(|&a, &b| {
+			let (i, j) = (a.0 as usize, b.0 as usize);
+			let cmp = match col {
+				0 => self.name(a).cmp(self.name(b)),
+				2 => t.logical_bytes[i].cmp(&t.logical_bytes[j]),
+				3 => t.descendant_count[i].cmp(&t.descendant_count[j]),
+				4 => t.mtime_unix_secs[i].cmp(&t.mtime_unix_secs[j]),
+				5 => self.delta(a).cmp(&self.delta(b)),
+				_ => t.allocated_bytes[i].cmp(&t.allocated_bytes[j]),
+			};
+			(if desc { cmp.reverse() } else { cmp }).then(i.cmp(&j))
+		});
+		m.check()?;
+		Ok(v)
+	}
+}

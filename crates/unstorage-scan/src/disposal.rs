@@ -1,0 +1,355 @@
+//! All-or-nothing removal of one cleanup item.
+//!
+//! An item is inspected completely before anything is touched. If any entry changed after the scan, belongs to a
+//! repository, or cannot be inspected, the whole item stays exactly where it is.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use unstorage_core::CUSTODY_DIR_NAME;
+
+use crate::executor::is_symlink_or_reparse;
+
+const TEMP_MIN_IDLE_SECS: i64 = 7 * 86_400;
+
+/// Why an entry was left in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeepReason {
+	ChangedSinceScan(PathBuf),
+	RecentlyUsed(PathBuf),
+	RepositoryInside(PathBuf),
+	SpecialEntry(PathBuf),
+	CustodyInside(PathBuf),
+	Unreadable(PathBuf),
+}
+
+impl fmt::Display for KeepReason {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::ChangedSinceScan(p) => write!(f, "走査の後に変わったため残しました。もう一度走査してください（{}）", p.display()),
+			Self::RecentlyUsed(p) => write!(f, "7日以内に使われたため残しました（{}）", p.display()),
+			Self::RepositoryInside(p) => write!(f, "中にバージョン管理の履歴があるため残しました（{}）", p.display()),
+			Self::SpecialEntry(p) => write!(f, "クラウド同期などの特別なファイルがあるため残しました（{}）", p.display()),
+			Self::CustodyInside(p) => write!(f, "預かり中の物が中にあるため残しました（{}）", p.display()),
+			Self::Unreadable(p) => write!(f, "中を確かめられないため残しました（{}）", p.display()),
+		}
+	}
+}
+
+/// Entries of one item that passed inspection, and those that stay.
+#[derive(Debug, Default)]
+pub(crate) struct Disposal {
+	pub units: Vec<PathBuf>,
+	pub bytes: u64,
+	pub kept: Vec<KeepReason>,
+}
+
+/// Inspects `target` and returns what may be removed. Shared cache containers are judged child by child and stay themselves.
+pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64) -> Result<Disposal, String> {
+	if scanned_at_unix_secs <= 0 {
+		return Err("走査した時刻が分からないため、何も動かしていません。もう一度走査してください".to_owned());
+	}
+	let meta = fs::symlink_metadata(target).map_err(|e| format!("cannot stat `{}`: {e}", target.display()))?;
+	if is_symlink_or_reparse(&meta) {
+		return Err(format!("refusing cleanup on symlink or junction `{}`", target.display()));
+	}
+	let name = target
+		.file_name()
+		.map_or_else(String::new, |n| n.to_string_lossy().to_ascii_lowercase());
+	let mut plan = Disposal::default();
+	if !(meta.is_dir() && is_shared_container(&name)) {
+		plan.bytes = inspect(target, scanned_at_unix_secs, false).map_err(|r| r.to_string())?;
+		plan.units.push(target.to_path_buf());
+		return Ok(plan);
+	}
+
+	let idle_cutoff = if matches!(name.as_str(), "temp" | "tmp") {
+		current_unix_secs().saturating_sub(TEMP_MIN_IDLE_SECS).min(scanned_at_unix_secs)
+	} else {
+		scanned_at_unix_secs
+	};
+	let entries = fs::read_dir(target).map_err(|e| format!("cannot read `{}`: {e}", target.display()))?;
+	for entry in entries {
+		let Ok(entry) = entry else {
+			plan.kept.push(KeepReason::Unreadable(target.to_path_buf()));
+			continue;
+		};
+		let path = entry.path();
+		match inspect(&path, idle_cutoff, false) {
+			Ok(bytes) => {
+				plan.bytes = plan.bytes.saturating_add(bytes);
+				plan.units.push(path);
+			}
+			Err(KeepReason::ChangedSinceScan(p)) if idle_cutoff < scanned_at_unix_secs => plan.kept.push(KeepReason::RecentlyUsed(p)),
+			Err(reason) => plan.kept.push(reason),
+		}
+	}
+	if plan.units.is_empty() {
+		return Err(plan
+			.kept
+			.first()
+			.map_or_else(|| "整理できるものはありませんでした".to_owned(), ToString::to_string));
+	}
+	Ok(plan)
+}
+
+/// Returns the logical size of `path` when nothing under it is newer than `cutoff`, foreign to cleanup, or unreadable.
+pub(crate) fn inspect(path: &Path, cutoff_unix_secs: i64, allow_repositories: bool) -> Result<u64, KeepReason> {
+	let meta = fs::symlink_metadata(path).map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
+	if path.file_name().is_some_and(|n| n == CUSTODY_DIR_NAME) {
+		return Err(KeepReason::CustodyInside(path.to_path_buf()));
+	}
+	if !allow_repositories
+		&& path
+			.file_name()
+			.is_some_and(|n| [".git", ".svn", ".hg"].iter().any(|v| n.eq_ignore_ascii_case(v)))
+	{
+		return Err(KeepReason::RepositoryInside(path.to_path_buf()));
+	}
+	if newest_unix_secs(&meta) > cutoff_unix_secs {
+		return Err(KeepReason::ChangedSinceScan(path.to_path_buf()));
+	}
+	if meta.file_type().is_symlink() {
+		return Ok(0);
+	}
+	if is_symlink_or_reparse(&meta) {
+		return Err(KeepReason::SpecialEntry(path.to_path_buf()));
+	}
+	if !meta.is_dir() {
+		return Ok(meta.len());
+	}
+	let mut total = 0_u64;
+	for entry in fs::read_dir(path).map_err(|_| KeepReason::Unreadable(path.to_path_buf()))? {
+		let entry = entry.map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
+		total = total.saturating_add(inspect(&entry.path(), cutoff_unix_secs, allow_repositories)?);
+	}
+	Ok(total)
+}
+
+/// Permanently removes an inspected entry. Links are removed themselves and never followed.
+/// Returns `(freed_bytes, entries_that_could_not_be_removed)`.
+pub(crate) fn remove_unit(path: &Path) -> (u64, usize) {
+	let Ok(meta) = fs::symlink_metadata(path) else {
+		return (0, 1);
+	};
+	if meta.file_type().is_symlink() {
+		// Directory links and junctions need `remove_dir` on Windows; neither call touches the link target.
+		let removed = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+		return (0, usize::from(removed.is_err()));
+	}
+	if is_symlink_or_reparse(&meta) {
+		return (0, 1);
+	}
+	if !meta.is_dir() {
+		return if fs::remove_file(path).is_ok() { (meta.len(), 0) } else { (0, 1) };
+	}
+	let Ok(entries) = fs::read_dir(path) else {
+		return (0, 1);
+	};
+	let (mut freed, mut left) = (0_u64, 0_usize);
+	for entry in entries {
+		let (f, l) = entry.map_or((0, 1), |e| remove_unit(&e.path()));
+		freed = freed.saturating_add(f);
+		left += l;
+	}
+	if left == 0 && fs::remove_dir(path).is_err() {
+		left = 1;
+	}
+	(freed, left)
+}
+
+fn is_shared_container(lowercase_name: &str) -> bool {
+	matches!(
+		lowercase_name,
+		"temp"
+			| "tmp"
+			| "dxcache"
+			| "d3dscache"
+			| "glcache"
+			| "nv_cache"
+			| "optixcache"
+			| "dxccache"
+			| "vkcache"
+			| "crashdumps"
+			| "squirreltemp"
+			| "downloader"
+			| "ipad temporary files"
+			| "iphone temporary files"
+	)
+}
+
+/// Later of modification and creation time: a copied-in file keeps its old modification time but gets a new creation time.
+fn newest_unix_secs(meta: &fs::Metadata) -> i64 {
+	[meta.modified(), meta.created()]
+		.into_iter()
+		.flatten()
+		.filter_map(|t| t.duration_since(UNIX_EPOCH).ok())
+		.map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+		.max()
+		.unwrap_or(i64::MAX)
+}
+
+pub(crate) fn current_unix_secs() -> i64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
+/// Refuses a Recycle Bin move that Windows would silently turn into a permanent deletion, or that would push out older items.
+#[cfg(windows)]
+pub(crate) fn ensure_recycle_bin_fits(target: &Path, bytes: u64) -> Result<(), String> {
+	use std::os::windows::process::CommandExt;
+	use std::process::Command;
+	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+	const BIT_BUCKET: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
+	const DEFAULT_SHARE: u64 = 20;
+
+	let run = |program: &str, args: &[&str]| {
+		Command::new(program)
+			.args(args)
+			.creation_flags(CREATE_NO_WINDOW)
+			.output()
+			.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+			.map_err(|e| format!("cannot run {program}: {e}"))
+	};
+	let raw = target.to_string_lossy();
+	let drive = raw
+		.trim_start_matches(r"\\?\")
+		.get(..2)
+		.filter(|d| d.ends_with(':'))
+		.ok_or_else(|| format!("`{}` はごみ箱のある場所ではないため、動かしていません", target.display()))?
+		.to_owned();
+	let volume = run("mountvol.exe", &[&format!(r"{drive}\"), "/L"])?;
+	let guid = volume
+		.split_once('{')
+		.and_then(|(_, rest)| rest.split_once('}'))
+		.map(|(g, _)| g.to_owned())
+		.ok_or_else(|| format!("{drive} のごみ箱を確かめられないため、動かしていません"))?;
+	let limits = parse_bin_limits(&run("reg.exe", &["query", &format!(r"{BIT_BUCKET}\{{{guid}}}")])?);
+	if limits.nuke_on_delete {
+		return Err(format!("{drive} はごみ箱を使わない設定のため、動かしていません"));
+	}
+	let root = PathBuf::from(format!(r"{drive}\"));
+	let capacity = limits
+		.max_bytes
+		.or_else(|| crate::volumes::query_volume_space(&root).map(|(total, _)| total / DEFAULT_SHARE))
+		.ok_or_else(|| format!("{drive} のごみ箱の上限を確かめられないため、動かしていません"))?;
+	let used = crate::executor::measure_recycle_bin_bytes(&root).unwrap_or(0);
+	if used.saturating_add(bytes) > capacity {
+		return Err(format!(
+			"ごみ箱に入りきらないため、動かしていません（必要 {}、残り {}）。ごみ箱を空にするか、別ドライブへ移してください",
+			unstorage_core::format_bytes(bytes),
+			unstorage_core::format_bytes(capacity.saturating_sub(used)),
+		));
+	}
+	Ok(())
+}
+
+#[cfg(windows)]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BinLimits {
+	max_bytes: Option<u64>,
+	nuke_on_delete: bool,
+}
+
+#[cfg(windows)]
+fn parse_bin_limits(reg_output: &str) -> BinLimits {
+	let value = |name: &str| {
+		reg_output.lines().find_map(|line| {
+			let mut parts = line.split_whitespace();
+			(parts.next()? == name && parts.next()? == "REG_DWORD")
+				.then(|| u64::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok())
+				.flatten()
+		})
+	};
+	BinLimits {
+		max_bytes: value("MaxCapacity").map(|mib| mib.saturating_mul(1 << 20)),
+		nuke_on_delete: value("NukeOnDelete").is_some_and(|v| v != 0),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	struct Fixture(PathBuf);
+
+	impl Fixture {
+		fn new(tag: &str) -> Self {
+			let base = std::env::temp_dir().join(format!("unstorage_disposal_{tag}_{}", std::process::id()));
+			let _ = fs::remove_dir_all(&base);
+			fs::create_dir_all(&base).unwrap();
+			Self(base)
+		}
+	}
+
+	impl Drop for Fixture {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.0);
+		}
+	}
+
+	#[test]
+	fn repository_or_later_change_keeps_the_whole_item() {
+		let fx = Fixture::new("keep");
+		let item = fx.0.join("cache");
+		fs::create_dir_all(item.join("tool").join(".git")).unwrap();
+		fs::write(item.join("tool").join("source.txt"), "mine").unwrap();
+		let now = current_unix_secs();
+		assert!(plan_disposal(&item, now + 5).unwrap_err().contains(".git"));
+		fs::remove_dir(item.join("tool").join(".git")).unwrap();
+		assert!(plan_disposal(&item, now - 3600).is_err());
+		assert!(plan_disposal(&item, 0).is_err());
+		assert!(item.join("tool").join("source.txt").exists());
+		let plan = plan_disposal(&item, now + 5).unwrap();
+		assert_eq!((plan.units.len(), plan.bytes), (1, 4));
+	}
+
+	#[test]
+	fn recent_temp_files_stay() {
+		let fx = Fixture::new("temp");
+		let temp = fx.0.join("Temp");
+		fs::create_dir_all(temp.join("running-app")).unwrap();
+		fs::write(temp.join("running-app").join("state"), "live").unwrap();
+		assert!(plan_disposal(&temp, current_unix_secs() + 5).is_err());
+		assert!(temp.join("running-app").join("state").exists());
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn junction_is_removed_without_touching_its_target() {
+		let fx = Fixture::new("junction");
+		let precious = fx.0.join("precious");
+		let item = fx.0.join("node_modules");
+		fs::create_dir_all(&precious).unwrap();
+		fs::create_dir_all(&item).unwrap();
+		fs::write(precious.join("keep.txt"), "keep").unwrap();
+		let made = std::process::Command::new("cmd")
+			.args(["/C", "mklink", "/J"])
+			.arg(item.join("link"))
+			.arg(&precious)
+			.output()
+			.unwrap();
+		assert!(made.status.success());
+		let plan = plan_disposal(&item, current_unix_secs() + 5).unwrap();
+		assert_eq!(remove_unit(&plan.units[0]), (0, 0));
+		assert!(!item.exists());
+		assert_eq!(fs::read_to_string(precious.join("keep.txt")).unwrap(), "keep");
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn reads_recycle_bin_limits() {
+		let text = "\r\nHKEY_CURRENT_USER\\X\r\n    MaxCapacity    REG_DWORD    0x799\r\n    NukeOnDelete    REG_DWORD    0x1\r\n";
+		assert_eq!(
+			parse_bin_limits(text),
+			BinLimits {
+				max_bytes: Some(0x799 << 20),
+				nuke_on_delete: true
+			}
+		);
+		assert_eq!(parse_bin_limits("ERROR"), BinLimits::default());
+	}
+}

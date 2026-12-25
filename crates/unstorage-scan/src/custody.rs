@@ -1,0 +1,557 @@
+//! Seven-day custody: cleanup items are renamed into a holding folder on the same volume instead of being deleted.
+//!
+//! Layout: `<root>/<id>/custody.json` plus `<root>/<id>/payload/<n>/<original name>`. The record is written before the
+//! first rename, so an interrupted run never leaves a payload whose origin is unknown. Nothing here overwrites an
+//! existing file, and links are never followed.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::{Value, json};
+use unstorage_core::CUSTODY_DIR_NAME;
+
+use crate::disposal::{current_unix_secs, inspect, plan_disposal, remove_unit};
+use crate::executor::{is_symlink_or_reparse, refuse_protected_path};
+
+pub const CUSTODY_DAYS: i64 = 7;
+const RECORD_FILE: &str = "custody.json";
+const ROOTS_FILE: &str = "custody-roots.txt";
+
+/// One held cleanup item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustodyEntry {
+	dir: PathBuf,
+	/// Path the user cleaned up (for a shared cache container, the container itself).
+	pub original: PathBuf,
+	pub held_at_unix_secs: i64,
+	pub expires_at_unix_secs: i64,
+	pub bytes: u64,
+	/// Original path of each payload slot, by slot number.
+	units: Vec<PathBuf>,
+}
+
+impl CustodyEntry {
+	#[must_use]
+	pub fn id(&self) -> String {
+		self.dir.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+	}
+
+	#[must_use]
+	pub fn folder(&self) -> &Path {
+		&self.dir
+	}
+
+	/// Full days until the item is released, rounded up; `0` once it is due.
+	#[must_use]
+	pub fn days_left(&self, now_unix_secs: i64) -> i64 {
+		(self.expires_at_unix_secs - now_unix_secs + 86_399).div_euclid(86_400).max(0)
+	}
+
+	/// A clock that jumped behind the hold time never makes an item due.
+	#[must_use]
+	pub fn is_due(&self, now_unix_secs: i64) -> bool {
+		now_unix_secs >= self.held_at_unix_secs && now_unix_secs >= self.expires_at_unix_secs
+	}
+
+	fn slot(&self, index: usize) -> PathBuf {
+		self.dir.join("payload").join(index.to_string())
+	}
+
+	fn stored(&self, index: usize) -> Option<PathBuf> {
+		Some(self.slot(index).join(self.units.get(index)?.file_name()?))
+	}
+
+	/// Slots that still hold something, as `(slot, stored path, original path)`.
+	fn present(&self) -> Vec<(usize, PathBuf, &Path)> {
+		self.units
+			.iter()
+			.enumerate()
+			.filter_map(|(i, original)| {
+				let stored = self.stored(i)?;
+				fs::symlink_metadata(&stored).is_ok().then_some((i, stored, original.as_path()))
+			})
+			.collect()
+	}
+}
+
+/// What [`CustodyStore::hold`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldReport {
+	pub entry: CustodyEntry,
+	/// Entries that could not be moved because another process holds them.
+	pub locked_count: usize,
+	/// Entries of a shared cache container deliberately left in place.
+	pub kept_count: usize,
+}
+
+/// Totals of a release pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseReport {
+	pub freed_bytes: u64,
+	pub released: Vec<PathBuf>,
+	pub in_use_count: usize,
+}
+
+/// Per-user custody storage.
+#[derive(Debug, Clone)]
+pub struct CustodyStore {
+	home: PathBuf,
+}
+
+impl CustodyStore {
+	/// Storage below the per-user application data folder.
+	#[must_use]
+	pub fn for_user() -> Option<Self> {
+		#[cfg(windows)]
+		let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+		#[cfg(not(windows))]
+		let base = std::env::var_os("XDG_DATA_HOME")
+			.map(PathBuf::from)
+			.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")));
+		base.filter(|b| b.is_absolute()).map(|b| Self::at(b.join("UNStorage")))
+	}
+
+	#[must_use]
+	pub const fn at(home: PathBuf) -> Self {
+		Self { home }
+	}
+
+	/// Moves `target` into custody without copying a byte.
+	///
+	/// # Errors
+	/// Returns a reason while leaving everything in place when the path is protected, anything inside changed after the
+	/// scan, or the volume offers no place to hold it.
+	pub fn hold(&self, target: &Path, scanned_at_unix_secs: i64) -> Result<HoldReport, String> {
+		refuse_protected_path(target)?;
+		let plan = plan_disposal(target, scanned_at_unix_secs)?;
+		let root = self.root_for(target)?;
+		if root.starts_with(target) {
+			return Err(format!("`{}` には預かり場所が入っているため、動かしていません", target.display()));
+		}
+		let now = current_unix_secs();
+		let mut entry = CustodyEntry {
+			dir: create_entry_dir(&root, now)?,
+			original: target.to_path_buf(),
+			held_at_unix_secs: now,
+			expires_at_unix_secs: now + CUSTODY_DAYS * 86_400,
+			bytes: plan.bytes,
+			units: plan.units,
+		};
+		if let Err(e) = write_record(&entry).and_then(|()| self.remember_root(&root)) {
+			discard_empty_entry(&entry);
+			return Err(e);
+		}
+
+		let mut first_error = None;
+		let mut locked_count = 0_usize;
+		for (i, original) in entry.units.iter().enumerate() {
+			let moved = entry.stored(i).ok_or_else(|| "no file name".to_owned()).and_then(|stored| {
+				fs::create_dir_all(entry.slot(i))
+					.and_then(|()| fs::rename(original, stored))
+					.map_err(|e| e.to_string())
+			});
+			if let Err(e) = moved {
+				first_error.get_or_insert(e);
+				locked_count += 1;
+				let _ = fs::remove_dir(entry.slot(i));
+			}
+		}
+		if locked_count == entry.units.len() {
+			discard_empty_entry(&entry);
+			return Err(format!(
+				"`{}` は使用中のため預かれませんでした: {}",
+				target.display(),
+				first_error.unwrap_or_default()
+			));
+		}
+		if locked_count > 0 {
+			entry.bytes = entry
+				.present()
+				.iter()
+				.map(|(_, stored, _)| inspect(stored, i64::MAX, true).unwrap_or(0))
+				.sum();
+			// The first record already names every origin, so a failed rewrite only leaves a stale size.
+			let _ = write_record(&entry);
+		}
+		Ok(HoldReport {
+			entry,
+			locked_count,
+			kept_count: plan.kept.len(),
+		})
+	}
+
+	/// Every readable entry that still holds something, soonest release first.
+	#[must_use]
+	pub fn entries(&self) -> Vec<CustodyEntry> {
+		let mut found: Vec<CustodyEntry> = self
+			.known_roots()
+			.iter()
+			.filter_map(|root| fs::read_dir(root).ok())
+			.flat_map(Iterator::flatten)
+			.filter_map(|d| read_record(&d.path()))
+			.filter(|e| !e.present().is_empty())
+			.collect();
+		found.sort_by(|a, b| a.expires_at_unix_secs.cmp(&b.expires_at_unix_secs).then_with(|| a.dir.cmp(&b.dir)));
+		found
+	}
+
+	/// Moves an entry back to where it came from. Existing files are never replaced.
+	///
+	/// # Errors
+	/// Returns a reason when at least one part could not go back; that part stays in custody.
+	pub fn restore(&self, entry: &CustodyEntry) -> Result<(), String> {
+		self.ensure_owned(entry)?;
+		let parts = entry.present();
+		if parts.is_empty() {
+			return Err("預かった物が見つかりません".to_owned());
+		}
+		let mut problems = Vec::new();
+		for (i, stored, original) in parts {
+			if fs::symlink_metadata(original).is_ok() {
+				problems.push(format!(
+					"元の場所に新しい物があるため、預かったままにしました（{}）",
+					original.display()
+				));
+				continue;
+			}
+			let moved = original
+				.parent()
+				.map_or(Ok(()), fs::create_dir_all)
+				.and_then(|()| fs::rename(&stored, original));
+			match moved {
+				Ok(()) => {
+					let _ = fs::remove_dir(entry.slot(i));
+				}
+				Err(e) => problems.push(format!("戻せませんでした（{}）: {e}", original.display())),
+			}
+		}
+		if entry.present().is_empty() {
+			discard_empty_entry(entry);
+		}
+		if let Some(first) = problems.first() {
+			return Err(if problems.len() > 1 {
+				format!("{first} ほか {} 件", problems.len() - 1)
+			} else {
+				first.clone()
+			});
+		}
+		Ok(())
+	}
+
+	/// Permanently deletes an entry. Parts in use stay in custody together with their record.
+	///
+	/// # Errors
+	/// Returns a reason when the entry does not belong to this store.
+	pub fn release(&self, entry: &CustodyEntry) -> Result<ReleaseReport, String> {
+		self.ensure_owned(entry)?;
+		let mut report = ReleaseReport::default();
+		for (i, stored, _) in entry.present() {
+			let (freed, left) = remove_unit(&stored);
+			report.freed_bytes = report.freed_bytes.saturating_add(freed);
+			report.in_use_count += left;
+			let _ = fs::remove_dir(entry.slot(i));
+		}
+		if entry.present().is_empty() {
+			discard_empty_entry(entry);
+			report.released.push(entry.original.clone());
+		}
+		Ok(report)
+	}
+
+	/// Releases every entry whose seven days are over.
+	#[must_use]
+	pub fn release_due(&self, now_unix_secs: i64) -> ReleaseReport {
+		let mut total = ReleaseReport::default();
+		for entry in self.entries().iter().filter(|e| e.is_due(now_unix_secs)) {
+			if let Ok(one) = self.release(entry) {
+				total.freed_bytes = total.freed_bytes.saturating_add(one.freed_bytes);
+				total.in_use_count += one.in_use_count;
+				total.released.extend(one.released);
+			}
+		}
+		total
+	}
+
+	fn home_root(&self) -> PathBuf {
+		self.home.join(CUSTODY_DIR_NAME)
+	}
+
+	#[cfg(windows)]
+	fn root_for(&self, target: &Path) -> Result<PathBuf, String> {
+		let drive_of = |p: &Path| match p.components().next() {
+			Some(Component::Prefix(prefix)) => match prefix.kind() {
+				std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => Some(char::from(d.to_ascii_uppercase())),
+				_ => None,
+			},
+			_ => None,
+		};
+		let drive = drive_of(target).ok_or_else(|| format!("`{}` のある場所では預かれないため、動かしていません", target.display()))?;
+		if drive_of(&self.home) == Some(drive) {
+			return Ok(self.home_root());
+		}
+		let user = std::env::var("USERNAME")
+			.ok()
+			.filter(|u| !u.is_empty() && !u.contains(['/', '\\', ':']) && u != "." && u != "..")
+			.ok_or("利用者の名前が分からないため、預かり場所を作れません")?;
+		Ok(PathBuf::from(format!(r"{drive}:\")).join(CUSTODY_DIR_NAME).join(user))
+	}
+
+	#[cfg(not(windows))]
+	#[allow(clippy::unnecessary_wraps)]
+	fn root_for(&self, _target: &Path) -> Result<PathBuf, String> {
+		Ok(self.home_root())
+	}
+
+	fn known_roots(&self) -> Vec<PathBuf> {
+		let mut roots = vec![self.home_root()];
+		if let Ok(text) = fs::read_to_string(self.home.join(ROOTS_FILE)) {
+			for root in text.lines().map(PathBuf::from) {
+				let is_custody = root.is_absolute() && root.components().any(|c| c.as_os_str() == CUSTODY_DIR_NAME);
+				if is_custody && !roots.contains(&root) {
+					roots.push(root);
+				}
+			}
+		}
+		roots
+	}
+
+	fn remember_root(&self, root: &Path) -> Result<(), String> {
+		if self.known_roots().iter().any(|r| r == root) {
+			return Ok(());
+		}
+		let line = root.to_str().ok_or("預かり場所の名前を記録できません")?;
+		fs::create_dir_all(&self.home)
+			.and_then(|()| fs::OpenOptions::new().create(true).append(true).open(self.home.join(ROOTS_FILE)))
+			.and_then(|mut f| writeln!(f, "{line}"))
+			.map_err(|e| format!("預かり場所を記録できません: {e}"))
+	}
+
+	/// Refuses anything that is not a plain folder directly below a known root, so a redirected folder is never emptied.
+	fn ensure_owned(&self, entry: &CustodyEntry) -> Result<(), String> {
+		let parent_known = entry.dir.parent().is_some_and(|p| self.known_roots().iter().any(|r| r == p));
+		let mut folders = vec![entry.dir.clone(), entry.dir.join("payload")];
+		folders.extend((0..entry.units.len()).map(|i| entry.slot(i)));
+		let plain = folders
+			.iter()
+			.filter_map(|f| fs::symlink_metadata(f).ok())
+			.all(|m| m.is_dir() && !is_symlink_or_reparse(&m));
+		if parent_known && plain {
+			Ok(())
+		} else {
+			Err(format!("`{}` は預かり場所として確かめられません", entry.dir.display()))
+		}
+	}
+}
+
+fn create_entry_dir(root: &Path, now: i64) -> Result<PathBuf, String> {
+	fs::create_dir_all(root).map_err(|e| format!("預かり場所 `{}` を作れません: {e}", root.display()))?;
+	for seq in 0..10_000_u32 {
+		let dir = root.join(format!("{now}-{seq}"));
+		match fs::create_dir(&dir) {
+			Ok(()) => return Ok(dir),
+			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+			Err(e) => return Err(format!("預かり場所 `{}` に書けません: {e}", root.display())),
+		}
+	}
+	Err(format!("預かり場所 `{}` に空きの番号がありません", root.display()))
+}
+
+/// Removes the record and the now empty folders. Non-recursive on purpose: anything unexpected keeps its folder.
+fn discard_empty_entry(entry: &CustodyEntry) {
+	for i in 0..entry.units.len() {
+		let _ = fs::remove_dir(entry.slot(i));
+	}
+	let _ = fs::remove_dir(entry.dir.join("payload"));
+	if !entry.dir.join("payload").exists() {
+		let _ = fs::remove_file(entry.dir.join(RECORD_FILE));
+		let _ = fs::remove_dir(&entry.dir);
+	}
+}
+
+fn write_record(entry: &CustodyEntry) -> Result<(), String> {
+	let as_text = |p: &Path| {
+		p.to_str()
+			.map(str::to_owned)
+			.ok_or_else(|| format!("名前を記録できないため、動かしていません（{}）", p.display()))
+	};
+	let units = entry.units.iter().map(|u| as_text(u)).collect::<Result<Vec<_>, _>>()?;
+	let record = json!({
+		"version": 1,
+		"original": as_text(&entry.original)?,
+		"held_at": entry.held_at_unix_secs,
+		"expires_at": entry.expires_at_unix_secs,
+		"bytes": entry.bytes,
+		"units": units,
+	});
+	let partial = entry.dir.join("custody.json.tmp");
+	let written = fs::File::create(&partial)
+		.and_then(|mut f| {
+			f.write_all(format!("{record:#}").as_bytes())?;
+			f.sync_all()
+		})
+		.and_then(|()| fs::rename(&partial, entry.dir.join(RECORD_FILE)));
+	written.map_err(|e| {
+		let _ = fs::remove_file(&partial);
+		format!("預かりの記録を書けないため、動かしていません: {e}")
+	})
+}
+
+fn read_record(dir: &Path) -> Option<CustodyEntry> {
+	let record: Value = serde_json::from_str(&fs::read_to_string(dir.join(RECORD_FILE)).ok()?).ok()?;
+	if record.get("version")?.as_u64()? != 1 {
+		return None;
+	}
+	let units: Vec<PathBuf> = record
+		.get("units")?
+		.as_array()?
+		.iter()
+		.map(|u| u.as_str().map(PathBuf::from))
+		.collect::<Option<_>>()?;
+	let original = PathBuf::from(record.get("original")?.as_str()?);
+	let is_plain = |p: &PathBuf| {
+		p.is_absolute() && p.file_name().is_some() && p.components().all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
+	};
+	(is_plain(&original) && units.iter().all(is_plain)).then_some(CustodyEntry {
+		dir: dir.to_path_buf(),
+		original,
+		held_at_unix_secs: record.get("held_at")?.as_i64()?,
+		expires_at_unix_secs: record.get("expires_at")?.as_i64()?,
+		bytes: record.get("bytes")?.as_u64()?,
+		units,
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	struct Fixture {
+		base: PathBuf,
+		store: CustodyStore,
+	}
+
+	impl Fixture {
+		fn new(tag: &str) -> Self {
+			let base = std::env::temp_dir().join(format!("unstorage_custody_{tag}_{}", std::process::id()));
+			let _ = fs::remove_dir_all(&base);
+			fs::create_dir_all(base.join("work").join("cache").join("deep")).unwrap();
+			fs::write(base.join("work").join("cache").join("deep").join("a.bin"), "12345").unwrap();
+			let store = CustodyStore::at(base.join("home"));
+			Self { base, store }
+		}
+
+		fn cache(&self) -> PathBuf {
+			self.base.join("work").join("cache")
+		}
+
+		fn hold(&self) -> CustodyEntry {
+			self.store.hold(&self.cache(), i64::MAX).unwrap().entry
+		}
+	}
+
+	impl Drop for Fixture {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.base);
+		}
+	}
+
+	#[test]
+	fn held_item_comes_back_unchanged() {
+		let fx = Fixture::new("roundtrip");
+		let entry = fx.hold();
+		assert!(!fx.cache().exists());
+		assert_eq!(entry.bytes, 5);
+		assert_eq!(fx.store.entries(), vec![entry.clone()]);
+		// The whole parent folder may be gone by then.
+		fs::remove_dir(fx.base.join("work")).unwrap();
+		fx.store.restore(&entry).unwrap();
+		assert_eq!(fs::read_to_string(fx.cache().join("deep").join("a.bin")).unwrap(), "12345");
+		assert!(fx.store.entries().is_empty() && !entry.folder().exists());
+	}
+
+	#[test]
+	fn restore_never_replaces_something_new() {
+		let fx = Fixture::new("conflict");
+		let entry = fx.hold();
+		fs::create_dir(fx.cache()).unwrap();
+		fs::write(fx.cache().join("new.txt"), "new").unwrap();
+		assert!(fx.store.restore(&entry).is_err());
+		assert_eq!(fs::read_to_string(fx.cache().join("new.txt")).unwrap(), "new");
+		assert_eq!(fx.store.entries().len(), 1);
+	}
+
+	#[test]
+	fn only_due_items_are_released() {
+		let fx = Fixture::new("due");
+		let entry = fx.hold();
+		let held = entry.held_at_unix_secs;
+		assert_eq!((entry.days_left(held), entry.days_left(held + 6 * 86_400 + 1)), (7, 1));
+		for not_due in [held - 86_400, held, held + CUSTODY_DAYS * 86_400 - 1] {
+			assert_eq!(fx.store.release_due(not_due), ReleaseReport::default());
+			assert_eq!(fx.store.entries().len(), 1);
+		}
+		let done = fx.store.release_due(held + CUSTODY_DAYS * 86_400);
+		assert_eq!((done.freed_bytes, done.released.len()), (5, 1));
+		assert!(fx.store.entries().is_empty() && !entry.folder().exists());
+	}
+
+	#[test]
+	fn changed_item_is_not_held() {
+		let fx = Fixture::new("changed");
+		assert!(fx.store.hold(&fx.cache(), 1_000_000).is_err());
+		assert!(fx.cache().join("deep").join("a.bin").exists());
+		assert_eq!(fx.store.entries(), []);
+	}
+
+	#[test]
+	fn record_without_payload_or_from_elsewhere_is_harmless() {
+		let fx = Fixture::new("foreign");
+		let entry = fx.hold();
+		let outside = CustodyEntry {
+			dir: fx.base.join("elsewhere"),
+			..entry.clone()
+		};
+		fs::create_dir_all(outside.slot(0).join("cache")).unwrap();
+		assert!(fx.store.release(&outside).is_err());
+		assert!(outside.slot(0).join("cache").exists());
+		fs::write(entry.folder().join(RECORD_FILE), "broken").unwrap();
+		assert_eq!(fx.store.entries(), []);
+		assert_eq!(fx.store.release_due(i64::MAX), ReleaseReport::default());
+		assert!(entry.slot(0).join("cache").join("deep").join("a.bin").exists());
+	}
+
+	/// Run on purpose with `UNSTORAGE_TEST_DRIVE=Y: cargo test -- --ignored other_drive`; needs a writable spare drive.
+	#[cfg(windows)]
+	#[test]
+	#[ignore = "needs a second drive letter"]
+	fn other_drive_holds_items_at_its_own_root() {
+		let drive = PathBuf::from(format!(r"{}\", std::env::var("UNSTORAGE_TEST_DRIVE").unwrap()));
+		let fx = Fixture::new("drive");
+		let item = drive.join("unstorage-test").join("cache");
+		fs::create_dir_all(&item).unwrap();
+		fs::write(item.join("a.bin"), "123").unwrap();
+		let entry = fx.store.hold(&item, i64::MAX).unwrap().entry;
+		assert!(!item.exists() && entry.folder().starts_with(drive.join(CUSTODY_DIR_NAME)));
+		assert_eq!(fx.store.entries(), vec![entry.clone()]);
+		fx.store.restore(&entry).unwrap();
+		assert_eq!(fs::read_to_string(item.join("a.bin")).unwrap(), "123");
+		let again = fx.store.hold(&item, i64::MAX).unwrap().entry;
+		assert_eq!(fx.store.release(&again).unwrap().freed_bytes, 3);
+		assert_eq!(fx.store.entries(), []);
+		fs::remove_dir(drive.join("unstorage-test")).unwrap();
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn item_in_use_stays_where_it_is() {
+		use std::os::windows::fs::OpenOptionsExt;
+		let fx = Fixture::new("locked");
+		let file = fx.cache().join("deep").join("a.bin");
+		let held_open = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+		assert!(fx.store.hold(&fx.cache(), i64::MAX).is_err());
+		assert!(file.exists() && fx.store.entries().is_empty());
+		drop(held_open);
+		assert_eq!(fx.hold().bytes, 5);
+	}
+}

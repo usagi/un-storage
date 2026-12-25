@@ -1,0 +1,314 @@
+//! Ownership analysis of Cargo output directories.
+//!
+//! People keep screenshots, exports, logs, and packages next to Cargo's own files under `target/`.
+//! Only entries whose shape proves that Cargo wrote them are reported as owned; everything else is foreign
+//! and must never be offered as a rebuildable cache.
+
+use std::collections::HashSet;
+
+use crate::{ArenaTree, NodeFlags, NodeId};
+
+const MAX_CONTAINER_DEPTH: u8 = 6;
+
+/// One verified `<profile>` directory (`debug`, `release`, or any custom name).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CargoProfile {
+	pub node: NodeId,
+	/// Path below the analyzed directory, e.g. `debug` or `x86_64-pc-windows-msvc/release`.
+	pub label: String,
+	pub owned: Vec<NodeId>,
+	pub foreign: Vec<NodeId>,
+}
+
+impl CargoProfile {
+	/// Smallest set of nodes covering everything Cargo owns in this profile.
+	#[must_use]
+	pub fn removable_nodes(&self) -> Vec<NodeId> {
+		if self.foreign.is_empty() {
+			vec![self.node]
+		} else {
+			self.owned.clone()
+		}
+	}
+}
+
+/// Split of a Cargo output directory into owned and foreign entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CargoOutput {
+	pub profiles: Vec<CargoProfile>,
+	/// Owned entries outside any profile (`.rustc_info.json`, `CACHEDIR.TAG`, rustdoc output).
+	pub owned: Vec<NodeId>,
+	/// Entries outside any profile that Cargo did not demonstrably create.
+	pub foreign: Vec<NodeId>,
+}
+
+impl CargoOutput {
+	#[must_use]
+	pub fn foreign_nodes(&self) -> Vec<NodeId> {
+		let mut all = self.foreign.clone();
+		all.extend(self.profiles.iter().flat_map(|p| p.foreign.iter().copied()));
+		all
+	}
+
+	/// Nodes to remove for a `cargo clean` equivalent of `root` that leaves every foreign entry in place.
+	#[must_use]
+	pub fn removable_nodes(&self, root: NodeId) -> Vec<NodeId> {
+		if self.profiles.is_empty() {
+			return Vec::new();
+		}
+		if self.foreign.is_empty() && self.profiles.iter().all(|p| p.foreign.is_empty()) {
+			return vec![root];
+		}
+		let mut nodes = self.owned.clone();
+		nodes.extend(self.profiles.iter().flat_map(CargoProfile::removable_nodes));
+		nodes
+	}
+}
+
+/// Classifies the contents of `root` (a `target/` directory, a detached build directory, or a single profile).
+#[must_use]
+pub fn analyze_cargo_output(tree: &ArenaTree, root: NodeId) -> CargoOutput {
+	let mut out = CargoOutput::default();
+	if is_profile(tree, root) {
+		out.profiles.push(inspect_profile(tree, root, tree.node_name(root).to_owned()));
+	} else {
+		visit_container(tree, root, "", 0, &mut out);
+	}
+	out
+}
+
+fn visit_container(tree: &ArenaTree, dir: NodeId, prefix: &str, depth: u8, out: &mut CargoOutput) {
+	for child in tree.children_of(dir) {
+		if is_unreadable_or_link(tree, child) {
+			out.foreign.push(child);
+			continue;
+		}
+		if holds_nothing(tree, child) {
+			continue;
+		}
+		let name = tree.node_name(child);
+		let label = format!("{prefix}{name}");
+		if !is_dir(tree, child) {
+			if is_cargo_marker(name) {
+				out.owned.push(child);
+			} else {
+				out.foreign.push(child);
+			}
+		} else if is_profile(tree, child) {
+			out.profiles.push(inspect_profile(tree, child, label));
+		} else if depth < MAX_CONTAINER_DEPTH && holds_profiles(tree, child) {
+			visit_container(tree, child, &format!("{label}/"), depth + 1, out);
+		} else if is_rustdoc(tree, child) {
+			out.owned.push(child);
+		} else {
+			out.foreign.push(child);
+		}
+	}
+}
+
+fn inspect_profile(tree: &ArenaTree, dir: NodeId, label: String) -> CargoProfile {
+	// Cargo writes `<artifact>.d` next to every uplifted artifact, so a file without one was put there by something else.
+	let artifact_stems: HashSet<String> = tree
+		.children_of(dir)
+		.filter(|&c| !is_dir(tree, c))
+		.filter_map(|c| tree.node_name(c).strip_suffix(".d").map(normalized_stem))
+		.collect();
+	let mut owned = Vec::new();
+	let mut foreign = Vec::new();
+	for child in tree.children_of(dir) {
+		if is_unreadable_or_link(tree, child) {
+			foreign.push(child);
+			continue;
+		}
+		if holds_nothing(tree, child) {
+			continue;
+		}
+		let name = tree.node_name(child);
+		let is_owned = if is_dir(tree, child) {
+			matches!(name, ".fingerprint" | "build" | "deps" | "examples" | "incremental")
+		} else {
+			is_cargo_marker(name) || (is_artifact_name(name) && artifact_stems.contains(&normalized_stem(name)))
+		};
+		if is_owned {
+			owned.push(child);
+		} else {
+			foreign.push(child);
+		}
+	}
+	CargoProfile {
+		node: dir,
+		label,
+		owned,
+		foreign,
+	}
+}
+
+fn is_dir(tree: &ArenaTree, node: NodeId) -> bool {
+	tree.flags[node.0 as usize].contains(NodeFlags::IS_DIR)
+}
+
+fn is_unreadable_or_link(tree: &ArenaTree, node: NodeId) -> bool {
+	let flags = tree.flags[node.0 as usize];
+	flags.contains(NodeFlags::ACCESS_DENIED) || flags.contains(NodeFlags::IS_SYMLINK_OR_JUNCTION)
+}
+
+fn holds_nothing(tree: &ArenaTree, node: NodeId) -> bool {
+	let idx = node.0 as usize;
+	tree.allocated_bytes[idx] == 0 && tree.logical_bytes[idx] == 0
+}
+
+fn is_profile(tree: &ArenaTree, dir: NodeId) -> bool {
+	let mut has_lock = false;
+	let mut has_units = false;
+	for child in tree.children_of(dir) {
+		match (tree.node_name(child), is_dir(tree, child)) {
+			(".cargo-lock" | ".cargo-build-lock", false) | (".fingerprint", true) => has_lock = true,
+			("deps" | "build", true) => has_units = true,
+			_ => {}
+		}
+	}
+	has_lock && has_units
+}
+
+fn holds_profiles(tree: &ArenaTree, dir: NodeId) -> bool {
+	let mut any = false;
+	for child in tree.children_of(dir) {
+		if is_dir(tree, child) {
+			any |= is_profile(tree, child);
+		} else if tree.node_name(child) == "Cargo.toml" {
+			return false;
+		}
+	}
+	any
+}
+
+fn is_rustdoc(tree: &ArenaTree, dir: NodeId) -> bool {
+	tree.node_name(dir) == "doc"
+		&& tree
+			.children_of(dir)
+			.any(|c| matches!(tree.node_name(c), "static.files" | "crates.js"))
+}
+
+fn is_cargo_marker(name: &str) -> bool {
+	matches!(
+		name,
+		".rustc_info.json"
+			| ".rustdoc_fingerprint.json"
+			| ".future-incompat-report.json"
+			| "CACHEDIR.TAG"
+			| ".cargo-lock"
+			| ".cargo-build-lock"
+			| ".cargo-artifact-lock"
+	)
+}
+
+fn is_artifact_name(name: &str) -> bool {
+	name.rsplit_once('.').is_none_or(|(_, ext)| {
+		matches!(
+			ext,
+			"d" | "exe" | "dll" | "pdb" | "lib" | "exp" | "rlib" | "rmeta" | "so" | "dylib" | "a" | "wasm" | "dwp"
+		)
+	})
+}
+
+fn normalized_stem(name: &str) -> String {
+	name.split('.').next().unwrap_or(name).replace('-', "_")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{ColdDataPolicy, analyze_rust_target_trim};
+
+	const NOW: i64 = 1_800_000_000;
+	const OLD: i64 = NOW - 60 * 86_400;
+
+	fn dir(t: &mut ArenaTree, parent: NodeId, name: &str) -> NodeId {
+		t.add_node(parent, name, 0, 0, OLD, NodeFlags::IS_DIR)
+	}
+
+	fn file(t: &mut ArenaTree, parent: NodeId, name: &str) -> NodeId {
+		t.add_node(parent, name, 4096, 4096, OLD, NodeFlags::default())
+	}
+
+	fn profile(t: &mut ArenaTree, parent: NodeId, name: &str) -> NodeId {
+		let p = dir(t, parent, name);
+		t.add_node(p, ".cargo-lock", 0, 0, OLD, NodeFlags::default());
+		let deps = dir(t, p, "deps");
+		file(t, deps, "libx.rlib");
+		for f in ["my-app.d", "my-app.exe", "my_app.pdb"] {
+			file(t, p, f);
+		}
+		p
+	}
+
+	fn project(t: &mut ArenaTree) -> NodeId {
+		t.scanned_at_unix_secs = NOW;
+		let root = t.add_node(NodeId::NONE, "app", 0, 0, OLD, NodeFlags::IS_DIR);
+		file(t, root, "Cargo.toml");
+		let target = dir(t, root, "target");
+		file(t, target, ".rustc_info.json");
+		target
+	}
+
+	fn finish(t: &mut ArenaTree) {
+		t.rollup_subtree_sizes();
+		t.refine_semantic_categories(NOW, ColdDataPolicy::default());
+	}
+
+	fn covered(t: &ArenaTree, nodes: &[NodeId], victim: NodeId) -> bool {
+		nodes.iter().any(|&n| t.is_ancestor(n, victim, true))
+	}
+
+	#[test]
+	fn user_files_under_target_are_never_offered_at_any_level() {
+		let mut t = ArenaTree::with_capacity(64);
+		let target = project(&mut t);
+		let debug = profile(&mut t, target, "debug");
+		let release = profile(&mut t, target, "release");
+		let custom = profile(&mut t, target, "watch");
+		let tmp = dir(&mut t, target, "tmp");
+		let avatar = file(&mut t, tmp, "exported.unavatar");
+		let shot = file(&mut t, target, "screenshot.png");
+		let dll = file(&mut t, release, "ThirdParty.dll");
+		let configs = dir(&mut t, release, "configs");
+		let config = file(&mut t, configs, "mine.toml");
+		finish(&mut t);
+
+		let plan = analyze_rust_target_trim(&t, target, NOW, 7);
+		for nodes in [&plan.incremental_nodes, &plan.dormant_profile_nodes, &plan.full_clean_nodes] {
+			for victim in [avatar, shot, dll, config] {
+				assert!(!covered(&t, nodes, victim), "{} was offered", t.node_name(victim));
+			}
+		}
+		assert!(plan.dormant_profile_nodes.contains(&debug));
+		assert!(plan.dormant_profile_nodes.contains(&custom));
+		assert!(!covered(&t, &plan.dormant_profile_nodes, release));
+		assert_eq!(plan.foreign_bytes, 4 * 4096);
+		assert_eq!(plan.full_clean_bytes + plan.foreign_bytes, t.allocated_bytes[target.0 as usize]);
+	}
+
+	#[test]
+	fn pure_target_is_removed_whole_and_nested_triples_are_recognized() {
+		let mut t = ArenaTree::with_capacity(64);
+		let target = project(&mut t);
+		let triple = dir(&mut t, target, "x86_64-pc-windows-msvc");
+		profile(&mut t, triple, "debug");
+		finish(&mut t);
+		let out = analyze_cargo_output(&t, target);
+		assert_eq!(out.profiles[0].label, "x86_64-pc-windows-msvc/debug");
+		assert_eq!(out.removable_nodes(target), vec![target]);
+	}
+
+	#[test]
+	fn target_without_any_cargo_profile_offers_nothing() {
+		let mut t = ArenaTree::with_capacity(16);
+		let target = project(&mut t);
+		let data = dir(&mut t, target, "debug");
+		file(&mut t, data, "notes.txt");
+		finish(&mut t);
+		let plan = analyze_rust_target_trim(&t, target, NOW, 7);
+		assert_eq!(plan.full_clean_nodes, [] as [NodeId; 0]);
+		assert_eq!(plan.full_clean_bytes, 0);
+	}
+}

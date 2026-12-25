@@ -1,0 +1,22 @@
+[package]
+name = "unstorage-unpm-release"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+authors = ["USAGI.NETWORK / Usagi Ito <the@usagi.network>"]
+license = "MIT"
+repository = "https://github.com/usagi/un-storage"
+publish = false
+
+[[bin]]
+name = "unpm-release"
+path = "src/main.rs"
+
+[dependencies]
+unpm-build = { version = "2.1.1", features = ["linux"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

@@ -1,0 +1,42 @@
+[workspace]
+members = [
+  "crates/unstorage-core",
+  "crates/unstorage-scan",
+  "crates/unstorage-mcp",
+  "crates/unstorage-gui",
+  "crates/unstorage-cli",
+]
+exclude = ["tools/unpm-release"]
+
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+authors = ["USAGI.NETWORK / Usagi Ito <the@usagi.network>"]
+license = "MIT"
+repository = "https://github.com/usagi/un-storage"
+
+[workspace.dependencies]
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+serde_json = "1.0"
+unstorage-core = { path = "crates/unstorage-core" }
+unstorage-scan = { path = "crates/unstorage-scan" }
+unstorage-mcp = { path = "crates/unstorage-mcp" }
+unstorage-gui = { path = "crates/unstorage-gui" }
+un-packagemanager = "2.2.0"
+unuit = { version = "2.0", default-features = false, features = ["layout", "input"] }
+unuit-canvas = { version = "2.3.1", default-features = false, features = ["system-fonts", "expressive"] }
+unuit-ui = { version = "3.0.1", default-features = false, features = ["i18n-toml"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

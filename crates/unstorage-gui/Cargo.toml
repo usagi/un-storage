@@ -1,0 +1,41 @@
+[package]
+name = "unstorage-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+arboard = { version = "3.7", optional = true, default-features = false }
+serde_json = { workspace = true, optional = true }
+softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["x11", "x11-dlopen"] }
+un-packagemanager = { workspace = true, optional = true }
+unstorage-core.workspace = true
+unstorage-scan = { workspace = true, optional = true }
+unuit.workspace = true
+unuit-canvas = { workspace = true, optional = true }
+unuit-ui = { workspace = true, optional = true }
+winit = { version = "0.30.13", optional = true, default-features = false, features = ["x11", "rwh_06"] }
+
+[features]
+observatory = [
+	"dep:arboard",
+	"dep:serde_json",
+	"dep:softbuffer",
+	"dep:un-packagemanager",
+	"dep:unstorage-scan",
+	"dep:unuit-canvas",
+	"dep:unuit-ui",
+	"dep:winit",
+]
+
+[[bin]]
+name = "observatory"
+path = "src/observatory/main.rs"
+required-features = ["observatory"]

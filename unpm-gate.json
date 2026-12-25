@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "product": {
+    "name": "U.N. Storage",
+    "id": "un-storage",
+    "license_file": "LICENSE"
+  },
+  "licenses": {
+    "extra_allowed": [],
+    "exceptions": [],
+    "supplements": [
+      {
+        "ecosystem": "cargo",
+        "name": "clipboard-win",
+        "version": "5.5.0",
+        "license": "BSL-1.0",
+        "integrity": "9b76efc7832e7f5d7c01ab24ca5cd8041a47dd58e2f6054bfb53a815a2b4bf6f",
+        "file": "licenses/clipboard-win-5.5.0-BSL-1.0.txt",
+        "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+      },
+      {
+        "ecosystem": "cargo",
+        "name": "unuit-canvas",
+        "version": "2.3.1",
+        "license": "MIT",
+        "integrity": "1c7520abbc9d1984a564402b16cb9b40847579f6a201a1cbe655733da4eccca2",
+        "file": "LICENSE.unuit",
+        "sha256": "e4f63b890eb0d722bbe70e6db941ec0e125d4b837cda8f0a5160d3918f8aaf9f"
+      },
+      {
+        "ecosystem": "cargo",
+        "name": "unuit-line",
+        "version": "2.0.0",
+        "license": "MIT",
+        "integrity": "dbe8c76b87d7c0c62814343f71f09f9b307220ecd1ebdf331dc89ba337632a07",
+        "file": "LICENSE.unuit",
+        "sha256": "e4f63b890eb0d722bbe70e6db941ec0e125d4b837cda8f0a5160d3918f8aaf9f"
+      },
+      {
+        "ecosystem": "cargo",
+        "name": "unuit-ui",
+        "version": "3.0.1",
+        "license": "MIT",
+        "integrity": "5d38b0fb733519f92603418eb3f36fbf2bb1b2256fa671c357b9523ec23a25da",
+        "file": "LICENSE.unuit",
+        "sha256": "e4f63b890eb0d722bbe70e6db941ec0e125d4b837cda8f0a5160d3918f8aaf9f"
+      }
+    ]
+  },
+  "audit": {
+    "exceptions": [],
+    "cargo": {
+      "enabled": true,
+      "lockfile": "Cargo.lock",
+      "offline": false,
+      "deny_warnings": ["unsound", "yanked"]
+    }
+  },
+  "notices": {
+    "output_markdown": "THIRD_PARTY_NOTICES.md",
+    "cargo": {
+      "enabled": true,
+      "manifest_path": "Cargo.toml",
+      "lockfile": "Cargo.lock",
+      "package": "unstorage-cli",
+      "features": ["desktop"],
+      "include_build": false,
+      "include_proc_macro": false,
+      "workspace_license_fallback": true,
+      "offline": true
+    }
+  }
+}

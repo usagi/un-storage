@@ -1,0 +1,6 @@
+target/
+/.vscode/
+*.pdb
+*.unsnap
+.DS_Store
+Thumbs.db

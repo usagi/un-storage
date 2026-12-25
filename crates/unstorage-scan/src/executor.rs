@@ -1,0 +1,1928 @@
+//! Live disk preflight validator and non-permanent cleanup executor (`100% #![forbid(unsafe_code)]`).
+//!
+//! Safety Law:
+//! - **Never exposed to `unstorage-mcp`** (MCP remains strictly Read-Only + Basket-Staging-Only).
+//! - **Never falls back to permanent file deletion** (`remove_file` / `remove_dir_all`) when OS Trash / Recycle Bin
+//!   is unavailable; failed items remain untouched in their original location and are reported honestly.
+//! - Inspects every item completely first: one entry changed after the scan or one repository inside keeps the whole item.
+//! - Detects same-volume archive moves (`0 B` free space gained), destination space shortfalls, `TOCTOU`
+//!   post-snapshot file modifications, and symlink/junction swaps before moving a single byte.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use unstorage_core::{
+	ArenaTree, CUSTODY_DIR_NAME, ClassificationEvidence, CleanupBasket, NodeFlags, PlannedAction, analyze_cargo_output, format_bytes,
+	plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath},
+};
+
+use crate::custody::CustodyStore;
+use crate::disposal::{current_unix_secs, inspect, plan_disposal, remove_unit};
+use crate::volumes::{query_volume_identity, query_volume_space};
+
+/// Controls live disk preflight validation strictness.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PreflightOptions {
+	/// When `false` (default), blocks items whose own on-disk `mtime` is newer than `tree.scanned_at_unix_secs`.
+	/// Execution always inspects the full contents again and keeps any item that changed after the scan.
+	pub allow_modified_since_scan: bool,
+}
+
+/// Execution mode for [`execute_cleanup_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionMode {
+	/// Performs zero filesystem mutations; returns projected dry-run results.
+	DryRunOnly,
+	/// Moves executable items to OS Trash / Recycle Bin or structure-preserving archive destination.
+	ExecuteNonPermanent,
+	/// Renames `MoveToTrash` items into seven-day custody on the same volume ([`CustodyStore`]). Items inside a WSL2
+	/// disk go to that distribution's own Trash instead.
+	HoldInCustody,
+	/// GUI-confirmed direct deletion for `MoveToTrash` items (frees disk space immediately without hitting
+	/// Recycle Bin size limits; never traverses symlinks/junctions, refuses OS/VCS/home roots, and skips
+	/// active open lockfiles inside shared cache containers like `%TEMP%` or `DXCache`).
+	/// `MoveToArchive` items still perform structure-preserving byte-verified archive moves.
+	ExecuteDirectDelete,
+}
+
+/// Per-item factual outcome reported by [`execute_cleanup_plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemOutcome {
+	DryRunReady {
+		source_path: PathBuf,
+		projected_bytes: u64,
+	},
+	MovedToTrash {
+		source_path: PathBuf,
+		trash_info_path: Option<PathBuf>,
+		bytes: u64,
+		/// Entries of a shared cache container that were left in place (recently used, changed, or a repository).
+		kept_count: usize,
+	},
+	HeldInCustody {
+		source_path: PathBuf,
+		bytes: u64,
+		locked_skipped_count: usize,
+		kept_count: usize,
+	},
+	DeletedDirectly {
+		source_path: PathBuf,
+		freed_bytes: u64,
+		locked_skipped_count: usize,
+		/// Entries of a shared cache container that were left in place (recently used, changed, or a repository).
+		kept_count: usize,
+	},
+	MovedToArchive {
+		source_path: PathBuf,
+		destination_path: PathBuf,
+		bytes: u64,
+	},
+	VhdxCompacted {
+		vhdx_path: PathBuf,
+		before_bytes: u64,
+		after_bytes: u64,
+		reclaimed_bytes: u64,
+	},
+	ManualVhdxCompactionRequired {
+		vhdx_path: PathBuf,
+		projected_slack_bytes: u64,
+	},
+	SkippedBlocked {
+		source_path: PathBuf,
+		reason: String,
+	},
+	/// Operation failed; target remains untouched at `source_path`.
+	FailedUntouched {
+		source_path: PathBuf,
+		error: String,
+	},
+}
+
+/// Honest post-execution summary ("N items moved, M items untouched at original path").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionSummary {
+	pub mode: ExecutionMode,
+	pub succeeded_count: usize,
+	pub skipped_blocked_count: usize,
+	pub failed_untouched_count: usize,
+	pub trash_moved_bytes: u64,
+	pub held_bytes: u64,
+	pub direct_freed_bytes: u64,
+	pub archive_moved_bytes: u64,
+	pub outcomes: Vec<ItemOutcome>,
+}
+
+/// Validates all user-adopted items in `basket` against live disk state, volume identities, and destination free space.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, options: PreflightOptions) -> ValidatedCleanupPlan {
+	let adopted = basket.items();
+	let mut archive_demands: HashMap<String, u64> = HashMap::new();
+	let mut preliminary: Vec<ValidatedPlanItem> = Vec::with_capacity(adopted.len());
+
+	for cand in adopted {
+		// Skip nested child selections already covered by an adopted ancestor directory
+		let covered_by_ancestor = adopted
+			.iter()
+			.any(|other| other.node != cand.node && tree.is_ancestor(other.node, cand.node, false));
+		if covered_by_ancestor {
+			continue;
+		}
+
+		let idx = cand.node.0 as usize;
+		let src_str = tree.node_path(cand.node);
+		let rel_str = compute_relative_archive_subpath(&tree.root_path, &src_str);
+		let is_dir = tree.flags.get(idx).is_some_and(|f| f.contains(NodeFlags::IS_DIR));
+		let mut issues = Vec::new();
+
+		if tree.is_protected_or_inside_protected(cand.node) {
+			issues.push(PlanIssue {
+				severity: PlanIssueSeverity::Blocker,
+				kind: PlanIssueKind::ProtectedSubtree,
+				message: "Protected system or VCS (.git) subtree cannot be modified.".to_owned(),
+			});
+		}
+
+		if matches!(cand.action, PlannedAction::MoveToTrash)
+			&& tree.evidence.get(idx).is_some_and(|e| {
+				matches!(
+					e,
+					ClassificationEvidence::RustCargoTarget | ClassificationEvidence::CachedirTagBuildOutput
+				)
+			}) {
+			let foreign = analyze_cargo_output(tree, cand.node).foreign_nodes();
+			if !foreign.is_empty() {
+				let bytes = foreign
+					.iter()
+					.fold(0_u64, |sum, n| sum.saturating_add(tree.allocated_bytes[n.0 as usize]));
+				issues.push(PlanIssue {
+					severity: PlanIssueSeverity::Blocker,
+					kind: PlanIssueKind::ContainsForeignFiles { bytes },
+					message: format!(
+						"ビルド以外のファイル（{}）が中にあるため、まとめては消せません。候補の画面でビルド分だけを選んでください。",
+						format_bytes(bytes)
+					),
+				});
+			}
+		}
+
+		if src_str.ends_with("[vhdx-unreclaimed-slack]") || matches!(cand.action, PlannedAction::CompactVhdxSlack) {
+			if let Some(vhdx_file) = resolve_vhdx_host_path(&src_str, &tree.root_path) {
+				if !matches!(cand.action, PlannedAction::CompactVhdxSlack) {
+					issues.push(PlanIssue {
+						severity: PlanIssueSeverity::Blocker,
+						kind: PlanIssueKind::VirtualGuestPathNotDirectlyMovable,
+						message: "VHDX の未回収余白はファイル移動ではなく仮想ディスク圧縮（VHDX シュリンク）で回収します。".to_owned(),
+					});
+				} else if fs::symlink_metadata(&vhdx_file).is_err() {
+					issues.push(PlanIssue {
+						severity: PlanIssueSeverity::Warning,
+						kind: PlanIssueKind::MissingOnDisk,
+						message: "Path no longer exists on disk.".to_owned(),
+					});
+				}
+			} else {
+				issues.push(PlanIssue {
+					severity: PlanIssueSeverity::Blocker,
+					kind: PlanIssueKind::VirtualGuestPathNotDirectlyMovable,
+					message: "圧縮対象の .vhdx ファイルパスを特定できませんでした。".to_owned(),
+				});
+			}
+		} else if let Some((vhdx_host_path, guest_path)) = parse_wsl_virtual_target(&src_str, &tree.root_path) {
+			if let Err(msg) = validate_wsl_guest_delete_path(&guest_path) {
+				issues.push(PlanIssue {
+					severity: PlanIssueSeverity::Blocker,
+					kind: PlanIssueKind::ProtectedSubtree,
+					message: msg,
+				});
+			} else if let Err(msg) = resolve_wsl_distro_for_vhdx(&vhdx_host_path) {
+				issues.push(PlanIssue {
+					severity: PlanIssueSeverity::Blocker,
+					kind: PlanIssueKind::VirtualGuestPathNotDirectlyMovable,
+					message: msg,
+				});
+			} else if let PlannedAction::MoveToArchive { destination_root } = &cand.action {
+				let dst_path = Path::new(destination_root);
+				if let (Some(src_vol), Some(dst_vol)) = (query_volume_identity(&vhdx_host_path), query_volume_identity(dst_path))
+					&& src_vol.eq_ignore_ascii_case(&dst_vol)
+				{
+					issues.push(PlanIssue {
+						severity: PlanIssueSeverity::Blocker,
+						kind: PlanIssueKind::SameVolumeArchiveZeroGain { volume_identity: src_vol },
+						message: "Archive destination is on the same physical volume as the VHDX image (0 B net free space gained)."
+							.to_owned(),
+					});
+				}
+				let entry = archive_demands.entry(destination_root.clone()).or_insert(0);
+				*entry = entry.saturating_add(cand.reclaimable_bytes);
+			}
+		} else if src_str.contains("::/") || src_str.contains("[rootfs]") || tree.is_virtual_guest_node(cand.node) {
+			issues.push(PlanIssue {
+				severity: PlanIssueSeverity::Blocker,
+				kind: PlanIssueKind::VirtualGuestPathNotDirectlyMovable,
+				message: "仮想ディスク内部のパスを特定できなかったためスキップします。".to_owned(),
+			});
+		} else {
+			let src_path = Path::new(&src_str);
+			match fs::symlink_metadata(src_path) {
+				Err(_) => {
+					issues.push(PlanIssue {
+						severity: PlanIssueSeverity::Warning,
+						kind: PlanIssueKind::MissingOnDisk,
+						message: "Path no longer exists on disk.".to_owned(),
+					});
+				}
+				Ok(meta) => {
+					if is_symlink_or_reparse(&meta) {
+						issues.push(PlanIssue {
+							severity: PlanIssueSeverity::Blocker,
+							kind: PlanIssueKind::UnexpectedReparsePoint,
+							message: "Target is a symbolic link or reparse junction on disk; refusing traversal.".to_owned(),
+						});
+					}
+					let disk_mtime = extract_mtime_secs(&meta);
+					if !options.allow_modified_since_scan && tree.scanned_at_unix_secs > 0 && disk_mtime > tree.scanned_at_unix_secs {
+						issues.push(PlanIssue {
+							severity: PlanIssueSeverity::Blocker,
+							kind: PlanIssueKind::ModifiedSinceSnapshot {
+								scanned_at_unix_secs: tree.scanned_at_unix_secs,
+								current_mtime_unix_secs: disk_mtime,
+							},
+							message: "Target was modified after snapshot scan; rescan before cleanup.".to_owned(),
+						});
+					}
+
+					if let PlannedAction::MoveToArchive { destination_root } = &cand.action {
+						let dst_path = Path::new(destination_root);
+						if let (Some(src_vol), Some(dst_vol)) = (query_volume_identity(src_path), query_volume_identity(dst_path))
+							&& src_vol.eq_ignore_ascii_case(&dst_vol)
+						{
+							issues.push(PlanIssue {
+								severity: PlanIssueSeverity::Blocker,
+								kind: PlanIssueKind::SameVolumeArchiveZeroGain { volume_identity: src_vol },
+								message: "Archive destination is on the same physical volume (0 B net free space gained).".to_owned(),
+							});
+						}
+						let entry = archive_demands.entry(destination_root.clone()).or_insert(0);
+						*entry = entry.saturating_add(cand.reclaimable_bytes);
+					}
+				}
+			}
+		}
+
+		preliminary.push(ValidatedPlanItem {
+			node: cand.node,
+			source_path: src_str,
+			relative_path: rel_str,
+			is_dir,
+			action: cand.action.clone(),
+			projected_bytes: cand.reclaimable_bytes,
+			proposed_by_mcp: cand.proposed_by_mcp,
+			reason: cand.reason.clone(),
+			issues,
+		});
+	}
+
+	// Second pass: check cumulative archive demand against each destination volume's actual free space
+	for (dest_root, &required) in &archive_demands {
+		let avail = query_volume_space(Path::new(dest_root)).map(|(_, free)| free);
+		if let Some(free_bytes) = avail
+			&& free_bytes < required
+		{
+			for item in &mut preliminary {
+				if let PlannedAction::MoveToArchive { destination_root } = &item.action
+					&& destination_root == dest_root
+				{
+					item.issues.push(PlanIssue {
+						severity: PlanIssueSeverity::Blocker,
+						kind: PlanIssueKind::InsufficientDestinationSpace {
+							destination_root: dest_root.clone(),
+							required_bytes: required,
+							available_bytes: free_bytes,
+						},
+						message: format!("Archive destination `{dest_root}` has {free_bytes} B free, less than required {required} B."),
+					});
+				}
+			}
+		}
+	}
+
+	let mut exec_immediate = 0_u64;
+	let mut exec_trash = 0_u64;
+	let mut blocked_count = 0_usize;
+	let mut missing_count = 0_usize;
+
+	for item in &preliminary {
+		if item.issues.iter().any(|i| matches!(i.kind, PlanIssueKind::MissingOnDisk)) {
+			missing_count += 1;
+		} else if !item.is_executable() {
+			blocked_count += 1;
+		} else {
+			match &item.action {
+				PlannedAction::MoveToTrash => exec_trash = exec_trash.saturating_add(item.projected_bytes),
+				PlannedAction::MoveToArchive { .. } | PlannedAction::CompactVhdxSlack => {
+					exec_immediate = exec_immediate.saturating_add(item.projected_bytes);
+				}
+			}
+		}
+	}
+
+	ValidatedCleanupPlan {
+		root_path: tree.root_path.clone(),
+		scanned_at_unix_secs: tree.scanned_at_unix_secs,
+		items: preliminary,
+		executable_immediate_freed_bytes: exec_immediate,
+		executable_trash_bytes: exec_trash,
+		blocked_item_count: blocked_count,
+		missing_item_count: missing_count,
+		unconfirmed_mcp_proposal_count: basket.mcp_proposals().len(),
+	}
+}
+
+/// Executes (or dry-runs) a [`ValidatedCleanupPlan`] without ever falling back to permanent deletion.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn execute_cleanup_plan(plan: &ValidatedCleanupPlan, mode: ExecutionMode) -> ExecutionSummary {
+	execute_cleanup_plan_inner(plan, mode, true)
+}
+
+/// Executes a [`ValidatedCleanupPlan`] without running post-batch `fstrim /` on WSL2 distros.
+/// Call [`trim_wsl_distro`] once per unique touched distro after all items in a batch finish.
+#[must_use]
+pub fn execute_cleanup_plan_deferred_trim(plan: &ValidatedCleanupPlan, mode: ExecutionMode) -> ExecutionSummary {
+	execute_cleanup_plan_inner(plan, mode, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, auto_trim_wsl: bool) -> ExecutionSummary {
+	let mut succeeded_count = 0_usize;
+	let mut skipped_blocked_count = 0_usize;
+	let mut failed_untouched_count = 0_usize;
+	let mut trash_moved_bytes = 0_u64;
+	let mut held_bytes = 0_u64;
+	let mut direct_freed_bytes = 0_u64;
+	let mut archive_moved_bytes = 0_u64;
+	let mut outcomes = Vec::with_capacity(plan.items.len());
+	let mut deferred_vhdx_compactions: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+	let mut touched_wsl_distros: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+	for item in &plan.items {
+		let src_path = PathBuf::from(&item.source_path);
+		if !item.is_executable() {
+			skipped_blocked_count += 1;
+			let why = item.issues.iter().map(|i| i.message.as_str()).collect::<Vec<_>>().join("; ");
+			outcomes.push(ItemOutcome::SkippedBlocked {
+				source_path: src_path,
+				reason: why,
+			});
+			continue;
+		}
+
+		if mode == ExecutionMode::DryRunOnly {
+			succeeded_count += 1;
+			outcomes.push(ItemOutcome::DryRunReady {
+				source_path: src_path,
+				projected_bytes: item.projected_bytes,
+			});
+			continue;
+		}
+
+		if matches!(item.action, PlannedAction::CompactVhdxSlack) {
+			if let Some(vhdx_host) = resolve_vhdx_host_path(&item.source_path, &plan.root_path) {
+				deferred_vhdx_compactions.push((src_path, vhdx_host, item.projected_bytes));
+			} else {
+				failed_untouched_count += 1;
+				outcomes.push(ItemOutcome::FailedUntouched {
+					source_path: src_path,
+					error: "圧縮対象の .vhdx ファイルパスを解決できませんでした".to_owned(),
+				});
+			}
+			continue;
+		}
+
+		if let Some((vhdx_host_path, guest_path)) = parse_wsl_virtual_target(&item.source_path, &plan.root_path) {
+			let res: Result<(), String> = (|| {
+				let distro = resolve_wsl_distro_for_vhdx(&vhdx_host_path)?;
+				match &item.action {
+					PlannedAction::MoveToTrash if mode == ExecutionMode::ExecuteDirectDelete => {
+						delete_wsl_guest_path_guarded(&distro, &guest_path, plan.scanned_at_unix_secs, false)?;
+						touched_wsl_distros.insert(distro.clone());
+						succeeded_count += 1;
+						direct_freed_bytes = direct_freed_bytes.saturating_add(item.projected_bytes);
+						outcomes.push(ItemOutcome::DeletedDirectly {
+							source_path: src_path.clone(),
+							freed_bytes: item.projected_bytes,
+							locked_skipped_count: 0,
+							kept_count: 0,
+						});
+					}
+					PlannedAction::MoveToTrash => {
+						trash_wsl_guest_path_guarded(&distro, &guest_path, plan.scanned_at_unix_secs)?;
+						succeeded_count += 1;
+						trash_moved_bytes = trash_moved_bytes.saturating_add(item.projected_bytes);
+						outcomes.push(ItemOutcome::MovedToTrash {
+							source_path: src_path.clone(),
+							trash_info_path: None,
+							bytes: item.projected_bytes,
+							kept_count: 0,
+						});
+					}
+					PlannedAction::MoveToArchive { destination_root } => {
+						let clean_rel = guest_path.trim_start_matches('/').replace('/', std::path::MAIN_SEPARATOR_STR);
+						let unc_src = PathBuf::from(format!(r"\\wsl.localhost\{distro}\{clean_rel}"));
+						let dst_path = Path::new(destination_root).join("WSL2").join(&distro).join(&clean_rel);
+						move_wsl_unc_to_archive(&unc_src, &dst_path, &distro, &guest_path)?;
+						succeeded_count += 1;
+						archive_moved_bytes = archive_moved_bytes.saturating_add(item.projected_bytes);
+						outcomes.push(ItemOutcome::MovedToArchive {
+							source_path: src_path.clone(),
+							destination_path: dst_path,
+							bytes: item.projected_bytes,
+						});
+					}
+					PlannedAction::CompactVhdxSlack => {
+						skipped_blocked_count += 1;
+						outcomes.push(ItemOutcome::ManualVhdxCompactionRequired {
+							vhdx_path: vhdx_host_path,
+							projected_slack_bytes: item.projected_bytes,
+						});
+					}
+				}
+				Ok(())
+			})();
+			if let Err(err) = res {
+				failed_untouched_count += 1;
+				outcomes.push(ItemOutcome::FailedUntouched {
+					source_path: src_path,
+					error: err,
+				});
+			}
+			continue;
+		}
+
+		match &item.action {
+			PlannedAction::MoveToTrash if mode == ExecutionMode::ExecuteDirectDelete => {
+				match delete_path_directly_guarded(&src_path, plan.scanned_at_unix_secs) {
+					Ok(done) => {
+						succeeded_count += 1;
+						direct_freed_bytes = direct_freed_bytes.saturating_add(done.bytes);
+						outcomes.push(ItemOutcome::DeletedDirectly {
+							source_path: src_path,
+							freed_bytes: done.bytes,
+							locked_skipped_count: done.locked_count,
+							kept_count: done.kept_count,
+						});
+					}
+					Err(err) => {
+						failed_untouched_count += 1;
+						outcomes.push(ItemOutcome::FailedUntouched {
+							source_path: src_path,
+							error: err,
+						});
+					}
+				}
+			}
+			PlannedAction::MoveToTrash if mode == ExecutionMode::HoldInCustody => {
+				let held = CustodyStore::for_user()
+					.ok_or_else(|| "預かり場所を決められないため、動かしていません".to_owned())
+					.and_then(|store| store.hold(&src_path, plan.scanned_at_unix_secs));
+				match held {
+					Ok(done) => {
+						succeeded_count += 1;
+						held_bytes = held_bytes.saturating_add(done.entry.bytes);
+						outcomes.push(ItemOutcome::HeldInCustody {
+							source_path: src_path,
+							bytes: done.entry.bytes,
+							locked_skipped_count: done.locked_count,
+							kept_count: done.kept_count,
+						});
+					}
+					Err(err) => {
+						failed_untouched_count += 1;
+						outcomes.push(ItemOutcome::FailedUntouched {
+							source_path: src_path,
+							error: err,
+						});
+					}
+				}
+			}
+			PlannedAction::MoveToTrash => match move_path_to_system_trash(&src_path, plan.scanned_at_unix_secs) {
+				Ok(done) => {
+					succeeded_count += 1;
+					trash_moved_bytes = trash_moved_bytes.saturating_add(done.bytes);
+					outcomes.push(ItemOutcome::MovedToTrash {
+						source_path: src_path,
+						trash_info_path: done.trash_info_path,
+						bytes: done.bytes,
+						kept_count: done.kept_count,
+					});
+				}
+				Err(err) => {
+					failed_untouched_count += 1;
+					outcomes.push(ItemOutcome::FailedUntouched {
+						source_path: src_path,
+						error: err,
+					});
+				}
+			},
+			PlannedAction::MoveToArchive { destination_root } => {
+				let dst_path = Path::new(destination_root).join(&item.relative_path);
+				match move_path_to_archive(&src_path, &dst_path) {
+					Ok(()) => {
+						succeeded_count += 1;
+						archive_moved_bytes = archive_moved_bytes.saturating_add(item.projected_bytes);
+						outcomes.push(ItemOutcome::MovedToArchive {
+							source_path: src_path,
+							destination_path: dst_path,
+							bytes: item.projected_bytes,
+						});
+					}
+					Err(err) => {
+						failed_untouched_count += 1;
+						outcomes.push(ItemOutcome::FailedUntouched {
+							source_path: src_path,
+							error: err,
+						});
+					}
+				}
+			}
+			PlannedAction::CompactVhdxSlack => {
+				if let Some(vhdx_host) = resolve_vhdx_host_path(&item.source_path, &plan.root_path) {
+					deferred_vhdx_compactions.push((src_path, vhdx_host, item.projected_bytes));
+				}
+			}
+		}
+	}
+
+	// Execute all deferred `.vhdx` compactions ONCE per unique `.vhdx` host file AFTER any WSL guest file deletions!
+	let mut compacted_results: HashMap<String, Result<VhdxCompactOutcome, String>> = HashMap::new();
+	let mut compacted_distros: std::collections::HashSet<String> = std::collections::HashSet::new();
+	for (src_path, vhdx_host, _projected) in deferred_vhdx_compactions {
+		let key = vhdx_host.to_string_lossy().to_ascii_lowercase();
+		let is_first = !compacted_results.contains_key(&key);
+		let res = compacted_results
+			.entry(key)
+			.or_insert_with(|| compact_vhdx_file(&vhdx_host))
+			.clone();
+		match res {
+			Ok(rep) => {
+				if let Some(d_name) = rep.distro {
+					compacted_distros.insert(d_name);
+				}
+				succeeded_count += 1;
+				let gained = if is_first { rep.reclaimed_bytes } else { 0 };
+				direct_freed_bytes = direct_freed_bytes.saturating_add(gained);
+				outcomes.push(ItemOutcome::VhdxCompacted {
+					vhdx_path: src_path,
+					before_bytes: rep.before_bytes,
+					after_bytes: rep.after_bytes,
+					reclaimed_bytes: gained,
+				});
+			}
+			Err(err) => {
+				failed_untouched_count += 1;
+				outcomes.push(ItemOutcome::FailedUntouched {
+					source_path: src_path,
+					error: err,
+				});
+			}
+		}
+	}
+
+	// Run best-effort `fstrim /` ONCE per unique WSL2 distro whose files were deleted without a full VHDX compaction.
+	if auto_trim_wsl {
+		for distro in touched_wsl_distros {
+			if !compacted_distros.contains(&distro) {
+				trim_wsl_distro(&distro);
+			}
+		}
+	}
+
+	ExecutionSummary {
+		mode,
+		succeeded_count,
+		skipped_blocked_count,
+		failed_untouched_count,
+		trash_moved_bytes,
+		held_bytes,
+		direct_freed_bytes,
+		archive_moved_bytes,
+		outcomes,
+	}
+}
+
+/// Measures the current total byte size of user items inside the OS Recycle Bin / Trash for `drive_or_root`
+/// (excluding tiny `desktop.ini` metadata files).
+#[must_use]
+pub fn measure_recycle_bin_bytes(drive_or_root: &Path) -> Option<u64> {
+	#[cfg(windows)]
+	{
+		let raw = drive_or_root.to_string_lossy();
+		let trimmed = raw.trim_start_matches(r"\\?\");
+		let mut chars = trimmed.chars();
+		let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+		if chars.next() != Some(':') {
+			return None;
+		}
+		let bin_root = PathBuf::from(format!(r"{}:\$Recycle.Bin", letter.to_ascii_uppercase()));
+		if !bin_root.is_dir() {
+			return Some(0);
+		}
+		Some(sum_dir_bytes_skipping_desktop_ini(&bin_root))
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = drive_or_root;
+		let home_trash = std::env::var_os("XDG_DATA_HOME")
+			.map(|x| PathBuf::from(x).join("Trash").join("files"))
+			.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share").join("Trash").join("files")))?;
+		if !home_trash.is_dir() {
+			return Some(0);
+		}
+		Some(sum_dir_bytes_skipping_desktop_ini(&home_trash))
+	}
+}
+
+fn sum_dir_bytes_skipping_desktop_ini(dir: &Path) -> u64 {
+	let Ok(entries) = fs::read_dir(dir) else {
+		return 0;
+	};
+	let mut total = 0_u64;
+	for e in entries.flatten() {
+		let p = e.path();
+		let Ok(m) = fs::symlink_metadata(&p) else {
+			continue;
+		};
+		if is_symlink_or_reparse(&m) {
+			continue;
+		}
+		if m.is_dir() {
+			total = total.saturating_add(sum_dir_bytes_skipping_desktop_ini(&p));
+		} else if !e.file_name().to_string_lossy().eq_ignore_ascii_case("desktop.ini") {
+			total = total.saturating_add(m.len());
+		}
+	}
+	total
+}
+
+/// Empties the OS Recycle Bin (on Windows, for the volume containing `drive_or_root`) or user `FreeDesktop` Trash (on Unix),
+/// tolerating small open pseudo-unlink lockfiles (e.g. `.msys*`) and returning the remaining unfreed bytes inside the bin.
+///
+/// Never exposed to `unstorage-mcp`; strictly invoked only after explicit user confirmation in the desktop GUI.
+///
+/// # Errors
+/// Returns a descriptive error string only if `drive_or_root` is invalid or nothing could be emptied.
+pub fn empty_system_recycle_bin(drive_or_root: &Path) -> Result<u64, String> {
+	#[cfg(windows)]
+	{
+		use std::os::windows::process::CommandExt;
+		use std::process::Command;
+		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+		let raw = drive_or_root.to_string_lossy();
+		let trimmed = raw.trim_start_matches(r"\\?\");
+		let mut chars = trimmed.chars();
+		let Some(letter) = chars.next().filter(char::is_ascii_alphabetic) else {
+			return Err(format!("could not determine drive letter from `{}`", drive_or_root.display()));
+		};
+		if chars.next() != Some(':') {
+			return Err(format!("expected drive path (e.g. C:\\), got `{}`", drive_or_root.display()));
+		}
+		let upper = letter.to_ascii_uppercase();
+		let bin_root = PathBuf::from(format!(r"{upper}:\$Recycle.Bin"));
+		let before_bytes = sum_dir_bytes_skipping_desktop_ini(&bin_root);
+
+		// Use `-ErrorAction SilentlyContinue` so 1 open lockfile (such as an active MSYS2 `.msys*` handle)
+		// never aborts or masks a successful multi-GiB Recycle Bin empty!
+		let script = format!("Clear-RecycleBin -DriveLetter {upper} -Force -ErrorAction SilentlyContinue");
+		let _ = Command::new("powershell")
+			.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+			.creation_flags(CREATE_NO_WINDOW)
+			.output();
+
+		// Also sweep any unlocked orphan `$I*` / `$R*` files in accessible SID folders while keeping `desktop.ini` intact.
+		if let Ok(sids) = fs::read_dir(&bin_root) {
+			for sid_entry in sids.flatten() {
+				let sid_path = sid_entry.path();
+				if sid_path.is_dir()
+					&& let Ok(items) = fs::read_dir(&sid_path)
+				{
+					for item in items.flatten() {
+						if item.file_name().to_string_lossy().eq_ignore_ascii_case("desktop.ini") {
+							continue;
+						}
+						let p = item.path();
+						if let Ok(m) = fs::symlink_metadata(&p)
+							&& !is_symlink_or_reparse(&m)
+						{
+							if m.is_dir() {
+								let _ = sweep_dir_contents_non_following(&p);
+								let _ = fs::remove_dir(&p);
+							} else {
+								let _ = fs::remove_file(&p);
+							}
+						}
+					}
+				}
+			}
+		}
+
+		let after_bytes = sum_dir_bytes_skipping_desktop_ini(&bin_root);
+		if before_bytes > (16 << 20) && after_bytes >= before_bytes {
+			return Err(format!("{upper}: ドライブのごみ箱内のファイルが使用中のため消去できませんでした"));
+		}
+		Ok(after_bytes)
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = drive_or_root;
+		let home_trash = if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+			xdg.join("Trash")
+		} else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+			home.join(".local").join("share").join("Trash")
+		} else {
+			return Err("neither XDG_DATA_HOME nor HOME is set for FreeDesktop Trash".to_owned());
+		};
+		for sub in ["files", "info"] {
+			let dir = home_trash.join(sub);
+			if dir.is_dir() {
+				let _ = sweep_dir_contents_non_following(&dir);
+			}
+		}
+		Ok(sum_dir_bytes_skipping_desktop_ini(&home_trash.join("files")))
+	}
+}
+
+/// Parses a virtual WSL2 `.vhdx` node path into `(vhdx_host_path, linux_guest_path)`.
+#[must_use]
+pub fn parse_wsl_virtual_target(source_path: &str, tree_root_path: &str) -> Option<(PathBuf, String)> {
+	let norm = source_path.replace('\\', "/");
+	let (vhdx_str, guest_rel) = if let Some((lhs, rhs)) = norm.split_once("/[rootfs]/") {
+		(lhs, rhs)
+	} else if let Some((lhs, rhs)) = norm.split_once("::/") {
+		(lhs, rhs)
+	} else {
+		return None;
+	};
+	if guest_rel.is_empty() || guest_rel.starts_with('[') {
+		return None;
+	}
+	let vhdx_host = if vhdx_str.is_empty() {
+		PathBuf::from(tree_root_path)
+	} else {
+		PathBuf::from(vhdx_str.replace('/', std::path::MAIN_SEPARATOR_STR))
+	};
+	let guest_path = format!("/{}", guest_rel.trim_start_matches('/'));
+	Some((vhdx_host, guest_path))
+}
+
+/// Validates that a Linux guest path inside WSL2 is safe for user-confirmed cleanup
+/// (blocks `/`, `/bin`, `/etc`, `/usr`, `/var`, `/mnt/*` host automounts, `/home/<user>` roots, and `.git`).
+///
+/// # Errors
+/// Returns a descriptive reason if `guest_path` points to a protected Linux/host/VCS boundary.
+pub fn validate_wsl_guest_delete_path(guest_path: &str) -> Result<(), String> {
+	if !guest_path.starts_with('/') || guest_path.contains(['\0', '\n', '\r']) {
+		return Err(format!("invalid WSL guest path `{guest_path}`"));
+	}
+	let segs: Vec<&str> = guest_path.split('/').filter(|s| !s.is_empty()).collect();
+	if segs.is_empty() {
+		return Err("refusing cleanup on WSL `/` root".to_owned());
+	}
+	if segs.iter().any(|&s| matches!(s, "." | ".." | ".git" | ".svn" | ".hg")) {
+		return Err(format!("refusing cleanup on protected VCS or relative WSL path `{guest_path}`"));
+	}
+	let top = segs[0];
+	if matches!(
+		top,
+		"bin"
+			| "boot"
+			| "dev"
+			| "etc"
+			| "init"
+			| "lib"
+			| "lib32"
+			| "lib64"
+			| "libx32"
+			| "lost+found"
+			| "mnt"
+			| "proc"
+			| "run"
+			| "sbin"
+			| "snap"
+			| "sys"
+			| "usr"
+			| "var"
+			| "wsl"
+	) {
+		return Err(format!("refusing cleanup inside protected Linux system/mount path `{guest_path}`"));
+	}
+	if segs.len() < 2 {
+		return Err(format!("refusing cleanup on top-level WSL directory `{guest_path}`"));
+	}
+	if top == "home" && segs.len() <= 2 {
+		return Err(format!("refusing cleanup on WSL user home root `{guest_path}`"));
+	}
+	Ok(())
+}
+
+/// `(BasePath, DistributionName)` of every registered WSL2 distribution, paths normalized to lowercase with `/`.
+#[cfg(windows)]
+fn registered_wsl_distros() -> &'static [(String, String)] {
+	use std::os::windows::process::CommandExt;
+	use std::process::Command;
+	use std::sync::OnceLock;
+	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+	static LXSS_CACHE: OnceLock<Vec<(String, String)>> = OnceLock::new();
+	LXSS_CACHE.get_or_init(|| {
+		let mut list = Vec::new();
+		let Ok(out) = Command::new("reg")
+			.args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss", "/s"])
+			.creation_flags(CREATE_NO_WINDOW)
+			.output()
+		else {
+			return list;
+		};
+		let text = String::from_utf8_lossy(&out.stdout);
+		let mut cur_name: Option<String> = None;
+		let mut cur_base: Option<String> = None;
+		for line in text.lines() {
+			let t = line.trim();
+			if t.starts_with("HKEY_") {
+				if let (Some(n), Some(b)) = (cur_name.take(), cur_base.take()) {
+					list.push((b, n));
+				}
+			} else if let Some(rest) = t.strip_prefix("DistributionName") {
+				if let Some((_, val)) = rest.trim().split_once("REG_SZ") {
+					cur_name = Some(val.trim().to_owned());
+				}
+			} else if let Some(rest) = t.strip_prefix("BasePath")
+				&& let Some((_, val)) = rest.trim().split_once("REG_SZ")
+			{
+				let clean = val.trim().trim_start_matches(r"\\?\").replace('\\', "/").to_ascii_lowercase();
+				cur_base = Some(clean);
+			}
+		}
+		if let (Some(n), Some(b)) = (cur_name, cur_base) {
+			list.push((b, n));
+		}
+		list
+	})
+}
+
+/// Names of the distributions running right now.
+#[cfg(windows)]
+fn running_wsl_distros() -> Result<Vec<String>, String> {
+	use std::os::windows::process::CommandExt;
+	use std::process::Command;
+	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+	let out = Command::new("wsl.exe")
+		.args(["--list", "--running", "--quiet"])
+		.env("WSL_UTF8", "1")
+		.creation_flags(CREATE_NO_WINDOW)
+		.output()
+		.map_err(|e| format!("failed to launch wsl.exe: {e}"))?;
+	// Without running distributions this prints a localized sentence, so only registered names count.
+	let listed = String::from_utf8_lossy(&out.stdout);
+	Ok(listed
+		.lines()
+		.map(str::trim)
+		.filter(|line| registered_wsl_distros().iter().any(|(_, name)| name == line))
+		.map(str::to_owned)
+		.collect())
+}
+
+/// Stops `distro` and waits until nothing holds its disk any more.
+///
+/// All distributions share one virtual machine, which keeps every disk it has opened until it ends. While another
+/// distribution runs, the disk therefore cannot be released, and that distribution is left alone.
+#[cfg(windows)]
+fn release_wsl_disk(distro: &str, vhdx: &Path) -> Result<(), String> {
+	use std::os::windows::fs::OpenOptionsExt;
+	use std::os::windows::process::CommandExt;
+	use std::process::Command;
+	use std::time::{Duration, Instant};
+	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+	let wsl = |args: &[&str]| Command::new("wsl.exe").args(args).creation_flags(CREATE_NO_WINDOW).output();
+	let others = |running: Vec<String>| running.into_iter().filter(|name| name != distro).collect::<Vec<_>>();
+	let refuse = |names: &[String]| {
+		Err(format!(
+			"ほかの WSL 環境（{}）が動いているため、圧縮できません。その作業を終えて止めてから、もう一度試してください",
+			names.join("、")
+		))
+	};
+	let busy = others(running_wsl_distros()?);
+	if !busy.is_empty() {
+		return refuse(&busy);
+	}
+	let _ = wsl(&["-d", distro, "-u", "root", "--exec", "fstrim", "/"]);
+	let _ = wsl(&["--terminate", distro]);
+	// Something may have started meanwhile. Only an idle virtual machine is ended.
+	let busy = others(running_wsl_distros()?);
+	if !busy.is_empty() {
+		return refuse(&busy);
+	}
+	let _ = wsl(&["--shutdown"]);
+
+	let started = Instant::now();
+	loop {
+		if fs::OpenOptions::new().read(true).write(true).share_mode(0).open(vhdx).is_ok() {
+			return Ok(());
+		}
+		if started.elapsed() > Duration::from_secs(20) {
+			return Err("仮想ディスクがまだ使われているため、圧縮できません。少し待ってから試してください".to_owned());
+		}
+		std::thread::sleep(Duration::from_millis(300));
+	}
+}
+
+/// Resolves the registered WSL2 `DistributionName` owning `vhdx_path` via `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`.
+///
+/// # Errors
+/// Returns an error if `vhdx_path` cannot be matched to an installed WSL2 distribution.
+pub fn resolve_wsl_distro_for_vhdx(vhdx_path: &Path) -> Result<String, String> {
+	#[cfg(windows)]
+	{
+		let mappings = registered_wsl_distros();
+
+		let norm_vhdx = vhdx_path
+			.to_string_lossy()
+			.trim_start_matches(r"\\?\")
+			.replace('\\', "/")
+			.to_ascii_lowercase();
+		if let Some(distro) = match_wsl_distro(mappings, &norm_vhdx)? {
+			return Ok(distro);
+		}
+		Err(format!(
+			"この `.vhdx` (`{}`) に紐づく登録済み WSL2 ディストリビューションが見つかりませんでした",
+			vhdx_path.display()
+		))
+	}
+	#[cfg(not(windows))]
+	{
+		Err(format!(
+			"WSL2 guest deletion is only supported on Windows hosts (`{}`)",
+			vhdx_path.display()
+		))
+	}
+}
+
+/// Finds the distribution whose registered `BasePath` is exactly the directory containing `vhdx` (both normalized to
+/// lowercase with `/`). A prefix comparison would confuse `.../Ubuntu` with `.../Ubuntu-22.04`.
+#[cfg(any(windows, test))]
+fn match_wsl_distro(mappings: &[(String, String)], vhdx: &str) -> Result<Option<String>, String> {
+	let Some((folder, _)) = vhdx.rsplit_once('/') else {
+		return Ok(None);
+	};
+	let mut hits = mappings.iter().filter(|(base, _)| base.trim_end_matches('/') == folder);
+	match (hits.next(), hits.next()) {
+		(Some((_, a)), Some((_, b))) => Err(format!("`{vhdx}` に WSL 環境が複数（{a}、{b}）見つかったため、何もしていません")),
+		(hit, _) => Ok(hit.map(|(_, name)| name.clone())),
+	}
+}
+
+/// Shell prologue shared by every guest mutation. Reads `cutoff`, `allow|refuse` repositories, and the path from stdin and
+/// stops before touching anything when the target is a link, changed after `cutoff`, or contains a repository.
+#[cfg(any(windows, test))]
+const WSL_GUARD: &str = r#"IFS= read -r CUTOFF
+IFS= read -r REPOS
+TARGET="$(cat)"
+if [ -z "$TARGET" ] || [ ! -e "$TARGET" ] || [ -L "$TARGET" ]; then
+	echo "missing or symbolic link: $TARGET" >&2
+	exit 3
+fi
+CHANGED="$(find "$TARGET" \( -newermt "@$CUTOFF" -o -newerct "@$CUTOFF" \) -print -quit)"
+if [ -n "$CHANGED" ]; then
+	echo "走査の後に変わったため残しました: $CHANGED" >&2
+	exit 4
+fi
+if [ "$REPOS" != allow ]; then
+	REPO="$(find "$TARGET" \( -name .git -o -name .hg -o -name .svn \) -print -quit)"
+	if [ -n "$REPO" ]; then
+		echo "中にバージョン管理の履歴があるため残しました: $REPO" >&2
+		exit 5
+	fi
+fi
+"#;
+
+#[cfg(windows)]
+fn run_guarded_wsl_script(
+	distro: &str,
+	guest_path: &str,
+	cutoff_unix_secs: i64,
+	allow_repositories: bool,
+	action: &str,
+) -> Result<(), String> {
+	use std::os::windows::process::CommandExt;
+	use std::process::{Command, Stdio};
+	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+	validate_wsl_guest_delete_path(guest_path)?;
+	if cutoff_unix_secs <= 0 {
+		return Err("走査した時刻が分からないため、何も動かしていません。もう一度走査してください".to_owned());
+	}
+	let script = format!("{WSL_GUARD}{action}");
+	let mut child = Command::new("wsl.exe")
+		.args(["-d", distro, "--exec", "/bin/sh", "-e", "-c", &script])
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.creation_flags(CREATE_NO_WINDOW)
+		.spawn()
+		.map_err(|e| format!("failed to launch wsl.exe: {e}"))?;
+	if let Some(mut sin) = child.stdin.take() {
+		let repos = if allow_repositories { "allow" } else { "refuse" };
+		write!(sin, "{cutoff_unix_secs}\n{repos}\n{guest_path}").map_err(|e| format!("failed to write path to wsl.exe stdin: {e}"))?;
+	}
+	let out = child.wait_with_output().map_err(|e| format!("failed waiting for wsl.exe: {e}"))?;
+	if !out.status.success() {
+		let err = String::from_utf8_lossy(&out.stderr);
+		return Err(format!("WSL (`{distro}`) `{guest_path}`: {}", err.trim()));
+	}
+	Ok(())
+}
+
+fn delete_wsl_guest_path_guarded(distro: &str, guest_path: &str, cutoff_unix_secs: i64, allow_repositories: bool) -> Result<(), String> {
+	#[cfg(windows)]
+	{
+		run_guarded_wsl_script(
+			distro,
+			guest_path,
+			cutoff_unix_secs,
+			allow_repositories,
+			r#"rm -rf --one-file-system -- "$TARGET""#,
+		)
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = (distro, guest_path, cutoff_unix_secs, allow_repositories);
+		Err("WSL2 execution requires a Windows host".to_owned())
+	}
+}
+
+/// Runs a single best-effort `fstrim /` inside `distro` so freed `ext4` blocks are marked unused.
+///
+/// Designed to be called once per distro at the end of a batch rather than after every deleted item.
+pub fn trim_wsl_distro(distro: &str) {
+	#[cfg(windows)]
+	{
+		use std::os::windows::process::CommandExt;
+		use std::process::Command;
+		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+		let _ = Command::new("wsl.exe")
+			.args(["-d", distro, "-u", "root", "--exec", "fstrim", "/"])
+			.creation_flags(CREATE_NO_WINDOW)
+			.output();
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = distro;
+	}
+}
+
+fn trash_wsl_guest_path_guarded(distro: &str, guest_path: &str, cutoff_unix_secs: i64) -> Result<(), String> {
+	#[cfg(windows)]
+	{
+		let action = r#"DOT_LOCAL=".local"
+TRASH="${XDG_DATA_HOME:-$HOME/$DOT_LOCAL/share}/Trash"
+mkdir -p "$TRASH/files" "$TRASH/info"
+BASE="$(basename -- "$TARGET")"
+STAMP="$(date +%s)"
+NAME="${BASE}_${STAMP}_$$"
+printf '[Trash Info]\nPath=%s\nDeletionDate=%s\n' "$TARGET" "$(date +%Y-%m-%dT%H:%M:%S)" > "$TRASH/info/$NAME.trashinfo"
+mv -- "$TARGET" "$TRASH/files/$NAME""#;
+		run_guarded_wsl_script(distro, guest_path, cutoff_unix_secs, false, action)
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = (distro, guest_path, cutoff_unix_secs);
+		Err("WSL2 execution requires a Windows host".to_owned())
+	}
+}
+
+fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, distro: &str, guest_path: &str) -> Result<(), String> {
+	validate_wsl_guest_delete_path(guest_path)?;
+	if dst_path.exists() {
+		return Err(format!("destination `{}` already exists", dst_path.display()));
+	}
+	let copy_started = current_unix_secs();
+	let meta = fs::symlink_metadata(unc_src).map_err(|e| format!("cannot access WSL path `{}`: {e}", unc_src.display()))?;
+	if is_symlink_or_reparse(&meta) {
+		return Err(format!("refusing to archive WSL symlink `{guest_path}`"));
+	}
+	if let Some(parent) = dst_path.parent() {
+		fs::create_dir_all(parent).map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
+	}
+	if meta.is_dir() {
+		copy_dir_verified(unc_src, dst_path)?;
+	} else {
+		let expected = meta.len();
+		let copied = fs::copy(unc_src, dst_path).map_err(|e| format!("WSL archive copy failed: {e}"))?;
+		if copied != expected {
+			let _ = fs::remove_file(dst_path);
+			return Err(format!("WSL archive copy size mismatch ({copied} != {expected})"));
+		}
+	}
+	delete_wsl_guest_path_guarded(distro, guest_path, copy_started, true)
+}
+
+/// Outcome of compacting (shrinking) a `.vhdx` virtual disk file on the Windows host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VhdxCompactOutcome {
+	pub vhdx_path: PathBuf,
+	pub distro: Option<String>,
+	pub before_bytes: u64,
+	pub after_bytes: u64,
+	pub reclaimed_bytes: u64,
+}
+
+/// Resolves the underlying host `.vhdx` file path from a `.vhdx` node, a `[vhdx-unreclaimed-slack]` node,
+/// or a virtual guest path inside an expanded `.vhdx` subtree.
+#[must_use]
+pub fn resolve_vhdx_host_path(source_path: &str, tree_root_path: &str) -> Option<PathBuf> {
+	let trimmed = source_path
+		.strip_suffix(r"\[vhdx-unreclaimed-slack]")
+		.or_else(|| source_path.strip_suffix("/[vhdx-unreclaimed-slack]"))
+		.unwrap_or(source_path);
+	if trimmed.to_ascii_lowercase().ends_with(".vhdx") {
+		return Some(PathBuf::from(trimmed));
+	}
+	if let Some((vhdx, _)) = parse_wsl_virtual_target(source_path, tree_root_path) {
+		return Some(vhdx);
+	}
+	if tree_root_path.to_ascii_lowercase().ends_with(".vhdx") {
+		return Some(PathBuf::from(tree_root_path));
+	}
+	None
+}
+
+/// Compacts (shrinks) a WSL2 / Hyper-V `.vhdx` virtual disk file in place on Windows:
+/// 1. Runs best-effort `fstrim /` inside the owning WSL2 distro so freed `ext4` blocks are marked unused.
+/// 2. Refuses while any other distribution runs, because their shared virtual machine keeps the disk open. Otherwise
+///    stops the distribution and the idle virtual machine, all before asking for elevation.
+/// 3. Runs `Optimize-VHD -Mode Full` with automatic fallback to `diskpart.exe` (`compact vdisk`), requesting
+///    standard Windows Administrator elevation (`-Verb RunAs` UAC consent) when the app is not elevated.
+///    The elevated script travels on the command line, never through a file another process could replace.
+///
+/// # Errors
+/// Returns a descriptive message if `vhdx_or_slack_path` is not a valid `.vhdx`, UAC is cancelled, or compaction fails.
+#[allow(clippy::too_many_lines)]
+pub fn compact_vhdx_file(vhdx_or_slack_path: &Path) -> Result<VhdxCompactOutcome, String> {
+	let raw_str = vhdx_or_slack_path.to_string_lossy();
+	let vhdx_path = resolve_vhdx_host_path(&raw_str, "").unwrap_or_else(|| vhdx_or_slack_path.to_path_buf());
+	if !vhdx_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vhdx")) {
+		return Err(format!("`{}` is not a `.vhdx` virtual disk file", vhdx_path.display()));
+	}
+	let meta = fs::symlink_metadata(&vhdx_path).map_err(|e| format!("cannot stat `{}`: {e}", vhdx_path.display()))?;
+	if is_symlink_or_reparse(&meta) || !meta.is_file() {
+		return Err(format!("refusing VHDX compaction on non-regular file `{}`", vhdx_path.display()));
+	}
+	let before_bytes = meta.len();
+	let distro = resolve_wsl_distro_for_vhdx(&vhdx_path).ok();
+
+	#[cfg(windows)]
+	{
+		use std::os::windows::process::CommandExt;
+		use std::process::Command;
+		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+		if let Some(name) = &distro {
+			release_wsl_disk(name, &vhdx_path)?;
+		}
+
+		let vhdx_str = vhdx_path.to_string_lossy().into_owned();
+		if vhdx_str.contains(['"', '\n', '\r']) {
+			return Err("invalid character in VHDX path".to_owned());
+		}
+		let out = Command::new("powershell")
+			.args(["-NoProfile", "-NonInteractive", "-Command", COMPACT_LAUNCHER])
+			.env("UNSTORAGE_WORKER", compaction_worker(&vhdx_str))
+			.creation_flags(CREATE_NO_WINDOW)
+			.output()
+			.map_err(|e| format!("failed to invoke VHDX compaction launcher: {e}"))?;
+		if !out.status.success() {
+			let detail = match out.status.code() {
+				Some(COMPACT_FAILED) => {
+					"ほかの WSL 環境やアプリが仮想ディスクを使っている可能性があります。閉じてから試してください".to_owned()
+				}
+				_ => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+			};
+			return Err(format!("VHDX を圧縮できませんでした（管理者の許可が無いか、使用中です）: {detail}"));
+		}
+
+		let after_bytes = fs::metadata(&vhdx_path).map_or(before_bytes, |m| m.len());
+		let reclaimed_bytes = before_bytes.saturating_sub(after_bytes);
+		Ok(VhdxCompactOutcome {
+			vhdx_path,
+			distro,
+			before_bytes,
+			after_bytes,
+			reclaimed_bytes,
+		})
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = before_bytes;
+		let _ = distro;
+		Err("VHDX compaction requires a Windows host".to_owned())
+	}
+}
+
+#[cfg(any(windows, test))]
+const COMPACT_FAILED: i32 = 11;
+
+/// Passes the worker as `-EncodedCommand`, elevating only when needed.
+#[cfg(windows)]
+const COMPACT_LAUNCHER: &str = r#"$ErrorActionPreference = 'Stop'
+$ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($env:UNSTORAGE_WORKER))
+$a = @('-NoProfile', '-NonInteractive', '-EncodedCommand', $enc)
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($admin) { & $ps @a; exit $LASTEXITCODE }
+$p = Start-Process -FilePath $ps -ArgumentList $a -Verb RunAs -PassThru -Wait -WindowStyle Hidden
+exit $p.ExitCode"#;
+
+/// Elevated part of the compaction. `diskpart` needs a script file, so it is created by the elevated process itself in
+/// the system temp directory under an unguessable name.
+#[cfg(any(windows, test))]
+fn compaction_worker(vhdx: &str) -> String {
+	let quoted = vhdx.replace('\'', "''");
+	format!(
+		r#"$ErrorActionPreference='Stop'
+$env:PSModulePath="$PSHOME\Modules"
+$v='{quoted}'
+if(Get-Command Optimize-VHD -EA 0){{try{{Optimize-VHD -Path $v -Mode Full;exit 0}}catch{{}}}}
+$f="$env:SystemRoot\Temp\$([guid]::NewGuid()).txt"
+try{{
+Set-Content -LiteralPath $f -Encoding Default -Value "select vdisk file=`"$v`"","attach vdisk readonly","compact vdisk","detach vdisk"
+& "$env:SystemRoot\System32\diskpart.exe" /s $f|Out-Null
+if($LASTEXITCODE -eq 0){{exit 0}}
+}}catch{{}}finally{{Remove-Item -LiteralPath $f -EA 0}}
+exit {COMPACT_FAILED}"#
+	)
+}
+
+/// What one completed removal did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemovalReport {
+	pub bytes: u64,
+	/// Entries that could not be removed because another process holds them.
+	pub locked_count: usize,
+	/// Entries of a shared cache container deliberately left in place.
+	pub kept_count: usize,
+	pub trash_info_path: Option<PathBuf>,
+}
+
+/// Guarded, symlink-non-following direct deletion for GUI-confirmed cleanup items.
+///
+/// Safety Guarantees:
+/// - Rejects root drives, OS directories (`Windows`, `Program Files`, `$Recycle.Bin`, `System Volume Information`,
+///   `Recovery`, `/etc`, `/usr`, `/boot`), user home roots (`C:\Users\<name>`, `/home/<name>`), and VCS metadata (`.git`).
+/// - Never traverses symbolic links or Windows reparse junctions (`fs::symlink_metadata`).
+/// - Removes nothing when any entry changed after `scanned_at_unix_secs` or a repository lies inside.
+/// - Preserves shared cache containers (`Temp`, `DXCache`, `CrashDumps`, ...) and judges their children one by one;
+///   entries of `Temp` used within the last 7 days stay.
+///
+/// # Errors
+/// Returns an error if `target` violates any safety guard, is a reparse point, or cannot be deleted.
+pub fn delete_path_directly_guarded(target: &Path, scanned_at_unix_secs: i64) -> Result<RemovalReport, String> {
+	refuse_protected_path(target)?;
+	let plan = plan_disposal(target, scanned_at_unix_secs)?;
+	let mut report = RemovalReport {
+		kept_count: plan.kept.len(),
+		..RemovalReport::default()
+	};
+	let mut removed_any = false;
+	for unit in &plan.units {
+		let (freed, locked) = remove_unit(unit);
+		removed_any |= freed > 0 || locked == 0;
+		report.bytes = report.bytes.saturating_add(freed);
+		report.locked_count += locked;
+	}
+	if !removed_any {
+		return Err(format!(
+			"`{}` は使用中のため消せませんでした（{} 件）",
+			target.display(),
+			report.locked_count
+		));
+	}
+	Ok(report)
+}
+
+/// Rejects volume roots, OS and program folders, home folders, version-control metadata, and anything in custody.
+pub(crate) fn refuse_protected_path(target: &Path) -> Result<(), String> {
+	use std::path::Component;
+
+	if !target.is_absolute() {
+		return Err(format!("refusing direct delete on relative path `{}`", target.display()));
+	}
+	let normals: Vec<String> = target
+		.components()
+		.filter_map(|c| match c {
+			Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+			_ => None,
+		})
+		.collect();
+	if normals.is_empty() {
+		return Err(format!("refusing direct delete on volume root `{}`", target.display()));
+	}
+	for seg in &normals {
+		let low = seg.to_ascii_lowercase();
+		if matches!(low.as_str(), ".git" | ".svn" | ".hg") {
+			return Err(format!("refusing direct delete inside protected VCS path `{}`", target.display()));
+		}
+		if seg == CUSTODY_DIR_NAME {
+			return Err(format!("`{}` は預かり中の物です", target.display()));
+		}
+	}
+	let first_low = normals[0].to_ascii_lowercase();
+	if matches!(
+		first_low.as_str(),
+		"windows"
+			| "windowsapps"
+			| "$recycle.bin"
+			| "system volume information"
+			| "recovery"
+			| "boot"
+			| "etc"
+			| "proc"
+			| "sys"
+			| "dev"
+			| "program files"
+			| "program files (x86)"
+			| "usr"
+			| "sbin"
+			| "bin"
+			| "lib"
+	) {
+		return Err(format!(
+			"refusing direct delete inside protected OS/program root `{}`",
+			target.display()
+		));
+	}
+	if normals.len() == 1 && !matches!(first_low.as_str(), "amd" | "nvidia" | "intel") {
+		return Err(format!("refusing direct delete on top-level directory `{}`", target.display()));
+	}
+	if normals.len() <= 2 && matches!(first_low.as_str(), "users" | "home") {
+		return Err(format!("refusing direct delete on user home root `{}`", target.display()));
+	}
+	Ok(())
+}
+
+fn sweep_dir_contents_non_following(dir: &Path) -> Result<(u64, usize), String> {
+	let entries = fs::read_dir(dir).map_err(|e| format!("cannot read `{}`: {e}", dir.display()))?;
+	let mut freed = 0_u64;
+	let mut locked = 0_usize;
+
+	for entry_res in entries {
+		let Ok(entry) = entry_res else {
+			locked += 1;
+			continue;
+		};
+		let path = entry.path();
+		let Ok(meta) = fs::symlink_metadata(&path) else {
+			locked += 1;
+			continue;
+		};
+		let name_low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+		if matches!(name_low.as_str(), ".git" | ".svn" | ".hg") {
+			locked += 1;
+			continue;
+		}
+		if is_symlink_or_reparse(&meta) {
+			// Never descend into symlinks or junctions!
+			locked += 1;
+			continue;
+		}
+		if meta.is_dir() {
+			match sweep_dir_contents_non_following(&path) {
+				Ok((sub_freed, sub_locked)) => {
+					freed = freed.saturating_add(sub_freed);
+					locked += sub_locked;
+					if sub_locked == 0 && fs::remove_dir(&path).is_err() {
+						locked += 1;
+					}
+				}
+				Err(_) => locked += 1,
+			}
+		} else {
+			let len = meta.len();
+			if fs::remove_file(&path).is_ok() {
+				freed = freed.saturating_add(len);
+			} else {
+				locked += 1;
+			}
+		}
+	}
+	Ok((freed, locked))
+}
+
+/// Moves `target` to the OS Trash / Recycle Bin without EVER falling back to permanent deletion.
+///
+/// # Errors
+/// Returns a descriptive error string while leaving `target` untouched if anything inside changed after the scan, the
+/// Recycle Bin cannot hold it, or the move fails.
+pub fn move_path_to_system_trash(target: &Path, scanned_at_unix_secs: i64) -> Result<RemovalReport, String> {
+	let plan = plan_disposal(target, scanned_at_unix_secs)?;
+	let mut report = RemovalReport {
+		bytes: plan.bytes,
+		kept_count: plan.kept.len(),
+		..RemovalReport::default()
+	};
+
+	#[cfg(windows)]
+	{
+		crate::disposal::ensure_recycle_bin_fits(target, plan.bytes)?;
+		let sizes: Vec<u64> = plan.units.iter().map(|u| inspect(u, i64::MAX, true).unwrap_or(0)).collect();
+		let failure = move_to_windows_recycle_bin(&plan.units).err();
+		for (unit, size) in plan.units.iter().zip(sizes) {
+			if fs::symlink_metadata(unit).is_ok() {
+				report.locked_count += 1;
+				report.bytes = report.bytes.saturating_sub(size);
+			}
+		}
+		if report.locked_count == plan.units.len() {
+			return Err(format!(
+				"`{}` をごみ箱へ移せませんでした: {}",
+				target.display(),
+				failure.unwrap_or_default()
+			));
+		}
+	}
+	#[cfg(not(windows))]
+	{
+		let trash_root = resolve_unix_trash_dir(target)?;
+		for unit in &plan.units {
+			report.trash_info_path = Some(move_to_freedesktop_trash_dir(unit, &trash_root, current_unix_secs())?);
+		}
+	}
+	Ok(report)
+}
+
+/// Sends every path to the Recycle Bin through one helper process. Paths travel over stdin, so no shell quoting applies.
+#[cfg(windows)]
+fn move_to_windows_recycle_bin(units: &[PathBuf]) -> Result<(), String> {
+	use std::os::windows::process::CommandExt;
+	use std::process::{Command, Stdio};
+	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+	const SCRIPT: &str = r"$ErrorActionPreference='Stop'
+Add-Type -AssemblyName Microsoft.VisualBasic
+$fs=[Microsoft.VisualBasic.FileIO.FileSystem]
+$in=New-Object IO.StreamReader([Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))
+$failed=0
+while($null -ne ($p=$in.ReadLine())){
+	if((New-Object IO.DriveInfo $p.Substring(0,1)).DriveType -ne 'Fixed'){ [Console]::Error.WriteLine('no Recycle Bin on this drive'); exit 3 }
+	try{
+		if([IO.Directory]::Exists($p)){ $fs::DeleteDirectory($p,'OnlyErrorDialogs','SendToRecycleBin') }
+		else{ $fs::DeleteFile($p,'OnlyErrorDialogs','SendToRecycleBin') }
+	}catch{ $failed++; [Console]::Error.WriteLine($_.Exception.Message) }
+}
+exit [int]($failed -gt 0)";
+
+	let mut list = String::new();
+	for unit in units {
+		let path = unit
+			.to_str()
+			.filter(|p| !p.contains(['\n', '\r']))
+			.ok_or_else(|| format!("unsupported characters in `{}`", unit.display()))?;
+		list.push_str(path);
+		list.push('\n');
+	}
+	let mut child = Command::new("powershell")
+		.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+		.stdin(Stdio::piped())
+		.stdout(Stdio::null())
+		.stderr(Stdio::piped())
+		.creation_flags(CREATE_NO_WINDOW)
+		.spawn()
+		.map_err(|e| format!("failed to invoke Recycle Bin helper: {e}"))?;
+	let feeder = child
+		.stdin
+		.take()
+		.map(|mut sin| std::thread::spawn(move || sin.write_all(list.as_bytes())));
+	let out = child
+		.wait_with_output()
+		.map_err(|e| format!("failed waiting for Recycle Bin helper: {e}"))?;
+	if let Some(feeder) = feeder {
+		let _ = feeder.join();
+	}
+	if out.status.success() {
+		Ok(())
+	} else {
+		Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+	}
+}
+
+#[cfg(not(windows))]
+fn resolve_unix_trash_dir(target: &Path) -> Result<PathBuf, String> {
+	use std::os::unix::fs::MetadataExt;
+
+	let target_dev = fs::symlink_metadata(target)
+		.map_err(|e| format!("cannot stat `{}`: {e}", target.display()))?
+		.dev();
+
+	let home_trash = if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+		xdg.join("Trash")
+	} else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+		home.join(".local").join("share").join("Trash")
+	} else {
+		return Err("neither XDG_DATA_HOME nor HOME is set for FreeDesktop Trash".to_owned());
+	};
+
+	fs::create_dir_all(home_trash.join("info")).map_err(|e| format!("cannot create Trash/info: {e}"))?;
+	fs::create_dir_all(home_trash.join("files")).map_err(|e| format!("cannot create Trash/files: {e}"))?;
+
+	let trash_dev = fs::metadata(&home_trash).map_err(|e| format!("cannot stat Trash dir: {e}"))?.dev();
+	if trash_dev != target_dev {
+		return Err(
+			"target resides on a different filesystem from user Trash; refusing cross-device Trash copy or permanent delete".to_owned(),
+		);
+	}
+	Ok(home_trash)
+}
+
+/// Pure Safe Rust implementation of the **`FreeDesktop.org` Trash Specification v1.0**:
+/// 1. Atomically creates `<trash_dir>/info/<unique>.trashinfo` with `O_CREAT | O_EXCL` (`File::create_new`).
+/// 2. Atomically renames `target` into `<trash_dir>/files/<unique>` (cleaning up `.trashinfo` if `rename` fails).
+///
+/// # Errors
+/// Returns an error while leaving `target` untouched if `.trashinfo` creation or atomic `fs::rename` fails.
+pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_secs: i64) -> Result<PathBuf, String> {
+	let info_dir = trash_dir.join("info");
+	let files_dir = trash_dir.join("files");
+	fs::create_dir_all(&info_dir).map_err(|e| format!("cannot create `{}`: {e}", info_dir.display()))?;
+	fs::create_dir_all(&files_dir).map_err(|e| format!("cannot create `{}`: {e}", files_dir.display()))?;
+
+	let abs_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+	let base_name = target
+		.file_name()
+		.and_then(|s| s.to_str())
+		.filter(|s| !s.is_empty())
+		.ok_or_else(|| format!("invalid filename for Trash: `{}`", target.display()))?;
+
+	let deletion_date = format_iso8601_utc(now_unix_secs);
+	let encoded_path = percent_encode_trash_path(&abs_target.to_string_lossy());
+	let info_payload = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
+
+	for attempt in 0..10_000_u32 {
+		let candidate_name = if attempt == 0 {
+			base_name.to_owned()
+		} else {
+			format!("{base_name}_{attempt}")
+		};
+		let info_path = info_dir.join(format!("{candidate_name}.trashinfo"));
+		let dest_file_path = files_dir.join(&candidate_name);
+		if dest_file_path.exists() {
+			continue;
+		}
+		match fs::File::create_new(&info_path) {
+			Ok(mut f) => {
+				if let Err(w_err) = f.write_all(info_payload.as_bytes()) {
+					let _ = fs::remove_file(&info_path);
+					return Err(format!("failed writing `.trashinfo`: {w_err}"));
+				}
+				drop(f);
+				if let Err(ren_err) = fs::rename(target, &dest_file_path) {
+					let _ = fs::remove_file(&info_path);
+					return Err(format!("atomic rename into Trash failed: {ren_err}"));
+				}
+				return Ok(info_path);
+			}
+			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+			Err(e) => return Err(format!("cannot create `{}`: {e}", info_path.display())),
+		}
+	}
+	Err("exhausted unique Trash entry attempts".to_owned())
+}
+
+/// Moves `source` to `destination` preserving structure, refusing to overwrite existing targets,
+/// and verifying full byte copy before source removal when crossing filesystem boundaries.
+///
+/// # Errors
+/// Returns an error if `destination` already exists or if copying/renaming fails (leaving `source` intact).
+pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<(), String> {
+	if destination.exists() {
+		return Err(format!(
+			"archive destination `{}` already exists; refusing overwrite",
+			destination.display()
+		));
+	}
+	let meta = fs::symlink_metadata(source).map_err(|e| format!("cannot stat `{}`: {e}", source.display()))?;
+	if is_symlink_or_reparse(&meta) {
+		return Err("refusing to archive-move symbolic link or reparse point".to_owned());
+	}
+	if let Some(parent) = destination.parent() {
+		fs::create_dir_all(parent).map_err(|e| format!("cannot create archive parent `{}`: {e}", parent.display()))?;
+	}
+
+	// Fast path: atomic same-filesystem rename
+	if fs::rename(source, destination).is_ok() {
+		return Ok(());
+	}
+
+	// Cross-volume path: verified recursive copy followed by source removal ONLY after 100% byte match
+	let copy_started = current_unix_secs();
+	if meta.is_dir() {
+		copy_dir_verified(source, destination)?;
+		inspect(source, copy_started, true).map_err(|r| format!("コピー中に元のフォルダーが変わったため、元も残しました: {r}"))?;
+		fs::remove_dir_all(source).map_err(|e| format!("copied to archive, but failed removing source dir: {e}"))?;
+	} else {
+		let expected_len = meta.len();
+		let copied = fs::copy(source, destination).map_err(|e| format!("archive copy failed: {e}"))?;
+		if copied != expected_len {
+			let _ = fs::remove_file(destination);
+			return Err(format!("archive copy size mismatch ({copied} != {expected_len})"));
+		}
+		fs::remove_file(source).map_err(|e| format!("copied to archive, but failed removing source file: {e}"))?;
+	}
+	Ok(())
+}
+
+fn copy_dir_verified(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+	fs::create_dir_all(dst_dir).map_err(|e| format!("cannot create `{}`: {e}", dst_dir.display()))?;
+	let entries = fs::read_dir(src_dir).map_err(|e| format!("cannot read `{}`: {e}", src_dir.display()))?;
+	for entry_res in entries {
+		let entry = entry_res.map_err(|e| format!("dir entry error in `{}`: {e}", src_dir.display()))?;
+		let child_src = entry.path();
+		let meta = fs::symlink_metadata(&child_src).map_err(|e| format!("stat error on `{}`: {e}", child_src.display()))?;
+		if is_symlink_or_reparse(&meta) {
+			return Err(format!(
+				"refusing to copy nested symlink/junction `{}` during archive move",
+				child_src.display()
+			));
+		}
+		let child_dst = dst_dir.join(entry.file_name());
+		if meta.is_dir() {
+			copy_dir_verified(&child_src, &child_dst)?;
+		} else {
+			let expected = meta.len();
+			let copied = fs::copy(&child_src, &child_dst).map_err(|e| format!("copy failed on `{}`: {e}", child_src.display()))?;
+			if copied != expected {
+				return Err(format!("copy size mismatch on `{}` ({copied} != {expected})", child_src.display()));
+			}
+		}
+	}
+	Ok(())
+}
+
+fn percent_encode_trash_path(raw: &str) -> String {
+	let normalized = raw.replace('\\', "/");
+	let mut out = String::with_capacity(normalized.len() + 16);
+	for b in normalized.bytes() {
+		if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+			out.push(char::from(b));
+		} else {
+			let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+		}
+	}
+	out
+}
+
+/// Pure arithmetic UTC `YYYY-MM-DDTHH:MM:SS` formatter (Howard Hinnant civil-from-days algorithm, zero external deps).
+fn format_iso8601_utc(unix_secs: i64) -> String {
+	let secs = unix_secs.max(0);
+	let days = secs.div_euclid(86_400);
+	let sod = secs.rem_euclid(86_400);
+	let hour = sod / 3600;
+	let minute = (sod % 3600) / 60;
+	let second = sod % 60;
+
+	let z = days + 719_468;
+	let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+	let doe = z - era * 146_097;
+	let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+	let mut year = yoe + era * 400;
+	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	let mp = (5 * doy + 2) / 153;
+	let day = doy - (153 * mp + 2) / 5 + 1;
+	let month = if mp < 10 { mp + 3 } else { mp - 9 };
+	if month <= 2 {
+		year += 1;
+	}
+	format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
+}
+
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+	#[cfg(windows)]
+	let is_reparse_point = {
+		use std::os::windows::fs::MetadataExt;
+		const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+		(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+	};
+	#[cfg(not(windows))]
+	let is_reparse_point = false;
+	meta.file_type().is_symlink() || is_reparse_point
+}
+
+fn extract_mtime_secs(meta: &fs::Metadata) -> i64 {
+	meta.modified()
+		.ok()
+		.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+		.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+	use unstorage_core::StagedCandidate;
+
+	use super::*;
+	use crate::{ScanOptions, scan_directory_with_options};
+
+	#[test]
+	fn freedesktop_trash_spec_creates_trashinfo_handles_collisions_and_preserves_files() {
+		let base = std::env::temp_dir().join(format!("unstorage_trash_test_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&base);
+		let work = base.join("work");
+		let trash = base.join("Trash");
+		fs::create_dir_all(&work).unwrap();
+
+		let f1 = work.join("cache blob.bin");
+		fs::write(&f1, vec![0xAB_u8; 4096]).unwrap();
+		let info1 = move_to_freedesktop_trash_dir(&f1, &trash, 1_797_811_200).unwrap();
+		assert!(!f1.exists());
+		assert!(trash.join("files").join("cache blob.bin").exists());
+		let info_txt = fs::read_to_string(&info1).unwrap();
+		assert!(info_txt.starts_with("[Trash Info]\nPath="));
+		assert!(info_txt.contains("cache%20blob.bin"));
+		assert!(info_txt.contains("DeletionDate=2026-12-21T00:00:00"));
+
+		// Second file with identical name must not overwrite the first trashed item!
+		fs::write(&f1, vec![0xCD_u8; 2048]).unwrap();
+		let info2 = move_to_freedesktop_trash_dir(&f1, &trash, 1_797_811_205).unwrap();
+		assert_ne!(info1, info2);
+		assert!(trash.join("files").join("cache blob.bin_1").exists());
+
+		let _ = fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn preflight_detects_same_volume_archive_trap_and_toctou_modification() {
+		let base = std::env::temp_dir().join(format!("unstorage_preflight_test_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&base);
+		let src_root = base.join("workspace");
+		let same_vol_archive = base.join("same_drive_archive");
+		fs::create_dir_all(src_root.join("proj").join("target")).unwrap();
+		fs::write(src_root.join("proj").join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+		fs::write(src_root.join("proj").join("target").join("art.rlib"), vec![0_u8; 16_384]).unwrap();
+
+		let mut report = scan_directory_with_options(&src_root, &ScanOptions::default()).unwrap();
+		let target_node = (0..report.tree.len())
+			.map(|i| unstorage_core::NodeId(u32::try_from(i).unwrap()))
+			.find(|&id| report.tree.node_name(id) == "target")
+			.unwrap();
+
+		let mut basket = CleanupBasket::new();
+		basket
+			.stage(
+				&report.tree,
+				StagedCandidate {
+					node: target_node,
+					action: PlannedAction::MoveToArchive {
+						destination_root: same_vol_archive.to_string_lossy().into_owned(),
+					},
+					reclaimable_bytes: report.tree.allocated_bytes[target_node.0 as usize],
+					reason: "archive test".to_owned(),
+					proposed_by_mcp: false,
+				},
+			)
+			.unwrap();
+
+		// Force snapshot timestamp slightly into the past so current disk mtime triggers TOCTOU guard too
+		report.tree.scanned_at_unix_secs = 1_000_000;
+		let plan = preflight_cleanup_basket(&report.tree, &basket, PreflightOptions::default());
+		assert_eq!(plan.blocked_item_count, 1);
+		assert_eq!(plan.executable_immediate_freed_bytes, 0);
+		let kinds: Vec<_> = plan.items[0].issues.iter().map(|i| &i.kind).collect();
+		assert!(kinds.iter().any(|k| matches!(k, PlanIssueKind::SameVolumeArchiveZeroGain { .. })));
+		assert!(kinds.iter().any(|k| matches!(k, PlanIssueKind::ModifiedSinceSnapshot { .. })));
+
+		let _ = fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn direct_delete_refuses_protected_roots_and_preserves_shared_temp_container() {
+		assert!(delete_path_directly_guarded(Path::new(r"C:\Windows\Temp"), i64::MAX).is_err());
+		assert!(delete_path_directly_guarded(Path::new(r"C:\Users\alice"), i64::MAX).is_err());
+		assert!(delete_path_directly_guarded(Path::new(r"C:\Program Files\App"), i64::MAX).is_err());
+
+		let base = std::env::temp_dir().join(format!("unstorage_direct_del_test_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&base);
+		let fake_temp = base.join("DXCache");
+		let build_target = base.join("proj").join("target");
+		fs::create_dir_all(fake_temp.join("sub")).unwrap();
+		fs::create_dir_all(&build_target).unwrap();
+		fs::write(fake_temp.join("a.tmp"), vec![1_u8; 2048]).unwrap();
+		fs::write(fake_temp.join("sub").join("b.tmp"), vec![2_u8; 4096]).unwrap();
+		fs::write(build_target.join("crate.rlib"), vec![3_u8; 8192]).unwrap();
+
+		// Container `DXCache` itself stays alive while all contents inside are swept!
+		let temp_done = delete_path_directly_guarded(&fake_temp, i64::MAX).unwrap();
+		assert_eq!(temp_done.bytes, 6144);
+		assert_eq!(temp_done.locked_count, 0);
+		assert!(fake_temp.is_dir());
+		assert_eq!(fs::read_dir(&fake_temp).unwrap().count(), 0);
+
+		// Standalone `target` directory is completely removed along with its contents!
+		let tgt_done = delete_path_directly_guarded(&build_target, i64::MAX).unwrap();
+		assert_eq!(tgt_done.bytes, 8192);
+		assert_eq!(tgt_done.locked_count, 0);
+		assert!(!build_target.exists());
+
+		// Nested `apps/windows/target/debug/incremental` must NOT be falsely blocked as an OS `Windows` root!
+		let nested_win = base.join("apps").join("windows").join("target").join("debug").join("incremental");
+		fs::create_dir_all(&nested_win).unwrap();
+		fs::write(nested_win.join("dep.o"), vec![4_u8; 4096]).unwrap();
+		let win_done = delete_path_directly_guarded(&nested_win, i64::MAX).unwrap();
+		assert_eq!(win_done.bytes, 4096);
+		assert_eq!(win_done.locked_count, 0);
+		assert!(!nested_win.exists());
+
+		#[cfg(not(windows))]
+		assert!(delete_path_directly_guarded(Path::new("/etc/passwd"), i64::MAX).is_err());
+
+		let _ = fs::remove_dir_all(&base);
+	}
+
+	/// Run on purpose with `cargo test -- --ignored recycle_bin`; it leaves one tiny folder in the user's Recycle Bin.
+	#[cfg(windows)]
+	#[test]
+	#[ignore = "moves a real folder into the Recycle Bin"]
+	fn recycle_bin_receives_the_whole_folder() {
+		let base = std::env::temp_dir().join(format!("unstorage_bin_test_{}", std::process::id()));
+		let item = base.join("it's a 試験 $dir");
+		fs::create_dir_all(&item).unwrap();
+		fs::write(item.join("a.txt"), "12345").unwrap();
+		let done = move_path_to_system_trash(&item, i64::MAX).unwrap();
+		assert_eq!((done.bytes, done.locked_count), (5, 0));
+		assert!(!item.exists());
+		let _ = fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn wsl_distro_is_matched_by_exact_folder() {
+		let map = [
+			("c:/wsl/ubuntu".to_owned(), "Ubuntu".to_owned()),
+			("c:/wsl/ubuntu-22.04".to_owned(), "Ubuntu-22.04".to_owned()),
+		];
+		let find = |p: &str| match_wsl_distro(&map, p).unwrap();
+		assert_eq!(find("c:/wsl/ubuntu-22.04/ext4.vhdx").as_deref(), Some("Ubuntu-22.04"));
+		assert_eq!(find("c:/wsl/ubuntu/ext4.vhdx").as_deref(), Some("Ubuntu"));
+		assert_eq!(find("c:/wsl/ubuntu-24.04/ext4.vhdx"), None);
+		let twice = [map[0].clone(), ("c:/wsl/ubuntu/".to_owned(), "Copy".to_owned())];
+		assert!(match_wsl_distro(&twice, "c:/wsl/ubuntu/ext4.vhdx").is_err());
+	}
+
+	#[test]
+	fn compaction_worker_quotes_the_path_and_never_stops_all_of_wsl() {
+		let script = compaction_worker(r"C:\it's here\ext4.vhdx");
+		assert!(script.contains(r"$v='C:\it''s here\ext4.vhdx'"));
+		assert!(!script.contains("--shutdown"));
+		assert!(WSL_GUARD.contains("-newerct"));
+	}
+
+	#[test]
+	fn plan_refuses_a_cargo_target_that_holds_other_files() {
+		let base = std::env::temp_dir().join(format!("unstorage_foreign_test_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&base);
+		let target = base.join("app").join("target");
+		fs::create_dir_all(target.join("debug").join("deps")).unwrap();
+		fs::create_dir_all(target.join("tmp")).unwrap();
+		fs::write(base.join("app").join("Cargo.toml"), "[package]").unwrap();
+		fs::write(target.join("debug").join(".cargo-lock"), "").unwrap();
+		fs::write(target.join("debug").join("deps").join("a.rlib"), vec![0_u8; 8192]).unwrap();
+		fs::write(target.join("tmp").join("exported.unavatar"), vec![0_u8; 8192]).unwrap();
+		let report = scan_directory_with_options(&base, &ScanOptions::default()).unwrap();
+		let node = report.tree.resolve_subpath("app/target").unwrap();
+		let mut basket = CleanupBasket::new();
+		basket
+			.stage(
+				&report.tree,
+				StagedCandidate {
+					node,
+					action: PlannedAction::MoveToTrash,
+					reclaimable_bytes: 16_384,
+					reason: "test".to_owned(),
+					proposed_by_mcp: false,
+				},
+			)
+			.unwrap();
+		let plan = preflight_cleanup_basket(
+			&report.tree,
+			&basket,
+			PreflightOptions {
+				allow_modified_since_scan: true,
+			},
+		);
+		let done = execute_cleanup_plan(&plan, ExecutionMode::ExecuteDirectDelete);
+		assert_eq!((done.succeeded_count, done.direct_freed_bytes), (0, 0));
+		assert!(target.join("tmp").join("exported.unavatar").exists());
+		let _ = fs::remove_dir_all(&base);
+	}
+}

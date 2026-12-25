@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to **U.N. Storage** are documented in this file.
+
+## [0.1.0] - 2026-12-25
+
+First release.
+
+- **Disk**: the whole drive on one disc, with free space, what fills the rest, and what can be tidied up.
+- **What Grew**: a compact record of every scan, and the places that explain the growth since an earlier one.
+- **Tidy Up**: suggestions with the reason each item was recognized. Only files that can be made again are offered. Repositories, files that changed after the scan, and files a build tool did not create stay.
+- **In Custody**: tidied items are held for seven days on the same drive and can be restored or released early.
+- **WSL2**: `.vhdx` disks are read directly, including updates still pending in their log. Items inside can be cleaned, and unused space can be returned to Windows without stopping other distributions.
+- **Snapshots**: compact `.unsnap` files with comparison and JSONL / CSV / Markdown export.
+- **History**: a complete log of every cleanup.
+- **Command line**: `scan`, `vhdx`, `inspect`, `ecosystem`, `diff`, `export`, `suggest`, `plan`, and `custody`.
+- **MCP server**: read-only queries and cleanup proposals over `stdio`, limited to the folders you allow.
+- Japanese and English, three themes plus automatic, and three levels of visual richness.

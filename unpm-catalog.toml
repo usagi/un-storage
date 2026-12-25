@@ -1,0 +1,28 @@
+schema = 2
+id = "un-storage"
+name = "U.N. Storage"
+homepage = "https://github.com/usagi/un-storage"
+summary = { ja = "ディスクを埋めている物と増えた物を見て、7日間は取り消せる形で片付ける", en = "See what fills your disk and what grew, and tidy up with seven days to undo" }
+description = { ja = "U.N. Storage は、ドライブの空き・使っている物・片付けられる物を1枚の円盤で見せるアプリです。走査のたびに記録を残し、前回から増えた場所を示します。勧めるのは作り直せる物だけで、片付けた物は7日間預かります。WSL2 の仮想ディスクの中も見られ、コマンドラインと、読み取り専用の MCP サーバーも備えています。", en = "U.N. Storage shows free space, what fills the rest, and what can be tidied up on one disc. It records every scan and points at the places that grew. Only files that can be made again are suggested, and tidied items are held for seven days. It also looks inside WSL2 virtual disks, and includes a command line tool and a read-only MCP server." }
+
+[platform.windows-x86_64]
+package-schema = 2
+directory = "UNStorage"
+executable = "unstorage.exe"
+files = ["unstorage.exe", "LICENSE", "LICENSE.unuit", "THIRD_PARTY_NOTICES.md", "README.md", "README.ja.md"]
+
+[platform.linux-x86_64]
+package-schema = 1
+directory = "UNStorage"
+launch = "managed"
+executables = ["unstorage"]
+files = ["unstorage", "LICENSE", "LICENSE.unuit", "THIRD_PARTY_NOTICES.md", "README.md", "README.ja.md"]
+
+[[media]]
+role = "icon"
+path = "assets/un-storage.png"
+sha256 = "3a367758550314bc2af0eb97b7a8370dc5f48790556f7a30aafd2d8dbbc3e773"
+credit = "Copyright (c) 2026 usagi / USAGI.NETWORK"
+license = "MIT"
+usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
+alt = { ja = "U.N. Storage アプリアイコン。深紫紺の観測台上に2層のラベンダー色ストレージ円盤と、切り出された黄金の空き容量セクターおよび星が輝く。", en = "U.N. Storage application icon. Two stacked lavender storage platters with a lifted golden reclaimed sector and celestial stars on a deep indigo badge." }

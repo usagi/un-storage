@@ -1,0 +1,588 @@
+//! Native `winit` + `softbuffer` + `unuit_ui::Field` window loop for the unified
+//! **U.N. Storage** Workbench, with single-instance window activation, persistent settings
+//! and window geometry, draggable splitter, right-click context menu, Japanese font check,
+//! wheel/pixel scrolling, drag-and-drop, and `--survey` / `--proposals` CLI arguments.
+
+use super::super::i18n::{self, Msg};
+use super::super::persistence::{self, InstanceStatus};
+use super::*;
+use std::{ffi::OsString, num::NonZeroU32, time::Duration};
+use unuit_ui::{Key as FieldKey, Motion, Selection};
+use winit::{
+	application::ApplicationHandler,
+	dpi::{LogicalSize, PhysicalPosition},
+	event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
+	event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+	keyboard::{Key, ModifiersState, NamedKey},
+	window::{Icon, Window, WindowId},
+};
+
+type Win = Arc<Window>;
+
+struct App {
+	state: State,
+	window: Option<Win>,
+	surface: Option<softbuffer::Surface<Win, Win>>,
+	proxy: EventLoopProxy<Answer>,
+	fonts: Fonts,
+	mouse: (f32, f32),
+	mods: ModifiersState,
+	remainder: f32,
+	next: Instant,
+	startup_targets: Vec<PathBuf>,
+	skip_ime_enter: bool,
+}
+
+impl App {
+	fn paint(&mut self) -> Result<(), String> {
+		let Some(win) = &self.window else {
+			return Ok(());
+		};
+		let Some(surface) = &mut self.surface else {
+			return Ok(());
+		};
+		let wh = win.inner_size();
+		let dpi = win.scale_factor() as f32;
+		let (Some(w), Some(h)) = (NonZeroU32::new(wh.width), NonZeroU32::new(wh.height)) else {
+			return Ok(());
+		};
+		surface.resize(w, h).map_err(|e| e.to_string())?;
+		let mut px = surface.buffer_mut().map_err(|e| e.to_string())?;
+		let mut c = Canvas::new(&mut px, wh.width as usize, dpi, &mut self.fonts).map_err(|e| format!("{e:?}"))?;
+		self.state.draw(&mut c, wh.width as f32 / dpi, wh.height as f32 / dpi, dpi);
+		if let Some(job) = &self.state.job {
+			win.set_title(&format!("{}   /   U.N. Storage", job.m.description()));
+		} else {
+			win.set_title(i18n::msg(Msg::WindowTitle));
+		}
+		px.present().map_err(|e| e.to_string())?;
+		Ok(())
+	}
+
+	fn capture_geometry(&mut self) {
+		let Some(win) = &self.window else {
+			return;
+		};
+		let scale = win.scale_factor() as f32;
+		let sz = win.inner_size();
+		let lw = (sz.width as f32 / scale).round();
+		let lh = (sz.height as f32 / scale).round();
+		let (px, py) = win
+			.outer_position()
+			.map_or((self.state.win_geometry.2, self.state.win_geometry.3), |pos| {
+				(Some(pos.x), Some(pos.y))
+			});
+		if lw >= 960. && lh >= 560. {
+			self.state.win_geometry = (Some(lw), Some(lh), px, py);
+		}
+	}
+
+	fn handle_key_event(&mut self, event: &KeyEvent) {
+		use Action::{
+			Back, Close, CloseContextMenu, Copy, DirectDeleteSingle, Find, Fold, LaunchVolume, Load, Locate, Open, Row, Save,
+			ShowLocations, Submit, ToggleCheck, Up,
+		};
+		let k = &event.logical_key;
+		let s = &mut self.state;
+
+		if self.skip_ime_enter {
+			self.skip_ime_enter = false;
+			if matches!(k, Key::Named(NamedKey::Enter)) {
+				return;
+			}
+		}
+
+		if s.editing.is_some() {
+			if s.input.composing() {
+				return;
+			}
+			let movement = match k {
+				Key::Named(NamedKey::ArrowLeft) => Some(Motion::Left),
+				Key::Named(NamedKey::ArrowRight) => Some(Motion::Right),
+				Key::Named(NamedKey::Home) => Some(Motion::Home),
+				Key::Named(NamedKey::End) => Some(Motion::End),
+				_ => None,
+			};
+			if let Some(m) = movement {
+				s.input.key(FieldKey::Move(m), self.mods.shift_key());
+				return;
+			}
+			if self.mods.control_key()
+				&& let Key::Character(ch) = k
+			{
+				match ch.to_ascii_lowercase().as_str() {
+					"a" => {
+						let _ = s.input.key(FieldKey::SelectAll, false);
+					}
+					"v" => {
+						if let Ok(txt) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+							let _ = s.input.insert(txt.lines().next().unwrap_or(""));
+						}
+					}
+					"z" => {
+						s.input.undo();
+					}
+					"y" => {
+						s.input.redo();
+					}
+					_ => {}
+				}
+				return;
+			}
+			match k {
+				Key::Named(NamedKey::Enter) => s.act(Submit, &self.proxy),
+				Key::Named(NamedKey::Escape) => s.act(Close, &self.proxy),
+				Key::Named(NamedKey::Backspace) => {
+					let _ = s.input.key(FieldKey::Backspace, false);
+				}
+				Key::Named(NamedKey::Delete) => {
+					let _ = s.input.key(FieldKey::Delete, false);
+				}
+				Key::Named(NamedKey::Space) => {
+					let _ = s.input.insert(" ");
+				}
+				_ => {
+					if let Some(txt) = event.text.as_deref().filter(|t| !t.chars().any(char::is_control)) {
+						let _ = s.input.insert(txt);
+					}
+				}
+			}
+			return;
+		}
+
+		if self.mods.control_key()
+			&& let Key::Character(ch) = k
+		{
+			let a = match ch.to_ascii_lowercase().as_str() {
+				"f" => Find,
+				"o" => Load,
+				"s" => Save,
+				"c" => Copy,
+				"l" => ShowLocations,
+				_ => return,
+			};
+			s.act(a, &self.proxy);
+			return;
+		}
+
+		if s.context_menu.is_some() {
+			if matches!(k, Key::Named(NamedKey::Escape)) {
+				s.act(CloseContextMenu, &self.proxy);
+			}
+			return;
+		}
+
+		if s.modal != ModalKind::None {
+			if matches!(k, Key::Named(NamedKey::Escape)) {
+				s.act(Action::CloseOverlay, &self.proxy);
+			}
+			return;
+		}
+
+		if s.active_tab == WorkspaceTab::Disk && s.data.is_some() {
+			match k {
+				Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => s.scroll(0, 1),
+				Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => s.scroll(0, -1),
+				Key::Named(NamedKey::Enter) => {
+					if let Some(n) = s.disc.picked() {
+						s.act(Action::DiscOpen(n), &self.proxy);
+					}
+				}
+				Key::Named(NamedKey::Backspace | NamedKey::Escape) => s.act(Action::DiscUp, &self.proxy),
+				_ => {}
+			}
+			return;
+		}
+
+		if s.active_tab != WorkspaceTab::Explorer {
+			if matches!(k, Key::Named(NamedKey::Escape)) {
+				s.act(Action::CloseOverlay, &self.proxy);
+			}
+			return;
+		}
+
+		match k {
+			Key::Named(NamedKey::Backspace) if !s.history.is_empty() => s.act(Back, &self.proxy),
+			Key::Named(NamedKey::ArrowLeft) if self.mods.alt_key() => s.act(Back, &self.proxy),
+			Key::Named(NamedKey::Backspace | NamedKey::Escape) => s.act(Up, &self.proxy),
+			Key::Character(ch) if !s.missing && s.query.is_empty() => match ch.as_str() {
+				"0" => s.set_view(super::View::Fusion),
+				"1" => s.set_view(super::View::Layers),
+				"2" => s.set_view(super::View::Bars),
+				"3" => s.set_view(super::View::Lens),
+				"4" => s.act(Fold, &self.proxy),
+				_ => (),
+			},
+			Key::Named(_) if s.missing => (),
+			Key::Named(NamedKey::Space) => {
+				if let (Some(d), Some(id)) = (&s.data, s.selected) {
+					let caps = s.capabilities(d, id);
+					if caps.can_stage_delete || caps.is_staged || caps.is_partial || caps.can_empty_recycle_bin {
+						s.act(ToggleCheck(id), &self.proxy);
+					}
+				}
+			}
+			Key::Named(NamedKey::Delete) => {
+				if let (Some(d), Some(id)) = (&s.data, s.selected) {
+					let caps = s.capabilities(d, id);
+					if caps.can_stage_delete || caps.is_staged || caps.is_partial || caps.can_empty_recycle_bin {
+						s.act(DirectDeleteSingle(id), &self.proxy);
+					}
+				}
+			}
+			Key::Named(NamedKey::Enter) => {
+				if let (Some(d), Some(id)) = (&s.data, s.selected) {
+					if d.dir(id) || d.is_unexpanded_vhdx(id) {
+						s.act(Open(id), &self.proxy);
+					} else {
+						s.act(Locate, &self.proxy);
+					}
+				} else if s.data.is_none() {
+					s.act(LaunchVolume(0), &self.proxy);
+				}
+			}
+			Key::Named(key) if !s.rows.is_empty() => {
+				let i = s.selected.and_then(|n| s.rows.iter().position(|&v| v == n)).unwrap_or(0);
+				let j = match key {
+					NamedKey::ArrowUp => i.saturating_sub(1),
+					NamedKey::ArrowDown => i + 1,
+					NamedKey::PageDown => i + s.page,
+					NamedKey::PageUp => i.saturating_sub(s.page),
+					NamedKey::Home => 0,
+					NamedKey::End => s.rows.len() - 1,
+					_ => return,
+				};
+				s.act(Row(s.rows[j.min(s.rows.len() - 1)]), &self.proxy);
+			}
+			_ => {}
+		}
+	}
+}
+
+impl ApplicationHandler<Answer> for App {
+	fn resumed(&mut self, el: &ActiveEventLoop) {
+		if self.window.is_some() {
+			return;
+		}
+		let init = (|| -> Result<(), String> {
+			let win_icon = Icon::from_rgba(APP_ICON_64_RGBA.to_vec(), 64, 64).ok();
+			let init_w = self.state.win_geometry.0.unwrap_or(1420.).clamp(1080., 3840.);
+			let init_h = self.state.win_geometry.1.unwrap_or(854.).clamp(620., 2160.);
+			let mut attrs = Window::default_attributes()
+				.with_title(i18n::msg(Msg::WindowTitle))
+				.with_window_icon(win_icon)
+				.with_min_inner_size(LogicalSize::new(1080., 620.))
+				.with_inner_size(LogicalSize::new(init_w, init_h));
+			if let (Some(px), Some(py)) = (self.state.win_geometry.2, self.state.win_geometry.3)
+				&& (-16000..=16000).contains(&px)
+				&& (-16000..=16000).contains(&py)
+			{
+				attrs = attrs.with_position(PhysicalPosition::new(px, py));
+			}
+			let win = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+			self.state.os_light = matches!(win.theme(), Some(winit::window::Theme::Light));
+			let ctx = softbuffer::Context::new(win.clone()).map_err(|e| e.to_string())?;
+			self.surface = Some(softbuffer::Surface::new(&ctx, win.clone()).map_err(|e| e.to_string())?);
+			self.window = Some(win);
+			Ok(())
+		})();
+		if let Err(e) = init {
+			eprintln!("{e}");
+			el.exit();
+			return;
+		}
+
+		let due_bus = self.proxy.clone();
+		std::thread::spawn(move || {
+			if let Some(store) = CustodyStore::for_user() {
+				let report = store.release_due(super::current_unix_secs());
+				if !report.released.is_empty() {
+					let _ = due_bus.send_event(Ok(Output::CustodyDue(report)));
+				}
+			}
+		});
+
+		if let Some(first) = self.startup_targets.first().cloned() {
+			if let Some(prev) = self.startup_targets.get(1).cloned() {
+				self.state
+					.start(&self.proxy, format!("{} vs {}", first.display(), prev.display()), move |m| {
+						let t = data::open_any_target(&first, m)?;
+						let old = data::open_any_target(&prev, m)?;
+						Ok(Output::Tree(Arc::new(Data::new(Arc::new(t), Some(&old), m)?)))
+					});
+			} else {
+				self.state.launch_path(first, &self.proxy);
+			}
+		}
+	}
+
+	fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+		if self.state.job.is_some() {
+			if Instant::now() >= self.next {
+				if let Some(w) = &self.window {
+					w.request_redraw();
+				}
+				self.next = Instant::now() + Duration::from_millis(160);
+			}
+			el.set_control_flow(ControlFlow::WaitUntil(self.next));
+		} else {
+			el.set_control_flow(ControlFlow::Wait);
+		}
+	}
+
+	fn user_event(&mut self, _: &ActiveEventLoop, out: Answer) {
+		if matches!(out, Ok(Output::ActivateWindow)) {
+			if let Some(w) = &self.window {
+				w.set_minimized(false);
+				w.focus_window();
+				w.request_redraw();
+			}
+			return;
+		}
+		self.state.finish(out);
+		if let Some(w) = &self.window {
+			w.set_title(i18n::msg(Msg::WindowTitle));
+			w.request_redraw();
+		}
+	}
+
+	fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+		let Some(w) = self.window.clone() else {
+			return;
+		};
+		let scale = w.scale_factor() as f32;
+		let logical_w = w.inner_size().width as f32 / scale;
+		let (x, y) = self.mouse;
+		match event {
+			WindowEvent::RedrawRequested => {
+				if let Err(e) = self.paint() {
+					eprintln!("{e}");
+					el.exit();
+				}
+				return;
+			}
+			WindowEvent::CloseRequested => {
+				if self.state.job.as_ref().is_some_and(|j| j.m.phase.load(Relaxed) == 5) {
+					self.state.notice = "Saving .unsnap…".into();
+				} else {
+					self.capture_geometry();
+					self.state.persist_settings();
+					el.exit();
+				}
+				return;
+			}
+			WindowEvent::DroppedFile(p) => {
+				if self.state.job.is_none() {
+					if self.state.editing == Some(Action::Compare) {
+						self.state.set_input_text(&p.display().to_string());
+						self.state.submit(&self.proxy);
+					} else {
+						self.state.launch_path(p, &self.proxy);
+					}
+				}
+			}
+			WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+			WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+				let s = &mut self.state;
+				s.drag = None;
+				s.dragging_split = false;
+				s.press = None;
+				s.click = None;
+				s.hover = None;
+				s.input.blur();
+			}
+			WindowEvent::CursorMoved { position, .. } => {
+				let new = (position.x as f32 / scale, position.y as f32 / scale);
+				self.mouse = new;
+				let s = &mut self.state;
+				if s.dragging_split {
+					s.split_ratio = (new.0 / logical_w.max(600.)).clamp(0.18, 0.42);
+				} else if let Some((k, off)) = s.drag {
+					s.drag_to(k, new.1 - off);
+				} else {
+					let hot = s.hit(new.0, new.1);
+					if s.hover == hot {
+						return;
+					}
+					s.hover = hot;
+				}
+			}
+			WindowEvent::MouseInput {
+				button: MouseButton::Left,
+				state,
+				..
+			} => {
+				let s = &mut self.state;
+				let hit = s.hit(x, y);
+				if state == ElementState::Pressed {
+					s.press = hit;
+					if hit == Some(Action::DragSplit) {
+						s.dragging_split = true;
+					} else if let Some(Action::Track(k)) = hit
+						&& let Some((r, h)) = s.tracks[k]
+					{
+						let top = r.y + (r.h - h) * s.offset[k] as f32 / (s.count(k).saturating_sub(s.pages(k)).max(1)) as f32;
+						let off = if (top..top + h).contains(&y) { y - top } else { h / 2. };
+						s.drag = Some((k, off));
+						s.drag_to(k, y - off);
+					}
+				} else {
+					if s.dragging_split {
+						s.dragging_split = false;
+						s.persist_settings();
+					}
+					s.drag = None;
+					if let Some(a) = s.press.take()
+						&& Some(a) == hit
+					{
+						let action = s.pointer_action(a, x, y);
+						s.act(action, &self.proxy);
+					}
+				}
+			}
+			WindowEvent::MouseInput {
+				button: MouseButton::Right,
+				state: ElementState::Pressed,
+				..
+			} => {
+				let s = &mut self.state;
+				if s.modal == ModalKind::None
+					&& !s.is_busy_executing()
+					&& s.active_tab == WorkspaceTab::Explorer
+					&& let Some(Action::Row(n)) = s.hit(x, y)
+				{
+					s.act(Action::Row(n), &self.proxy);
+					s.context_menu = Some(ContextMenuState { node: n, x, y });
+				} else {
+					s.context_menu = None;
+				}
+			}
+			WindowEvent::MouseInput {
+				button: MouseButton::Back,
+				state: ElementState::Pressed,
+				..
+			} => self.state.act(Action::Back, &self.proxy),
+			WindowEvent::MouseWheel { delta, .. } => {
+				let s = &mut self.state;
+				if s.modal == ModalKind::None
+					&& s.active_tab == WorkspaceTab::Explorer
+					&& s.data.is_some()
+					&& (y < draw::TOP || y >= draw::TOP + s.pages(usize::from(x >= s.split)) as f32 * draw::ROW)
+				{
+					return;
+				}
+				self.remainder += match delta {
+					MouseScrollDelta::LineDelta(_, v) => v * 3.,
+					MouseScrollDelta::PixelDelta(p) => p.y as f32 / scale / draw::ROW,
+				};
+				let n = self.remainder.trunc();
+				self.remainder -= n;
+				s.press = None;
+				s.click = None;
+				let pane = if s.active_tab == WorkspaceTab::Suggestions {
+					let detail_w = if logical_w >= 1160. {
+						(logical_w * 0.32).clamp(320., 440.)
+					} else {
+						296.
+					};
+					if x >= logical_w - detail_w - 20. { 2 } else { 1 }
+				} else {
+					usize::from(x >= s.split)
+				};
+				s.scroll(pane, -n as isize);
+			}
+			WindowEvent::KeyboardInput {
+				event,
+				is_synthetic: false,
+				..
+			} if event.state == ElementState::Pressed => self.handle_key_event(&event),
+			WindowEvent::Ime(ime) if self.state.editing.is_some() => match ime {
+				Ime::Preedit(text, range) => {
+					let _ = self
+						.state
+						.input
+						.preedit(&text, range.map(|(anchor, caret)| Selection { anchor, caret }));
+				}
+				Ime::Commit(text) => {
+					let _ = self.state.input.commit(&text);
+					self.skip_ime_enter = true;
+				}
+				Ime::Disabled => self.state.input.blur(),
+				Ime::Enabled => {}
+			},
+			WindowEvent::ThemeChanged(theme) => {
+				self.state.os_light = matches!(theme, winit::window::Theme::Light);
+			}
+			WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+				let s = &mut self.state;
+				s.drag = None;
+				s.dragging_split = false;
+				s.press = None;
+				s.click = None;
+			}
+			_ => return,
+		}
+		w.set_ime_allowed(self.state.editing.is_some());
+		w.request_redraw();
+	}
+}
+
+pub fn run_with_args(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+	let el = EventLoop::<Answer>::with_user_event().build()?;
+	let proxy = el.create_proxy();
+
+	let activate_proxy = proxy.clone();
+	let _instance_guard = match persistence::acquire_single_instance(move || {
+		let _ = activate_proxy.send_event(Ok(Output::ActivateWindow));
+	}) {
+		InstanceStatus::Primary(guard) => guard,
+		InstanceStatus::ActivatedExisting => return Ok(()),
+	};
+
+	let mut fonts = Fonts::system().map_err(|e| format!("{e:?}"))?;
+	fonts.tabular_digits(true);
+	if fonts.missing("日本語あア").is_some() {
+		i18n::set_japanese_font_available(false);
+	}
+
+	let mut state = State::default();
+	state.load_persistent_state();
+
+	let mut startup_targets = Vec::new();
+	let mut idx = 0;
+	while idx < raw_args.len() {
+		let arg = &raw_args[idx];
+		if arg == "--survey" || arg == "--overview" {
+			// Compatibility flags accepted cleanly by the unified workbench
+		} else if arg == "--candidates" {
+			state.active_tab = WorkspaceTab::Suggestions;
+			state.insights_tab = 1;
+		} else if arg == "--proposals" {
+			idx += 1;
+			if let Some(p) = raw_args.get(idx) {
+				state.pending_proposals_path = Some(PathBuf::from(p));
+			}
+		} else {
+			let p = PathBuf::from(arg);
+			let abs = if p.is_absolute() { p } else { std::env::current_dir()?.join(p) };
+			startup_targets.push(abs);
+		}
+		idx += 1;
+	}
+
+	let mut app = App {
+		state,
+		proxy,
+		fonts,
+		window: None,
+		surface: None,
+		mouse: (0., 0.),
+		mods: ModifiersState::empty(),
+		remainder: 0.,
+		next: Instant::now(),
+		startup_targets,
+		skip_ime_enter: false,
+	};
+	el.run_app(&mut app)?;
+	Ok(())
+}
