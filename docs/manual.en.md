@@ -4,6 +4,8 @@
 
 U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scoped local MCP server for fast storage inspection, 9P-free WSL2 `.vhdx` (`ext4`) analysis, transparent cleanup planning, and `.unsnap` snapshot diffing.
 
+**Runs on**: Windows 10 / 11 (64-bit). On GNU/Linux, build from source (tested on Ubuntu 26.04). **Terms**: free for personal and commercial use (MIT License).
+
 ## Quick Start (3 Steps)
 
 1. **Launch and choose a target**  

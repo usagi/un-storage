@@ -4,6 +4,8 @@
 
 何がディスクを埋めているかを見て、前回から増えた物を知り、7 日間は取り消せる形で片付ける。Windows と GNU/Linux のデスクトップアプリ兼コマンドラインツールです。Safe Rust と [UNUIT](https://github.com/usagi/un-uit) で作っています。
 
+**対応**: Windows 10 / 11（64 ビット）。GNU/Linux はソースからビルドします（Ubuntu 26.04 で確認しています）。 **利用条件**: 無料。個人でも仕事でも使えます（MIT License）。
+
 ![円盤の画面。金色が空き、輪が使っている物、緑の縁が片付けられる物](assets/screenshots/disk-annular.png)
 
 ## はじめかた

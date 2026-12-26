@@ -2,7 +2,9 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
-## [Unreleased]
+## [1.0.0] - 2026-12-27
+
+One list for everything that can be tidied up, faster cleanups, and nothing goes that you did not see and agree to.
 
 - **The list** is one table that opens in place, with what can be tidied up, the size, and the change since an earlier record in each row. The separate tree, map and view modes are gone.
 - **Largest Files** lists up to 1,000 of the largest files, wherever they are.
@@ -15,7 +17,7 @@ All notable changes to **U.N. Storage** are documented in this file.
 - **Partly cleaned items** stay in the Basket and say how many entries are left. They no longer count as done in the report either, nor in the history of a run that was cut off. The report names every amount: removed, held, moved to another drive, or in the Trash of WSL.
 - **The same protection from everywhere**: home folders, `AppData`, and `Documents` cannot be picked as a whole, wherever the scan began. Files of your own in a Rust `target/` also stay when a folder inside it is picked, and a running build is noticed from any depth. If a build lock cannot be checked, the folder stays.
 - **Seven-day custody** never deletes something by itself that came while the item was being put away. **Free Now** deletes nothing if a part cannot be read, and says so. It also notices when a held file was replaced, even by an older or smaller one. Items held by 0.5.0 or earlier cannot be checked that way, so they wait for your decision instead of being deleted after seven days.
-- **Linux**: items on another drive are held on that drive.
+- **Linux**: items on another drive are held on that drive. Drives whose names contain spaces are listed correctly, other mounts of the same disk, such as `/home` on btrfs, are no longer called virtual, and items moved to the Trash carry the local time.
 - **WSL2**: a disk is matched to its distribution by its full path, and its files are read from that distribution, never from the default one. Compacting no longer shuts down WSL as a whole.
 - **Holding for seven days** takes about a third of the time for large folders.
 - **One language**: findings, drive names, and the reasons why something stays now follow the language you chose. Before, many were always in Japanese and some always in English.
