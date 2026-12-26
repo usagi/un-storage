@@ -30,7 +30,8 @@ Every scan leaves a small record of names and sizes. The next scan points at the
 ### Offers only what can be made again
 
 - Build output, package folders, and app caches are offered with the reason they were recognized. Files that a build tool did not demonstrably create stay, even inside `target/`.
-- Folders with a repository inside, and anything that changed after the scan, are kept whole.
+- For Rust, the intermediates in `target/` can go while the built programs stay.
+- Folders with a repository inside, and anything that changed after the scan, are kept whole. Running builds are left alone.
 
 | Tidy Up | In Custody |
 |---|---|
@@ -39,6 +40,10 @@ Every scan leaves a small record of names and sizes. The next scan points at the
 ### Holds things for seven days
 
 Tidied items move into a holding folder on the same drive in an instant. Put them back with one click, or free the space right away. After seven days they are deleted the next time the app opens.
+
+### Makes room when a drive is nearly full
+
+When little space is left, the app gathers what costs least to lose from the whole drive. Check the list, confirm, and it is deleted right away instead of being held, so the space is there at once.
 
 ### Looks inside WSL2 disks
 

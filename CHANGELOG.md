@@ -2,7 +2,7 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-26
 
 - **Nearly full drives**: the first screen says how little is left and frees what costs least to lose, across all projects, in one confirmed step. These items are deleted right away, because holding them would not free anything.
 - **Finish a running scan fast**: one click switches the background scan of a drive to its file table. The slower scan goes on until the approval is given.

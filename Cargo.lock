@@ -1496,7 +1496,7 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unstorage-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "unstorage-core",
  "unstorage-gui",
@@ -1507,14 +1507,14 @@ dependencies = [
 
 [[package]]
 name = "unstorage-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "lz4_flex",
 ]
 
 [[package]]
 name = "unstorage-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "serde_json",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "unstorage-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "unstorage-core",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "unstorage-scan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "unstorage-core",
