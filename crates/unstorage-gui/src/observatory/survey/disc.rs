@@ -718,7 +718,24 @@ impl State {
 			(title, sub)
 		};
 		text(c, x, 60., title_w, 21., p.ink, title, 0.);
-		text(c, x + 1., 92., title_w, 12.5, p.dim, sub, 0.);
+		// The forecast belongs to a whole drive; it takes the place of the line about the scan.
+		let horizon = self
+			.horizon
+			.filter(|_| disc.model.spots.is_none() && disc.model.slices.first().is_some_and(|s| s.part == Part::Free));
+		let (sub, ink) = match horizon {
+			Some(horizon) => {
+				let soon = match horizon {
+					Horizon::Day => Msg::HorizonDay,
+					Horizon::Days => Msg::HorizonDays,
+					Horizon::Week => Msg::HorizonWeek,
+					Horizon::Month => Msg::HorizonMonth,
+				};
+				let ink = if horizon <= Horizon::Days { p.rose } else { p.dim };
+				(format!("{}{}", i18n::msg(soon), i18n::msg(Msg::HorizonCause)), ink)
+			}
+			None => (sub, p.dim),
+		};
+		text(c, x + 1., 92., title_w, 12.5, ink, sub, 0.);
 	}
 
 	/// `いま | 増えた所` at the top right. Returns its left edge.

@@ -4,6 +4,7 @@ mod capabilities;
 pub mod i18n;
 mod persistence;
 mod records;
+mod space;
 mod survey;
 pub mod unpm;
 

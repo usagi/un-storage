@@ -10,6 +10,7 @@ pub mod diff;
 pub mod discovery;
 pub mod ecosystem;
 pub mod export;
+pub mod forecast;
 pub mod plan;
 pub mod relief;
 pub mod snapshot;
@@ -25,6 +26,7 @@ pub use ecosystem::{
 	CacheTemperature, EcosystemBucket, EcosystemKind, EcosystemOptions, EcosystemReport, HighDensityHotspot, analyze_ecosystems,
 };
 pub use export::{ExportFilter, export_jsonl, export_markdown_report, export_streaming_csv, format_bytes};
+pub use forecast::{FreeSpace, Horizon, forecast};
 pub use plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath};
 pub use relief::{ReliefPlan, ReliefStep, is_low_on_space, plan_relief};
 pub use snapshot::{SnapshotError, load_unsnap, load_unsnap_from_file, save_unsnap, save_unsnap_to_file};

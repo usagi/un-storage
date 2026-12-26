@@ -134,6 +134,31 @@ fn suggestion_by_user(d: &Data, node: Id) -> StagedCandidate {
 }
 
 #[test]
+fn free_space_is_remembered_and_forecast_only_when_records_are_kept() {
+	let dir = std::env::temp_dir().join(format!("unstorage-horizon-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	let log = SpaceLog::at(dir.join("free-space.tsv"));
+	let (mut s, ..) = build_sample_state();
+	let now = current_unix_secs();
+	let past = |hours: i64, gib: u64| FreeSpace {
+		at_unix_secs: now - hours * 3600,
+		free_bytes: gib << 30,
+	};
+	log.note("C:", 1 << 40, &[past(48, 400), past(24, 300)]);
+	s.space_log = Some(log.clone());
+	(s.live_vol_total_override, s.live_free_bytes_override) = (Some(1 << 40), Some(200 << 30));
+	s.keep_records = false;
+	s.note_free_space();
+	assert_eq!(s.horizon, None);
+	assert_eq!(log.note("C:", 1 << 40, &[]).len(), 2, "nothing is written");
+	s.keep_records = true;
+	s.note_free_space();
+	assert_eq!(s.horizon, Some(Horizon::Days));
+	assert_eq!(log.note("C:", 1 << 40, &[]).len(), 3);
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn equal_sizes_share_rank() {
 	let leaders = [Id(2), Id(1), Id(0), Id(3), Id(4), Id(5)];
 	let sizes = [40, 50, 50, 30, 20, 10];
@@ -729,6 +754,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 				s.disc.show_growth(false);
 
 				// Disk and its confirmation on a drive that is nearly full
+				s.horizon = Some(Horizon::Days);
 				let free = s.live_free_bytes_override.replace(9 << 30);
 				let total = s.live_vol_total_override.replace(1 << 40);
 				s.data = Some(crowded.clone());

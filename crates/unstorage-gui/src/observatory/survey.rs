@@ -42,9 +42,9 @@ use std::{
 	time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use unstorage_core::{
-	ArenaTree, ClassificationEvidence, CleanupBasket, DiscoveryInsight, ExportFilter, InsightKind, NodeFlags as Flags, NodeId as Id,
-	PlannedAction, ReclaimCategory, RustTargetTrimPlan, StagedCandidate, TrustTier, analyze_rust_target_trim, export_markdown_report,
-	format_bytes as size, split_virtual_guest_path,
+	ArenaTree, ClassificationEvidence, CleanupBasket, DiscoveryInsight, ExportFilter, FreeSpace, Horizon, InsightKind, NodeFlags as Flags,
+	NodeId as Id, PlannedAction, ReclaimCategory, RustTargetTrimPlan, StagedCandidate, TrustTier, analyze_rust_target_trim,
+	export_markdown_report, forecast, format_bytes as size, split_virtual_guest_path,
 };
 use unstorage_scan::{
 	CustodyEntry, CustodyStore, ExecutionMode, FileTableUse, ItemOutcome, PreflightOptions, ReleaseReport, ScanOptions, ScanProgress,
@@ -65,6 +65,7 @@ use super::persistence::{
 	write_run_detail_log,
 };
 use super::records::{Record, RecordStore, same_root};
+use super::space::{SpaceLog, volume_of};
 use super::unpm;
 
 pub(super) const CATEGORY_COUNT: usize = 7;
@@ -387,6 +388,9 @@ pub(super) struct State {
 	live_recycle_bytes: Option<u64>,
 	live_free_bytes_override: Option<u64>,
 	live_vol_total_override: Option<u64>,
+	/// Set once the user's own data is loaded.
+	space_log: Option<SpaceLog>,
+	horizon: Option<Horizon>,
 	cached_plan: Option<unstorage_core::plan::ValidatedCleanupPlan>,
 	last_exec_errors: HashMap<Id, String>,
 	archive_dest: Option<PathBuf>,
@@ -479,6 +483,8 @@ impl Default for State {
 			live_recycle_bytes: None,
 			live_free_bytes_override: None,
 			live_vol_total_override: None,
+			space_log: None,
+			horizon: None,
 			cached_plan: None,
 			last_exec_errors: HashMap::new(),
 			archive_dest: None,
@@ -622,6 +628,7 @@ impl State {
 		if !self.history_logs.is_empty() {
 			self.selected_history = Some(0);
 		}
+		self.space_log = SpaceLog::for_user();
 	}
 
 	pub(super) fn refresh_custody(&mut self) {
@@ -1267,6 +1274,7 @@ impl State {
 				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
 				if let Some(free) = new_volume_free {
 					self.live_free_bytes_override = Some(free);
+					self.note_free_space();
 				}
 				self.notice = i18n::fmt(
 					if report.in_use_count == 0 {
@@ -1295,6 +1303,7 @@ impl State {
 				}
 				if let Some(free) = new_volume_free {
 					self.live_free_bytes_override = Some(free);
+					self.note_free_space();
 				}
 				let freed_delta = match (free_before, new_volume_free) {
 					(Some(b), Some(a)) => a.saturating_sub(b),
@@ -1368,6 +1377,7 @@ impl State {
 				}
 				if let Some(free) = new_volume_free {
 					self.live_free_bytes_override = Some(free);
+					self.note_free_space();
 				}
 				self.refresh_basket_visuals();
 				let root_path = self.data.as_ref().map_or_else(String::new, |d| d.t.root_path.clone());
@@ -1452,6 +1462,7 @@ impl State {
 				}
 				if let Some(free) = new_volume_free {
 					self.live_free_bytes_override = Some(free);
+					self.note_free_space();
 				}
 				if let Some(d) = &self.data
 					&& let Some(rem) = measure_recycle_bin_bytes(Path::new(&d.t.root_path))
@@ -1583,6 +1594,35 @@ impl State {
 		}
 	}
 
+	/// Remembers how much is free now, and works out how long that lasts.
+	fn note_free_space(&mut self) {
+		self.horizon = None;
+		let Some(d) = self.data.as_ref().filter(|_| self.keep_records) else {
+			return;
+		};
+		let (Some(log), Some(volume), Some(total), Some(free)) = (
+			&self.space_log,
+			volume_of(&d.t.root_path),
+			self.live_vol_total_override,
+			self.live_free_bytes_override,
+		) else {
+			return;
+		};
+		let mut readings = Vec::new();
+		// An opened record knows how it was back then.
+		if d.t.volume_total_bytes == total {
+			readings.push(FreeSpace {
+				at_unix_secs: d.t.scanned_at_unix_secs,
+				free_bytes: d.t.volume_free_bytes,
+			});
+		}
+		readings.push(FreeSpace {
+			at_unix_secs: current_unix_secs(),
+			free_bytes: free,
+		});
+		self.horizon = forecast(&log.note(&volume, total, &readings), total);
+	}
+
 	fn open_tree(&mut self, data: Arc<Data>, secs: f32) {
 		self.records = RecordStore::for_user().map_or_else(Vec::new, |s| s.list(&data.t.root_path));
 		self.records.retain(|r| r.scanned_at < data.t.scanned_at_unix_secs);
@@ -1628,6 +1668,7 @@ impl State {
 		self.live_vol_total_override = host_space.map(|(tot, _)| tot);
 		self.live_free_bytes_override = host_space.map(|(_, free)| free);
 		self.live_recycle_bytes = measure_recycle_bin_bytes(Path::new(&data.t.root_path));
+		self.horizon = None;
 		if self.live_recycle_bytes.is_some_and(|b| b < (16 << 20))
 			&& let Some((rid, _)) = Self::recycle_bin_node(&data)
 		{
@@ -1655,6 +1696,7 @@ impl State {
 		self.context_menu = None;
 		self.phase = AppPhase::Ready;
 		self.data = Some(data);
+		self.note_free_space();
 		self.refresh_basket_visuals();
 		self.expanded.clear();
 		self.offset = [0; 2];
