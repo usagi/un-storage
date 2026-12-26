@@ -4,12 +4,12 @@
 
 U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scoped local MCP server for fast storage inspection, 9P-free WSL2 `.vhdx` (`ext4`) analysis, transparent cleanup planning, and `.unsnap` snapshot diffing.
 
-**Runs on**: Windows 10 / 11 (64-bit). On GNU/Linux, build from source (tested on Ubuntu 26.04). **Terms**: free for personal and commercial use (MIT License).
+**Runs on**: Windows 10 / 11 and GNU/Linux (both 64-bit). **Terms**: free for personal and commercial use (MIT License).
 
 ## Quick Start (3 Steps)
 
 1. **Launch and choose a target**  
-   Extract the Windows ZIP and run `unstorage.exe` (no extra runtime required). Pick a drive, folder, WSL2 `ext4.vhdx` image, or saved `.unsnap` snapshot to start inspecting.
+   Extract the Windows ZIP and run `unstorage.exe` (no extra runtime required). On GNU/Linux, extract the tar.gz and run `./unstorage`. Pick a drive, folder, WSL2 `ext4.vhdx` image, or saved `.unsnap` snapshot to start inspecting.
 2. **Look at the disc, then pick what to tidy up**  
    **1. Disk** shows what takes up space. Gold is free space and the green rim is what can be tidied up. Click to select, double-click or press Enter to look inside, and press Esc or the center of the disc to go back. **Review What Can Go** opens **2. Tidy Up**, a list of what can go, sorted by how much could go at most. Check only the rows you want to clean. The number on a row is what goes into the Basket. For a Rust `target/`, **How Far…** offers four choices. Dot-folders (`.target`, `.cargo/registry`, `.venv`, `.cache`, etc.) are excluded from auto-suggestions by default.
 3. **Check Before → After free space and execute**  

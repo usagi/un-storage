@@ -4,13 +4,14 @@
 
 何がディスクを埋めているかを見て、前回から増えた物を知り、7 日間は取り消せる形で片付ける。Windows と GNU/Linux のデスクトップアプリ兼コマンドラインツールです。Safe Rust と [UNUIT](https://github.com/usagi/un-uit) で作っています。
 
-**対応**: Windows 10 / 11（64 ビット）。GNU/Linux はソースからビルドします（Ubuntu 26.04 で確認しています）。 **利用条件**: 無料。個人でも仕事でも使えます（MIT License）。
+**対応**: Windows 10 / 11 と GNU/Linux（どちらも 64 ビット）。 **利用条件**: 無料。個人でも仕事でも使えます（MIT License）。
 
 ![円盤の画面。金色が空き、輪が使っている物、緑の縁が片付けられる物](assets/screenshots/disk-annular.png)
 
 ## はじめかた
 
 - **Windows 10 / 11（x86_64）**: [Releases](https://github.com/usagi/un-storage/releases) から Windows 用の ZIP を取得し、展開して `unstorage.exe` を起動します。ほかに入れる物はありません。更新は同梱の UNPackageManager が受け持ちます。
+- **GNU/Linux（x86_64）**: 同じ Releases から Linux 用の tar.gz を取得し、展開して `./unstorage` を起動します。Ubuntu 24.04 以降と同じ世代の環境（glibc 2.39 以降）が必要です。画面を使うには `libX11` と `libxkbcommon-x11` も要ります。どちらも、多くのデスクトップには最初から入っています。
 - **ソースから（Windows / GNU/Linux）**:
 
 ```sh

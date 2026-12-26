@@ -4,13 +4,14 @@
 
 See what fills your disk, find out what grew since last time, and tidy it up with seven days to change your mind. A desktop app and command line tool for Windows and GNU/Linux, written in Safe Rust with [UNUIT](https://github.com/usagi/un-uit).
 
-**Runs on**: Windows 10 / 11 (64-bit). On GNU/Linux, build from source (tested on Ubuntu 26.04). **Terms**: free for personal and commercial use (MIT License).
+**Runs on**: Windows 10 / 11 and GNU/Linux (both 64-bit). **Terms**: free for personal and commercial use (MIT License).
 
 ![The disc: free space in gold, what fills the rest, and a green rim for what can be tidied up](assets/screenshots/disk-annular.png)
 
 ## Quick Start
 
 - **Windows 10 / 11 (x86_64)**: Download the Windows ZIP from [Releases](https://github.com/usagi/un-storage/releases), extract it, and run `unstorage.exe`. Nothing else to install. The bundled UNPackageManager handles updates.
+- **GNU/Linux (x86_64)**: get the Linux tar.gz from the same Releases, extract it, and run `./unstorage`. It needs a system as recent as Ubuntu 24.04 (glibc 2.39 or later). The window also needs `libX11` and `libxkbcommon-x11`, which most desktops already have.
 - **From source (Windows and GNU/Linux)**:
 
 ```sh
