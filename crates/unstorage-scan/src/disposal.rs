@@ -4,7 +4,7 @@
 //! repository, or cannot be inspected, the whole item stays exactly where it is.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,6 +22,7 @@ pub enum KeepReason {
 	RepositoryInside(PathBuf),
 	SpecialEntry(PathBuf),
 	CustodyInside(PathBuf),
+	BuildRunning(PathBuf),
 	Unreadable(PathBuf),
 }
 
@@ -33,6 +34,7 @@ impl fmt::Display for KeepReason {
 			Self::RepositoryInside(p) => write!(f, "中にバージョン管理の履歴があるため残しました（{}）", p.display()),
 			Self::SpecialEntry(p) => write!(f, "クラウド同期などの特別なファイルがあるため残しました（{}）", p.display()),
 			Self::CustodyInside(p) => write!(f, "預かり中の物が中にあるため残しました（{}）", p.display()),
+			Self::BuildRunning(p) => write!(f, "ビルド中のため残しました（{}）", p.display()),
 			Self::Unreadable(p) => write!(f, "中を確かめられないため残しました（{}）", p.display()),
 		}
 	}
@@ -44,6 +46,8 @@ pub(crate) struct Disposal {
 	pub units: Vec<PathBuf>,
 	pub bytes: u64,
 	pub kept: Vec<KeepReason>,
+	/// Locks that make a build started meanwhile wait until the removal is over.
+	pub build_locks: Vec<File>,
 }
 
 /// Inspects `target` and returns what may be removed. Shared cache containers are judged child by child and stay themselves.
@@ -60,6 +64,7 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64) -> Result<
 		.map_or_else(String::new, |n| n.to_string_lossy().to_ascii_lowercase());
 	let mut plan = Disposal::default();
 	if !(meta.is_dir() && is_shared_container(&name)) {
+		plan.build_locks = hold_build_locks(target).map_err(|r| r.to_string())?;
 		plan.bytes = inspect(target, scanned_at_unix_secs, false).map_err(|r| r.to_string())?;
 		plan.units.push(target.to_path_buf());
 		return Ok(plan);
@@ -77,8 +82,10 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64) -> Result<
 			continue;
 		};
 		let path = entry.path();
-		match inspect(&path, idle_cutoff, false) {
-			Ok(bytes) => {
+		let checked = hold_build_locks(&path).and_then(|locks| Ok((locks, inspect(&path, idle_cutoff, false)?)));
+		match checked {
+			Ok((locks, bytes)) => {
+				plan.build_locks.extend(locks);
 				plan.bytes = plan.bytes.saturating_add(bytes);
 				plan.units.push(path);
 			}
@@ -93,6 +100,45 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64) -> Result<
 			.map_or_else(|| "整理できるものはありませんでした".to_owned(), ToString::to_string));
 	}
 	Ok(plan)
+}
+
+/// Refuses `target` while Cargo builds in it or around it. Returns the surrounding locks, now held by us.
+fn hold_build_locks(target: &Path) -> Result<Vec<File>, KeepReason> {
+	const LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+	/// `target/<triple>/<profile>/<part>` is the deepest item, `target/` the highest.
+	const LEVELS: usize = 2;
+	let try_lock = |dir: &Path| {
+		let mut held = Vec::new();
+		for name in LOCKS {
+			let Ok(file) = File::options().read(true).write(true).open(dir.join(name)) else {
+				continue;
+			};
+			match file.try_lock() {
+				Ok(()) => held.push(file),
+				Err(TryLockError::WouldBlock) => return Err(KeepReason::BuildRunning(dir.to_path_buf())),
+				// Drives without file locks cannot tell; Cargo builds there without them, too.
+				Err(TryLockError::Error(_)) => {}
+			}
+		}
+		Ok(held)
+	};
+	let mut inside = vec![target.to_path_buf()];
+	for level in 0..=LEVELS {
+		let mut next = Vec::new();
+		for dir in &inside {
+			drop(try_lock(dir)?);
+			if level < LEVELS && (level == 0 || !dir.join(LOCKS[0]).exists()) {
+				let below = fs::read_dir(dir).into_iter().flatten().flatten();
+				next.extend(below.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+			}
+		}
+		inside = next;
+	}
+	let mut held = Vec::new();
+	for dir in target.ancestors().skip(1).take(LEVELS) {
+		held.extend(try_lock(dir)?);
+	}
+	Ok(held)
 }
 
 /// Returns the logical size of `path` when nothing under it is newer than `cutoff`, foreign to cleanup, or unreadable.
@@ -289,6 +335,32 @@ mod tests {
 		fn drop(&mut self) {
 			let _ = fs::remove_dir_all(&self.0);
 		}
+	}
+
+	#[test]
+	fn a_running_build_keeps_its_output() {
+		let fx = Fixture::new("build");
+		let debug = fx.0.join("target").join("debug");
+		let caches = debug.join("incremental");
+		fs::create_dir_all(caches.join("app-1abc")).unwrap();
+		fs::write(caches.join("app-1abc").join("a.bin"), "cache").unwrap();
+		let lock = File::create(debug.join(".cargo-lock")).unwrap();
+		let later = current_unix_secs() + 5;
+
+		lock.lock().unwrap();
+		for item in [&caches, &debug, &fx.0.join("target")] {
+			assert!(plan_disposal(item, later).unwrap_err().contains("ビルド中"), "{}", item.display());
+		}
+		lock.unlock().unwrap();
+
+		// A build started during the removal waits for it.
+		let plan = plan_disposal(&caches, later).unwrap();
+		assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+		assert_eq!(remove_unit(&plan.units[0]), (5, 0));
+		drop(plan);
+		lock.try_lock().unwrap();
+		lock.unlock().unwrap();
+		assert!(plan_disposal(&fx.0.join("target"), later).is_ok());
 	}
 
 	#[test]

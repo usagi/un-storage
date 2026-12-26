@@ -2,6 +2,11 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [Unreleased]
+
+- **Nearly full drives**: the first screen says how little is left and frees what costs least to lose, across all projects, in one confirmed step. These items are deleted right away, because holding them would not free anything.
+- **Running builds**: output of a running Cargo build is never moved or deleted. A build started during a cleanup waits for it.
+
 ## [0.2.0] - 2026-12-26
 
 - **Fast**: whole NTFS drives can be read from their file table after administrator approval. Without it, scans open folders one by one as before.

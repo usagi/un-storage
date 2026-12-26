@@ -83,6 +83,17 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 </details>
 
 <details>
+<summary>When a Drive Is Nearly Full (Free Now)</summary>
+
+- When less than a tenth of the drive (30 GiB at most) is free, **1. Disk** offers to free space right away at the top right.
+- It starts with what costs least to lose: compiler intermediates and display caches of apps, gathered from all projects. If that is not enough, it offers output nobody used for 7 days.
+- The button opens a list of places and sizes. Nothing is deleted until you confirm it there.
+- These items are **not held in custody and cannot be restored**. Holding them would keep them on the same drive and free nothing.
+- Anything being built, anything changed since the scan, and files you put there yourself stay.
+
+</details>
+
+<details>
 <summary>Seven-Day Custody (Restore / Free Now)</summary>
 
 - Cleaned items are not deleted. They move into a `UNStorage-Custody` folder on the same drive, which takes an instant and changes nothing inside. On the system drive this is `%LOCALAPPDATA%\UNStorage\UNStorage-Custody`; on other drives it sits at the drive root.

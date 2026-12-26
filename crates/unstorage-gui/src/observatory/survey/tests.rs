@@ -53,6 +53,34 @@ fn build_sample_state() -> (State, Id, Id, Id, Id, Id, Id, Id) {
 	(s, bin, git_obj, target, inc, slack, devuser, wsl_work)
 }
 
+fn with_large_caches(d: &Data, nodes: &[Id]) -> Arc<Data> {
+	let mut tree = (*d.t).clone();
+	for n in nodes {
+		tree.allocated_bytes[n.0 as usize] += 3 << 30;
+	}
+	Arc::new(Data::new(Arc::new(tree), None, &Meter::default()).unwrap())
+}
+
+#[test]
+fn making_room_offers_caches_only_when_the_drive_is_nearly_full() {
+	let (mut s, _, _, target, inc, ..) = build_sample_state();
+	let d = with_large_caches(&s.data.clone().unwrap(), &[inc, target, Id(0)]);
+	s.data = Some(d.clone());
+	s.live_vol_total_override = Some(1 << 40);
+	s.live_free_bytes_override = Some(200 << 30);
+	assert!(!s.needs_room(&d));
+	s.live_free_bytes_override = Some(9 << 30);
+	assert!(s.needs_room(&d));
+
+	let offered = |s: &mut State| s.relief_basket(&d).unwrap().items().iter().map(|i| i.node).collect::<Vec<_>>();
+	assert_eq!(offered(&mut s), [inc]);
+	assert_eq!(s.basket.items().len(), 0);
+
+	// A folder that turned out to be in use is not offered a second time.
+	s.last_exec_errors.insert(inc, "in use".into());
+	assert_eq!(offered(&mut s), []);
+}
+
 #[test]
 fn equal_sizes_share_rank() {
 	let leaders = [Id(2), Id(1), Id(0), Id(3), Id(4), Id(5)];
@@ -455,6 +483,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 		})
 		.collect();
 
+	let crowded = with_large_caches(&d, &[inc, target, Id(0)]);
 	let Ok(mut fonts) = Fonts::system() else {
 		return;
 	};
@@ -570,6 +599,25 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 					assert_hits_valid(&s, win_w, win_h, dpi, &format!("Growth/p{pref}"));
 				}
 				s.disc.show_growth(false);
+
+				// Disk and its confirmation on a drive that is nearly full
+				let free = s.live_free_bytes_override.replace(9 << 30);
+				let total = s.live_vol_total_override.replace(1 << 40);
+				s.data = Some(crowded.clone());
+				for modal in [ModalKind::None, ModalKind::ConfirmRelief] {
+					s.modal = modal;
+					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+					s.draw(&mut c, win_w, win_h, dpi);
+					assert_hits_valid(&s, win_w, win_h, dpi, &format!("Relief/{modal:?}/p{pref}"));
+					let step = if modal == ModalKind::None {
+						Action::AskRelief
+					} else {
+						Action::ConfirmRelief
+					};
+					assert!(s.hits.iter().any(|(_, a)| *a == step), "{modal:?}");
+				}
+				s.modal = ModalKind::None;
+				(s.live_free_bytes_override, s.live_vol_total_override) = (free, total);
 				s.data = Some(d.clone());
 
 				// Modals

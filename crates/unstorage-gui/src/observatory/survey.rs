@@ -24,6 +24,7 @@ mod disc;
 mod draw;
 mod growth;
 mod overlays;
+mod relief;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -100,6 +101,8 @@ pub(super) enum ModalKind {
 	ConfirmCompactVhdx(Id),
 	/// Permanent release of one held item, or of all of them (`None`).
 	ConfirmRelease(Option<usize>),
+	/// Permanent removal of what costs least to lose, when the drive is nearly full.
+	ConfirmRelief,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -175,6 +178,8 @@ enum Action {
 	RevealHeld(usize),
 	AskRelease(Option<usize>),
 	ConfirmRelease(Option<usize>),
+	AskRelief,
+	ConfirmRelief,
 	ShowHistory,
 	ShowSettings,
 	CloseOverlay,
@@ -306,6 +311,7 @@ pub(super) struct State {
 	sync_page: bool,
 	atlas: atlas::Atlas,
 	disc: disc::Disc,
+	relief: relief::Relief,
 
 	data: Option<Arc<Data>>,
 	root: Id,
@@ -433,6 +439,7 @@ impl Default for State {
 
 			phase: AppPhase::Launcher,
 			disc: disc::Disc::default(),
+			relief: relief::Relief::default(),
 			active_tab: WorkspaceTab::Disk,
 			modal: ModalKind::None,
 			context_menu: None,
@@ -1491,9 +1498,16 @@ impl State {
 					vhdx_after,
 					first_error: first_err.clone(),
 				});
-				self.active_tab = WorkspaceTab::Basket;
-				self.basket_offset = 0;
-				self.phase = AppPhase::ExecutionReport;
+				if self.relief.finish() {
+					// Back to the disc with its new free space; the Basket had no part in this.
+					self.active_tab = WorkspaceTab::Disk;
+					self.last_report = None;
+					self.phase = AppPhase::Ready;
+				} else {
+					self.active_tab = WorkspaceTab::Basket;
+					self.basket_offset = 0;
+					self.phase = AppPhase::ExecutionReport;
+				}
 				if ok == 0 && untouched > 0 {
 					let detail = first_err.unwrap_or_default();
 					self.notice = if detail.is_empty() {
@@ -1784,7 +1798,9 @@ impl State {
 				self.launcher_scroll = self.launcher_scroll.saturating_add_signed(by);
 				return;
 			}
-			ModalKind::ConfirmEmptyTrash | ModalKind::ConfirmCompactVhdx(_) | ModalKind::ConfirmRelease(_) => return,
+			ModalKind::ConfirmEmptyTrash | ModalKind::ConfirmCompactVhdx(_) | ModalKind::ConfirmRelease(_) | ModalKind::ConfirmRelief => {
+				return;
+			}
 			ModalKind::None => {}
 		}
 		if self.active_tab == WorkspaceTab::Custody {
@@ -2270,16 +2286,16 @@ impl State {
 
 	fn act(&mut self, a: Action, bus: &EventLoopProxy<Answer>) {
 		use Action::{
-			AddAllSafeToBasket, AdoptMcp, ApplyInsightScope, AskCompactVhdx, AskEmptyRecycleBin, AskRelease, Back, BulkSelectCategory,
-			Cancel, ClearBasket, Close, CloseContextMenu, CloseOverlay, Compare, CompareRecord, ConfirmCompactVhdx, ConfirmEmptyRecycleBin,
-			ConfirmExecClean, ConfirmRelease, Copy, CopyHiberfilOffCmd, CopyVhdxCompactCmd, CopyWslInspectCmd, DirectDeleteSingle,
-			DiscGrowth, DiscList, DiscOpen, DiscPick, DiscReview, DiscUp, DismissMcp, DismissReport, DragSplit, EditArchiveDest,
-			ExportMarkdown, ExportScript, Find, Fold, Go, InsightsTab, JumpToNode, Lang, LaunchQuick, LaunchVolume, Load, Locate, Missing,
-			Open, OpenHistoryDetailLog, OpenSteam, OpenWindowsStorageSettings, PickInsightScope, Reset, RestoreHeld, RevealHeld,
-			RevealNodeOs, RevealOs, Row, Save, Scan, SelectHistory, SelectInsight, SetDeleteDefault, SetDeleteMethod, SetTheme,
-			SetVisualTier, ShowBasket, ShowCustody, ShowDisk, ShowFresh, ShowHistory, ShowInsights, ShowLocations, ShowSettings, Sort,
-			StageArchive, StageArchiveInsight, StopRefresh, Submit, Tile, Toggle, ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight,
-			ToggleExcludeDotDirs, ToggleFastDriveScan, ToggleKeepRecords, Track, Unpm, Unstage, Up, View,
+			AddAllSafeToBasket, AdoptMcp, ApplyInsightScope, AskCompactVhdx, AskEmptyRecycleBin, AskRelease, AskRelief, Back,
+			BulkSelectCategory, Cancel, ClearBasket, Close, CloseContextMenu, CloseOverlay, Compare, CompareRecord, ConfirmCompactVhdx,
+			ConfirmEmptyRecycleBin, ConfirmExecClean, ConfirmRelease, ConfirmRelief, Copy, CopyHiberfilOffCmd, CopyVhdxCompactCmd,
+			CopyWslInspectCmd, DirectDeleteSingle, DiscGrowth, DiscList, DiscOpen, DiscPick, DiscReview, DiscUp, DismissMcp, DismissReport,
+			DragSplit, EditArchiveDest, ExportMarkdown, ExportScript, Find, Fold, Go, InsightsTab, JumpToNode, Lang, LaunchQuick,
+			LaunchVolume, Load, Locate, Missing, Open, OpenHistoryDetailLog, OpenSteam, OpenWindowsStorageSettings, PickInsightScope,
+			Reset, RestoreHeld, RevealHeld, RevealNodeOs, RevealOs, Row, Save, Scan, SelectHistory, SelectInsight, SetDeleteDefault,
+			SetDeleteMethod, SetTheme, SetVisualTier, ShowBasket, ShowCustody, ShowDisk, ShowFresh, ShowHistory, ShowInsights,
+			ShowLocations, ShowSettings, Sort, StageArchive, StageArchiveInsight, StopRefresh, Submit, Tile, Toggle, ToggleAutoShrinkVhdx,
+			ToggleCheck, ToggleCheckInsight, ToggleExcludeDotDirs, ToggleFastDriveScan, ToggleKeepRecords, Track, Unpm, Unstage, Up, View,
 		};
 		self.notice.clear();
 		if self.job.is_some() && !matches!(a, Cancel | StopRefresh | SetTheme(_) | SetVisualTier(_) | Lang) {
@@ -2288,7 +2304,7 @@ impl State {
 		}
 		let changes_disk = matches!(
 			a,
-			ConfirmExecClean | ConfirmEmptyRecycleBin | ConfirmCompactVhdx(_) | ConfirmRelease(_) | RestoreHeld(_)
+			ConfirmExecClean | ConfirmEmptyRecycleBin | ConfirmCompactVhdx(_) | ConfirmRelease(_) | ConfirmRelief | RestoreHeld(_)
 		);
 		if changes_disk {
 			if self.refresh.is_some() {
@@ -2396,6 +2412,11 @@ impl State {
 			ConfirmRelease(index) => {
 				self.modal = ModalKind::None;
 				self.release_held(index, bus);
+			}
+			AskRelief => self.modal = ModalKind::ConfirmRelief,
+			ConfirmRelief => {
+				self.modal = ModalKind::None;
+				self.run_relief(bus);
 			}
 			ShowHistory => {
 				self.modal = ModalKind::None;
@@ -2923,7 +2944,7 @@ impl State {
 			ExportScript => self.export_safe_script_file(),
 			ConfirmExecClean => {
 				let direct = self.prefer_direct_delete;
-				self.execute_cleanup_batch(bus, direct);
+				self.execute_cleanup_batch(bus, self.basket.clone(), direct, self.auto_compact_vhdx);
 			}
 			Sort(i) => {
 				if let Some(d) = self.data.clone() {
@@ -3044,13 +3065,17 @@ impl State {
 		});
 	}
 
-	fn execute_cleanup_batch(&mut self, bus: &EventLoopProxy<Answer>, direct_delete: bool) {
+	fn execute_cleanup_batch(
+		&mut self,
+		bus: &EventLoopProxy<Answer>,
+		basket_snapshot: CleanupBasket,
+		direct_delete: bool,
+		auto_shrink_vhdx: bool,
+	) {
 		let Some(d) = self.data.clone() else {
 			return;
 		};
-		let basket_snapshot = self.basket.clone();
 		let root_path = PathBuf::from(&d.t.root_path);
-		let auto_shrink_vhdx = self.auto_compact_vhdx;
 		let free_before = Self::probe_host_volume(&d.t.root_path).map(|(_, free)| free);
 		let mode = if direct_delete {
 			ExecutionMode::ExecuteDirectDelete

@@ -62,7 +62,7 @@ fn clean_human_subtitle(raw: &str) -> &str {
 	s
 }
 
-fn push_backdrop_close_hits(s: &mut State, w: f32, h: f32, box_r: Bounds, close_action: Action) {
+pub(super) fn push_backdrop_close_hits(s: &mut State, w: f32, h: f32, box_r: Bounds, close_action: Action) {
 	if box_r.y > 2. {
 		s.hits.push((area(0., 0., w, box_r.y), close_action));
 	}
@@ -261,6 +261,7 @@ impl State {
 			ModalKind::ConfirmEmptyTrash => self.draw_confirm_empty_recycle_bin(c, w, h, p),
 			ModalKind::ConfirmCompactVhdx(id) => self.draw_confirm_compact_vhdx(c, w, h, id, p),
 			ModalKind::ConfirmRelease(index) => self.draw_confirm_release(c, w, h, index, p),
+			ModalKind::ConfirmRelief => self.draw_confirm_relief(c, w, h, p),
 			ModalKind::None => {}
 		}
 	}

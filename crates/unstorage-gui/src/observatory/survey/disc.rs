@@ -674,7 +674,13 @@ impl State {
 		self.disc = disc;
 
 		let left = 26. + diameter + 34.;
-		self.draw_disc_side(c, area(left, top, w - left - 26., bottom - top), &d, &paint, p);
+		let mut side = area(left, top, w - left - 26., bottom - top);
+		if self.needs_room(&d) {
+			self.draw_relief_card(c, area(side.x, side.y, side.w, relief::CARD_H), &d, p);
+			side.y += relief::CARD_H + 12.;
+			side.h -= relief::CARD_H + 12.;
+		}
+		self.draw_disc_side(c, side, &d, &paint, p);
 	}
 
 	fn draw_disc_heading(&mut self, c: &mut Canvas<'_>, w: f32, d: &Data, disc: &Disc, p: Palette) {
@@ -691,6 +697,10 @@ impl State {
 		} else {
 			let first = disc.model.nodes().next().map(|n| d.name(n).to_owned());
 			let title = match first {
+				_ if self.needs_room(d) => {
+					let free = size(self.effective_free_bytes(d));
+					i18n::fmt(Msg::ReliefTitleFmt, &[("drive", &relief::drive_name(d)), ("free", &free)])
+				}
 				Some(name) if root == Id(0) => i18n::fmt(Msg::DiscTitleFmt, &[("name", &name)]),
 				Some(name) => i18n::fmt(Msg::DiscInsideFmt, &[("root", d.name(root)), ("name", &name)]),
 				None => i18n::msg(Msg::DiscNothing).to_owned(),
@@ -979,21 +989,21 @@ impl State {
 		let can_open = d.dir(n) && !d.hidden[n.0 as usize] && d.t.children_of(n).next().is_some();
 		let review = tidy > 0 && self.suggestion_for(d, n).is_some();
 		let mut at = x;
+		// Making room comes first; its card then holds the only gold step.
+		let calm = self.needs_room(d);
 		if review {
 			let bw = (tw * 0.46).clamp(190., 236.);
-			draw_mint_cta(
-				self,
-				c,
-				area(at, y, bw, 38.),
-				Action::DiscReview(n),
-				i18n::msg(Msg::DiscReviewBtn),
-				p,
-			);
+			let r = area(at, y, bw, 38.);
+			if calm {
+				draw_button(self, c, r, Action::DiscReview(n), i18n::msg(Msg::DiscReviewBtn), false, p);
+			} else {
+				draw_mint_cta(self, c, r, Action::DiscReview(n), i18n::msg(Msg::DiscReviewBtn), p);
+			}
 			at += bw + 10.;
 		}
 		if can_open {
 			let area_open = area(at, y, 112., 38.);
-			if review {
+			if review || calm {
 				draw_button(self, c, area_open, Action::DiscOpen(n), i18n::msg(Msg::DiscOpenBtn), false, p);
 			} else {
 				draw_mint_cta(self, c, area_open, Action::DiscOpen(n), i18n::msg(Msg::DiscOpenBtn), p);
