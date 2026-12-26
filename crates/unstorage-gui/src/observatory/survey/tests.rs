@@ -418,6 +418,36 @@ fn declining_the_fast_scan_costs_nothing_and_its_result_wins() {
 }
 
 #[test]
+fn records_that_count_differently_show_only_what_really_grew() {
+	let scan = |at: i64, measured: bool, log: u64| {
+		let mut t = ArenaTree::with_capacity(4);
+		t.root_path = "C:/workspace".into();
+		t.scanned_at_unix_secs = at;
+		t.measured_sizes = measured;
+		let root = t.add_node(Id::NONE, "workspace", 0, 0, at, Flags::IS_DIR);
+		t.add_node(root, "app.exe", 8_192, 8_192, at, Flags::default());
+		let (second, flags) = if measured {
+			(0, Flags::IS_HARDLINK_DEDUPED)
+		} else {
+			(8_192, Flags::default())
+		};
+		t.add_node(root, "same.exe", 8_192, second, at, flags);
+		t.add_node(root, "log", log, log, at, Flags::default());
+		t.rollup_subtree_sizes();
+		Arc::new(t)
+	};
+	for (before, after) in [(false, true), (true, false), (true, true)] {
+		let m = Meter::default();
+		let new = Data::new(scan(200, after, 12_288), None, &m).unwrap();
+		assert_eq!(new.estimated_total, 28_672);
+		let d = new.with_earlier(&scan(100, before, 4_096), &m).unwrap();
+		let deltas: Vec<_> = (0..d.t.len()).map(|i| d.delta(Id(u32::try_from(i).unwrap()))).collect();
+		assert_eq!(deltas, [8_192, 0, 0, 8_192], "{before} {after}");
+		assert_eq!(d.t.allocated_bytes[0], if after { 20_480 } else { 28_672 }, "the shown sizes stay");
+	}
+}
+
+#[test]
 fn a_new_scan_keeps_the_place_and_the_basket() {
 	let (mut s, bin, _git_obj, target, inc, ..) = build_sample_state();
 	let old = s.data.clone().unwrap();

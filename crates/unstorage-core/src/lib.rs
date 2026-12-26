@@ -600,6 +600,9 @@ pub struct ArenaTree {
 	pub scanned_at_unix_secs: i64,
 	pub volume_total_bytes: u64,
 	pub volume_free_bytes: u64,
+	/// `allocated_bytes` came from the file system's own records: compressed files count what they occupy, and a file
+	/// with several names counts once. Otherwise they are estimated from the file lengths.
+	pub measured_sizes: bool,
 	pub segments: SegmentPool,
 	pub parent: Vec<NodeId>,
 	pub first_child: Vec<NodeId>,
@@ -622,6 +625,7 @@ impl ArenaTree {
 			scanned_at_unix_secs: 0,
 			volume_total_bytes: 0,
 			volume_free_bytes: 0,
+			measured_sizes: false,
 			segments: SegmentPool::new(),
 			parent: Vec::with_capacity(cap),
 			first_child: Vec::with_capacity(cap),
@@ -914,6 +918,39 @@ impl ArenaTree {
 				}
 			}
 		}
+	}
+
+	/// What `allocated_bytes` would be if they had been estimated from the file lengths.
+	#[must_use]
+	pub fn estimated_allocated_bytes(&self) -> Vec<u64> {
+		if !self.measured_sizes {
+			return self.allocated_bytes.clone();
+		}
+		let empty = NodeFlags::IS_CLOUD_PLACEHOLDER.0 | NodeFlags::IS_SYMLINK_OR_JUNCTION.0 | NodeFlags::IS_DIR.0;
+		let mut virtual_guest = vec![false; self.len()];
+		let mut out: Vec<u64> = (0..self.len())
+			.map(|i| {
+				let parent = self.parent[i];
+				let flags = self.flags[i];
+				virtual_guest[i] = flags.contains(NodeFlags::IS_VIRTUAL_FS_MOUNT) || parent.is_some() && virtual_guest[parent.0 as usize];
+				if self.first_child[i].is_some() {
+					0
+				} else if virtual_guest[i] {
+					self.allocated_bytes[i]
+				} else if flags.0 & empty != 0 {
+					0
+				} else {
+					self.logical_bytes[i].div_ceil(4096) * 4096
+				}
+			})
+			.collect();
+		for i in (1..out.len()).rev() {
+			let parent = self.parent[i];
+			if parent.is_some() {
+				out[parent.0 as usize] = out[parent.0 as usize].saturating_add(out[i]);
+			}
+		}
+		out
 	}
 
 	/// Context-aware $O(N)$ semantic classification pass using interned `SymbolId` checks on sibling manifests

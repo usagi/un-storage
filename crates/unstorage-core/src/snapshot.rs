@@ -29,6 +29,8 @@ use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId, ReclaimCategor
 pub const UNSNAP_MAGIC: &[u8; 8] = b"UNSTSNAP";
 pub const UNSNAP_VERSION: u16 = 1;
 const FLAG_LZ4_COMPRESSED: u16 = 1 << 0;
+/// See [`ArenaTree::measured_sizes`]. Readers that do not know it treat the sizes as estimates.
+const FLAG_MEASURED_SIZES: u16 = 1 << 1;
 const HEADER_LEN: usize = 40;
 /// Hard safety ceiling on single-snapshot uncompressed payload (1.5 GiB) and node count (100M) against untrusted inputs.
 const MAX_UNCOMPRESSED_LEN: usize = 1_536 * 1024 * 1024;
@@ -144,7 +146,8 @@ pub fn save_unsnap<W: Write>(tree: &ArenaTree, mut writer: W) -> Result<usize, S
 	let mut header = [0_u8; HEADER_LEN];
 	header[0..8].copy_from_slice(UNSNAP_MAGIC);
 	header[8..10].copy_from_slice(&UNSNAP_VERSION.to_le_bytes());
-	header[10..12].copy_from_slice(&FLAG_LZ4_COMPRESSED.to_le_bytes());
+	let flags = FLAG_LZ4_COMPRESSED | if tree.measured_sizes { FLAG_MEASURED_SIZES } else { 0 };
+	header[10..12].copy_from_slice(&flags.to_le_bytes());
 	header[12..20].copy_from_slice(&tree.scanned_at_unix_secs.to_le_bytes());
 	header[20..24].copy_from_slice(&node_count.to_le_bytes());
 	header[24..28].copy_from_slice(&symbol_count.to_le_bytes());
@@ -225,7 +228,9 @@ pub fn load_unsnap<R: Read>(mut reader: R) -> Result<ArenaTree, SnapshotError> {
 		});
 	}
 
-	decode_unsnap_payload(&raw, scanned_at_unix_secs, node_count, symbol_count)
+	let mut tree = decode_unsnap_payload(&raw, scanned_at_unix_secs, node_count, symbol_count)?;
+	tree.measured_sizes = flags & FLAG_MEASURED_SIZES != 0;
+	Ok(tree)
 }
 
 fn decode_unsnap_payload(
@@ -332,6 +337,7 @@ fn decode_unsnap_payload(
 		scanned_at_unix_secs,
 		volume_total_bytes,
 		volume_free_bytes,
+		measured_sizes: false,
 		segments,
 		parent,
 		first_child,

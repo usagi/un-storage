@@ -71,6 +71,16 @@ pub struct SnapshotDiff {
 /// Compares `older` and `newer` [`ArenaTree`] snapshots from their roots by segment name.
 #[must_use]
 pub fn diff_trees(older: &ArenaTree, newer: &ArenaTree, options: DiffOptions) -> SnapshotDiff {
+	// Sizes counted in different ways would show changes where nothing changed.
+	let level = |tree: &ArenaTree| {
+		(tree.measured_sizes && older.measured_sizes != newer.measured_sizes).then(|| {
+			let mut tree = tree.clone();
+			tree.allocated_bytes = tree.estimated_allocated_bytes();
+			tree
+		})
+	};
+	let (older_level, newer_level) = (level(older), level(newer));
+	let (older, newer) = (older_level.as_ref().unwrap_or(older), newer_level.as_ref().unwrap_or(newer));
 	let old_root = older.root_id();
 	let new_root = newer.root_id();
 	let old_total = old_root.map_or(0, |id| older.allocated_bytes[id.0 as usize]);
@@ -311,5 +321,30 @@ mod tests {
 		assert_eq!(diff.top_growth[1].kind, DiffKind::Added);
 		assert_eq!(diff.top_shrink[0].path, "C:/workspace/projects/old_cache.bin");
 		assert_eq!(diff.top_shrink[0].kind, DiffKind::Removed);
+	}
+
+	#[test]
+	fn different_ways_of_counting_are_not_a_change() {
+		let build = |measured: bool, extra: u64| {
+			let mut t = ArenaTree::with_capacity(4);
+			t.root_path = "C:/work".into();
+			t.measured_sizes = measured;
+			let root = t.add_node(NodeId::NONE, "work", 0, 0, 1, NodeFlags::IS_DIR);
+			t.add_node(root, "a.exe", 50_000_000, 50_003_968, 1, NodeFlags::default());
+			let (bytes, flags) = if measured {
+				(0, NodeFlags::IS_HARDLINK_DEDUPED)
+			} else {
+				(50_003_968, NodeFlags::default())
+			};
+			t.add_node(root, "same.exe", 50_000_000, bytes, 1, flags);
+			t.add_node(root, "log", extra, extra, 1, NodeFlags::default());
+			t.rollup_subtree_sizes();
+			t
+		};
+		for (before, after) in [(false, true), (true, false), (true, true), (false, false)] {
+			let diff = diff_trees(&build(before, 4096), &build(after, 4096 * 1000), DiffOptions::default());
+			assert_eq!(diff.net_delta_allocated_bytes, 4096 * 999, "{before} {after}");
+			assert_eq!((diff.top_growth.len(), diff.top_shrink.len()), (1, 0), "{before} {after}");
+		}
 	}
 }

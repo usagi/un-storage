@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use unstorage_core::{
@@ -9,6 +10,7 @@ use unstorage_scan::{
 };
 
 use super::super::i18n::{self, Msg};
+use super::super::records::estimated_total;
 
 #[derive(Default)]
 pub(in crate::observatory) struct Meter {
@@ -251,6 +253,10 @@ pub(super) fn suggest_default_archive_root(report: &SystemStorageReport, current
 pub(in crate::observatory) struct Data {
 	pub t: Arc<ArenaTree>,
 	pub before: Vec<u64>,
+	/// Sizes to hold against `before` when they are not the ones shown.
+	pub compared: Option<Vec<u64>>,
+	/// See [`Record::allocated_bytes`].
+	pub estimated_total: u64,
 	pub vanished: Vec<(Id, String, u64)>,
 	pub denied: usize,
 	pub hidden: Vec<bool>,
@@ -301,8 +307,10 @@ impl Data {
 		);
 
 		let mut d = Self {
+			estimated_total: estimated_total(&t),
 			t,
 			before: vec![],
+			compared: None,
 			vanished: vec![],
 			denied,
 			hidden,
@@ -330,6 +338,8 @@ impl Data {
 		Arc::new(Self {
 			t: self.t.clone(),
 			before: self.before.clone(),
+			compared: self.compared.clone(),
+			estimated_total: self.estimated_total,
 			vanished: self.vanished.clone(),
 			denied: self.denied,
 			hidden: self.hidden.clone(),
@@ -345,6 +355,8 @@ impl Data {
 		let mut next = Self {
 			t: self.t.clone(),
 			before: vec![],
+			compared: None,
+			estimated_total: self.estimated_total,
 			vanished: vec![],
 			denied: self.denied,
 			hidden: self.hidden.clone(),
@@ -366,9 +378,18 @@ impl Data {
 				"Specify an earlier .unsnap snapshot of the exact same scan root.".into()
 			});
 		}
+		// Sizes counted in different ways would show changes where nothing changed, so both are estimated then.
+		let mixed = t.measured_sizes != old.measured_sizes;
+		let was_bytes = if mixed && old.measured_sizes {
+			Cow::Owned(old.estimated_allocated_bytes())
+		} else {
+			Cow::Borrowed(&old.allocated_bytes)
+		};
+		self.compared = (mixed && t.measured_sizes).then(|| t.estimated_allocated_bytes());
+		let now_bytes = self.compared.as_ref().unwrap_or(&t.allocated_bytes);
 		self.earlier = Some(old.scanned_at_unix_secs);
 		self.before = vec![0; t.len()];
-		self.before[0] = old.allocated_bytes[0];
+		self.before[0] = was_bytes[0];
 		let mut prev = vec![Id::NONE; t.len()];
 		prev[0] = Id(0);
 		let mut table = HashMap::new();
@@ -395,16 +416,16 @@ impl Data {
 					if was.contains(Flags::ACCESS_DENIED) != now.contains(Flags::ACCESS_DENIED) {
 						// Readable in only one of the two scans: nothing is known about what changed there.
 						uncertain[n.0 as usize] = true;
-						unknown.push((n, old.allocated_bytes[v.0 as usize]));
+						unknown.push((n, was_bytes[v.0 as usize]));
 						continue;
 					}
 					prev[n.0 as usize] = v;
-					self.before[n.0 as usize] = old.allocated_bytes[v.0 as usize];
+					self.before[n.0 as usize] = was_bytes[v.0 as usize];
 				}
 			}
 			for (name, v) in table.drain() {
 				if !old.flags[v.0 as usize].contains(Flags::IS_SENSITIVE_DIR) {
-					self.vanished.push((parent, name.to_owned(), old.allocated_bytes[v.0 as usize]));
+					self.vanished.push((parent, name.to_owned(), was_bytes[v.0 as usize]));
 				}
 			}
 			if table.capacity() > 8192 {
@@ -412,7 +433,7 @@ impl Data {
 			}
 		}
 		for (n, was) in unknown {
-			let now = t.allocated_bytes[n.0 as usize];
+			let now = now_bytes[n.0 as usize];
 			self.before[n.0 as usize] = now;
 			let mut at = t.parent[n.0 as usize];
 			while at.is_some() {
@@ -424,7 +445,7 @@ impl Data {
 		for i in 1..t.len() {
 			if uncertain[t.parent[i].0 as usize] {
 				uncertain[i] = true;
-				self.before[i] = t.allocated_bytes[i];
+				self.before[i] = now_bytes[i];
 			}
 		}
 		self.vanished.sort_unstable_by_key(|item| std::cmp::Reverse(item.2));
@@ -449,9 +470,14 @@ impl Data {
 		}
 	}
 
+	/// Size of `id` counted the same way as `before`.
+	pub fn now(&self, id: Id) -> u64 {
+		self.compared.as_ref().unwrap_or(&self.t.allocated_bytes)[id.0 as usize]
+	}
+
 	pub fn delta(&self, id: Id) -> i128 {
 		let i = id.0 as usize;
-		i128::from(self.t.allocated_bytes[i]) - i128::from(self.before.get(i).copied().unwrap_or(0))
+		i128::from(self.now(id)) - i128::from(self.before.get(i).copied().unwrap_or(0))
 	}
 
 	pub fn folders(&self, id: Id) -> Vec<Id> {

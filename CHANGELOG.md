@@ -2,6 +2,12 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [Unreleased]
+
+- **Exact sizes**: fast scans of NTFS drives count what compressed files really occupy and count files with several names once.
+- **What Grew**: records measured in different ways are compared on equal terms.
+- **Cleanup reports**: the freed amount no longer includes files that stay under another name.
+
 ## [0.3.0] - 2026-12-26
 
 - **Nearly full drives**: the first screen says how little is left and frees what costs least to lose, across all projects, in one confirmed step. These items are deleted right away, because holding them would not free anything.

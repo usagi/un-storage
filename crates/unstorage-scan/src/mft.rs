@@ -33,6 +33,9 @@ const ATTR_DATA: u32 = 0x80;
 const ATTR_REPARSE: u32 = 0xC0;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 
+const STREAM_COMPRESSED: u16 = 0x0001;
+const STREAM_SPARSE: u16 = 0x8000;
+
 const FILE_REPARSE: u32 = 0x0400;
 /// On disk this bit means extended attributes. Listings use the same value for files that are fetched when opened.
 const FILE_HAS_EXTENDED_ATTRIBUTES: u32 = 0x0004_0000;
@@ -416,6 +419,8 @@ const IS_DIR: u8 = 2;
 #[derive(Debug, Clone, Copy, Default)]
 struct Entry {
 	size: u64,
+	/// Clusters occupied by all streams together. Small files live inside their record and occupy none.
+	allocated: u64,
 	mtime: i64,
 	attributes: u32,
 	tag: u32,
@@ -489,11 +494,20 @@ impl Piece {
 						self.add_name(file, parent, parent_sequence, value.get(66..66 + len * 2)?)?;
 					}
 				}
-				ATTR_DATA if !attribute.is_named() => {
+				ATTR_DATA => {
+					let mut size = 0;
 					if let Some(value) = attribute.value() {
-						entry.size = value.len() as u64;
+						size = value.len() as u64;
 					} else if attribute.first_cluster()? == 0 {
-						entry.size = u64_at(attribute.raw, 48)?;
+						size = u64_at(attribute.raw, 48)?;
+						// Compressed and sparse streams keep what they really occupy in a field of their own.
+						let packed = u16_at(attribute.raw, 12)? & (STREAM_COMPRESSED | STREAM_SPARSE) != 0;
+						let occupied = u64_at(attribute.raw, if packed { 64 } else { 40 })?;
+						entry.allocated = entry.allocated.saturating_add(occupied);
+					}
+					// Files compressed by Windows itself keep their contents in a named stream.
+					if !attribute.is_named() {
+						entry.size = size;
 					}
 				}
 				ATTR_REPARSE => {
@@ -573,6 +587,7 @@ impl Collected {
 			};
 			let new = fact.entry;
 			entry.size = entry.size.max(new.size);
+			entry.allocated = entry.allocated.saturating_add(new.allocated);
 			entry.mtime = entry.mtime.max(new.mtime);
 			entry.attributes |= new.attributes;
 			entry.tag |= new.tag;
@@ -752,6 +767,7 @@ pub(crate) fn scan(
 	tree.segments = names;
 	root_path.clone_into(&mut tree.root_path);
 	tree.scanned_at_unix_secs = scanned_at_unix_secs;
+	tree.measured_sizes = true;
 	let mut add = |parent, symbol: SymbolId, logical, allocated, mtime, flags| {
 		tree.add_symbol(parent, symbol, kinds[symbol.0 as usize], logical, allocated, mtime, flags)
 	};
@@ -781,8 +797,14 @@ pub(crate) fn scan(
 				}
 			} else {
 				let attributes = if entry.tag == TAG_WOF { 0 } else { entry.attributes };
-				let (logical, allocated, flags) = windows_file_metrics(entry.size, attributes);
-				add(node, name, logical, allocated, entry.mtime, flags);
+				let (logical, _, flags) = windows_file_metrics(entry.size, attributes);
+				// Folders are visited level by level, so the name closest to the root stands for the file. Copies deeper
+				// down, such as build output linked into its cache, free nothing by themselves.
+				if std::mem::replace(&mut opened[file as usize], true) {
+					add(node, name, logical, 0, entry.mtime, flags.union(NodeFlags::IS_HARDLINK_DEDUPED));
+				} else {
+					add(node, name, logical, entry.allocated, entry.mtime, flags);
+				}
 			}
 		}
 	}
@@ -846,8 +868,28 @@ mod tests {
 		a[8] = 1;
 		a[16..24].copy_from_slice(&first.to_le_bytes());
 		a[32] = 64;
+		a[40..48].copy_from_slice(&size.next_multiple_of(CLUSTER as u64).to_le_bytes());
 		a[48..56].copy_from_slice(&size.to_le_bytes());
 		a[64..64 + runs.len()].copy_from_slice(runs);
+		a
+	}
+
+	/// A compressed or sparse stream, which occupies less than its length.
+	fn packed(name: &str, flag: u16, size: u64, occupied: u64) -> Vec<u8> {
+		let mut a = vec![0; 120];
+		a[..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+		a[4..8].copy_from_slice(&120_u32.to_le_bytes());
+		a[8] = 1;
+		a[9] = u8::try_from(name.len()).unwrap();
+		a[10] = 80;
+		a[12..14].copy_from_slice(&flag.to_le_bytes());
+		a[32] = 72;
+		a[40..48].copy_from_slice(&size.next_multiple_of(16 * CLUSTER as u64).to_le_bytes());
+		a[48..56].copy_from_slice(&size.to_le_bytes());
+		a[64..72].copy_from_slice(&occupied.to_le_bytes());
+		for (i, unit) in name.encode_utf16().enumerate() {
+			a[80 + i * 2..82 + i * 2].copy_from_slice(&unit.to_le_bytes());
+		}
 		a
 	}
 
@@ -946,20 +988,34 @@ mod tests {
 			&[
 				standard(4_000, FILE_REPARSE | FILE_HAS_EXTENDED_ATTRIBUTES | 0x0040_0200),
 				name(18, 0, "packed.dll"),
-				data(0, 5_000, &[]),
+				packed("", STREAM_SPARSE, 5_000, 0),
+				packed("WofCompressedData", 0, 1_800, 0),
 				attribute(ATTR_REPARSE, &TAG_WOF.to_le_bytes()),
 			],
 		);
 		records[24] = record(
 			FILE,
 			0,
-			&[standard(1, 0x0040_0000), name(18, 0, "cloud.mov"), data(0, 1 << 30, &[])],
+			&[
+				standard(1, 0x0040_0000),
+				name(18, 0, "cloud.mov"),
+				packed("", STREAM_SPARSE, 1 << 30, 0),
+			],
 		);
 		records[25] = record(0, 0, &[standard(1, 0), name(18, 0, "deleted.txt")]);
 		records[26] = record(FILE, 0, &[standard(1, 0), name(11, 0, "$UsnJrnl")]);
 		// In the third part of the table; its folder was replaced since, so the sequence number no longer fits.
 		let mut stale = name(18, 0, "stale.txt");
 		stale[24 + 6] = 9;
+		records[27] = record(
+			FILE,
+			0,
+			&[
+				standard(1, 0x0800),
+				name(18, 0, "squeezed.log"),
+				packed("", STREAM_COMPRESSED, 100_000, 24_576),
+			],
+		);
 		records[40] = record(FILE, 0, &[standard(1, 0), stale]);
 		records[41] = record(FILE, 0, &[standard(5_000, 0), name(18, 0, "last.txt"), data(0, 1, &[])]);
 
@@ -1004,19 +1060,24 @@ mod tests {
 		let dir = NodeFlags::IS_DIR;
 		let none = NodeFlags::default();
 		let expected = [
-			("X:", 1_073_764_830, 40_960, 5_000, dir),
+			("X:", 1_073_864_830, 106_496, 5_000, dir),
 			("X:\\b.bin", 9_000, 12_288, 3_000, none),
 			("X:\\junction", 0, 0, 0, NodeFlags::IS_SYMLINK_OR_JUNCTION),
-			("X:\\projects", 1_073_755_830, 28_672, 5_000, dir),
-			("X:\\projects\\a.bin", 9_000, 12_288, 3_000, none),
+			("X:\\projects", 1_073_855_830, 94_208, 5_000, dir),
+			("X:\\projects\\a.bin", 9_000, 0, 3_000, NodeFlags::IS_HARDLINK_DEDUPED),
 			("X:\\projects\\cloud.mov", 1 << 30, 0, 1, NodeFlags::IS_CLOUD_PLACEHOLDER),
 			("X:\\projects\\last.txt", 1, 4_096, 5_000, none),
-			("X:\\projects\\long name 日本語.txt", 5, 4_096, 2_000, none),
-			("X:\\projects\\packed.dll", 5_000, 8_192, 4_000, none),
+			("X:\\projects\\long name 日本語.txt", 5, 0, 2_000, none),
+			("X:\\projects\\packed.dll", 5_000, 65_536, 4_000, none),
+			("X:\\projects\\squeezed.log", 100_000, 24_576, 1, none),
 		];
 		let got = listing(&tree);
 		let got: Vec<_> = got.iter().map(|e| (e.0.as_str(), e.1, e.2, e.3, e.4)).collect();
 		assert_eq!(got, expected);
+
+		// The estimate is what a walk through the folders would have counted: both names, whole lengths, no cloud file.
+		assert!(tree.measured_sizes);
+		assert_eq!(tree.estimated_allocated_bytes()[0], 12_288 * 2 + 4_096 * 2 + 8_192 + 102_400);
 	}
 
 	#[test]
@@ -1038,7 +1099,7 @@ mod tests {
 		let at = TABLE[1] * CLUSTER + 3 * RECORD;
 		torn.edit()[at + 510] ^= 1;
 		let names: Vec<_> = listing(&run(&torn).unwrap()).into_iter().map(|e| e.0).collect();
-		assert_eq!(names.len(), 8);
+		assert_eq!(names.len(), 9);
 		assert!(!names.iter().any(|n| n.contains("long name")));
 	}
 

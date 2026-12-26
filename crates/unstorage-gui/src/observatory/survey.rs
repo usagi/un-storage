@@ -3498,6 +3498,7 @@ impl State {
 			let earlier_unix = d.earlier;
 			let before_clone = d.before.clone();
 			let vanished_clone = d.vanished.clone();
+			let compared_clone = d.compared.clone();
 			let exclude_dot_dirs = self.exclude_dot_dirs;
 			self.start(bus, label, move |m| {
 				m.phase(7, 1);
@@ -3509,6 +3510,10 @@ impl State {
 					next_data.before = before_clone;
 					next_data.before.resize(next_data.t.len(), 0);
 					next_data.vanished = vanished_clone;
+					next_data.compared = compared_clone.map(|mut sizes| {
+						sizes.extend_from_slice(&next_data.t.allocated_bytes[sizes.len()..]);
+						sizes
+					});
 				}
 				Ok(Output::ExpandedVhdx(Arc::new(next_data), n))
 			});

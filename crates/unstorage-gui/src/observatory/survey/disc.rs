@@ -725,7 +725,7 @@ impl State {
 	fn draw_disc_switch(&mut self, c: &mut Canvas<'_>, w: f32, d: &Data, disc: &Disc, p: Palette) -> f32 {
 		let mut grew = i18n::msg(Msg::GrowthTab).to_owned();
 		if let Some(last) = self.records.first() {
-			let net = i128::from(d.t.allocated_bytes[0]) - i128::from(last.allocated_bytes);
+			let net = i128::from(d.estimated_total) - i128::from(last.allocated_bytes);
 			if net != 0 && d.earlier.is_none() {
 				grew = format!("{grew}  {}", signed(net));
 			}
@@ -962,8 +962,8 @@ impl State {
 			i18n::msg(Msg::ItemCleanedBadge).to_owned()
 		} else if growing {
 			match d.before[n.0 as usize] {
-				0 => i18n::fmt(Msg::GrowthNewFmt, &[("now", &size(bytes))]),
-				before => i18n::fmt(Msg::GrowthWasFmt, &[("before", &size(before)), ("now", &size(bytes))]),
+				0 => i18n::fmt(Msg::GrowthNewFmt, &[("now", &size(d.now(n)))]),
+				before => i18n::fmt(Msg::GrowthWasFmt, &[("before", &size(before)), ("now", &size(d.now(n)))]),
 			}
 		} else if tidy > 0 {
 			i18n::fmt(Msg::DiscTidyFmt, &[("size", &size(tidy)), ("pct", &share(tidy, bytes))])

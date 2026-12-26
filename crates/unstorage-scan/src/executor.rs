@@ -468,10 +468,12 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 				match delete_path_directly_guarded(&src_path, plan.scanned_at_unix_secs) {
 					Ok(done) => {
 						succeeded_count += 1;
-						direct_freed_bytes = direct_freed_bytes.saturating_add(done.bytes);
+						// A compressed file or one of several names of a file frees less than its length.
+						let freed = done.bytes.min(item.projected_bytes);
+						direct_freed_bytes = direct_freed_bytes.saturating_add(freed);
 						outcomes.push(ItemOutcome::DeletedDirectly {
 							source_path: src_path,
-							freed_bytes: done.bytes,
+							freed_bytes: freed,
 							locked_skipped_count: done.locked_count,
 							kept_count: done.kept_count,
 						});

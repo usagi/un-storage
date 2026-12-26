@@ -27,7 +27,7 @@ pub(super) fn spots(d: &Data, scope: Id) -> Vec<Spot> {
 	let mut gross = vec![0_u64; d.t.len()];
 	for i in (0..d.t.len()).rev() {
 		if !d.t.first_child[i].is_some() {
-			gross[i] = u64::try_from(i128::from(d.t.allocated_bytes[i]) - i128::from(d.before[i])).unwrap_or(0);
+			gross[i] = u64::try_from(d.delta(Id(u32::try_from(i).unwrap_or(0)))).unwrap_or(0);
 		}
 		let parent = d.t.parent[i];
 		if parent.is_some() {

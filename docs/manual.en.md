@@ -75,6 +75,7 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 - When you choose a whole NTFS drive to scan, Windows asks for administrator approval. With it, the app reads the drive's file table (the list of file names and sizes) in one go instead of opening every folder. It only reads and never writes.
 - Declining is fine: the scan then opens folders one by one and takes longer. The automatic scan at startup never asks. It uses the fast way only if Windows is set to grant administrator rights without a prompt.
 - To finish that automatic scan sooner, click **Approve to Finish Fast** at the bottom of the window. The scan goes on while Windows asks, so declining loses nothing.
+- The fast way also measures exactly. Compressed files count what they really occupy, and a file with several names (hard links) counts once: at the name closest to the root, while the others show 0 B. Records measured in different ways are compared on equal terms, so the difference never shows up under **What Grew**.
 - To stop being asked, clear **Read NTFS drives quickly** under **Settings**. On the command line, use `unstorage scan C:\ --fast`.
 
 </details>

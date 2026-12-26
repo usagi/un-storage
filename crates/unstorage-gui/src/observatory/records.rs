@@ -27,6 +27,7 @@ const MIN_FREE_BYTES: u64 = 2 << 30;
 pub(super) struct Record {
 	pub path: PathBuf,
 	pub scanned_at: i64,
+	/// Estimated from the file lengths, however the scan counted, so that any two records compare.
 	pub allocated_bytes: u64,
 }
 
@@ -96,7 +97,7 @@ impl RecordStore {
 				let _ = fs::remove_file(&left);
 			}
 		}
-		let name = format!("{}-{}", tree.scanned_at_unix_secs, tree.allocated_bytes[0]);
+		let name = format!("{}-{}", tree.scanned_at_unix_secs, estimated_total(tree));
 		let partial = folder.join(format!("{name}.partial"));
 		let written = fs::File::create(&partial)
 			.map_err(|e| e.to_string())
@@ -170,6 +171,14 @@ fn worth_keeping(newest_first: &[i64], now: i64) -> Vec<bool> {
 		}
 	}
 	keep
+}
+
+pub(super) fn estimated_total(tree: &ArenaTree) -> u64 {
+	if tree.measured_sizes {
+		tree.estimated_allocated_bytes().first().copied().unwrap_or(0)
+	} else {
+		tree.allocated_bytes.first().copied().unwrap_or(0)
+	}
 }
 
 #[cfg(test)]

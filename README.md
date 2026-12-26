@@ -56,7 +56,7 @@ When little space is left, the app gathers what costs least to lose from the who
 ## Good to Know
 
 - **File contents are never read.** Only names, sizes, and dates are. The one exception is a `.vhdx` file, whose file system structures are read to list what is inside.
-- **Hard links and compressed files on Windows** are counted at their full size, so totals can differ slightly from Explorer.
+- **Hard links and compressed files** count what they really occupy when a whole NTFS drive is read the fast way. Scans that open folders one by one count them at their full size on Windows.
 - **Themes**: Annular Eclipse, Lunar Eclipse, and Midnight Sun, or follow the system. Japanese and English.
 
 ![Themes](assets/screenshots/themes-showcase.png)
