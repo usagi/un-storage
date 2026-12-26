@@ -497,16 +497,7 @@ impl ApplicationHandler<Answer> for App {
 				self.remainder -= n;
 				s.press = None;
 				s.click = None;
-				let pane = if s.active_tab == WorkspaceTab::Suggestions {
-					let detail_w = if logical_w >= 1160. {
-						(logical_w * 0.32).clamp(320., 440.)
-					} else {
-						296.
-					};
-					if x >= logical_w - detail_w - 20. { 2 } else { 1 }
-				} else {
-					usize::from(x >= s.split)
-				};
+				let pane = usize::from(x >= s.split);
 				s.scroll(pane, -n as isize);
 			}
 			WindowEvent::KeyboardInput {
@@ -574,7 +565,6 @@ pub fn run_with_args(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Er
 			// Compatibility flags accepted cleanly by the unified workbench
 		} else if arg == "--candidates" {
 			state.active_tab = WorkspaceTab::Suggestions;
-			state.insights_tab = 1;
 		} else if arg == "--proposals" {
 			idx += 1;
 			if let Some(p) = raw_args.get(idx) {

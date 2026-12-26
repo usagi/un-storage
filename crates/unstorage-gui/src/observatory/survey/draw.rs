@@ -1049,8 +1049,14 @@ impl State {
 							false,
 							p,
 						);
-						let del_lbl = i18n::fmt(Msg::DockBtnDeleteFmt, &[("gain", &size(gain))]);
-						draw_mint_cta(self, c, area(w - 282., footer + 9., 258., 44.), ShowBasket, &del_lbl, p);
+						draw_mint_cta(
+							self,
+							c,
+							area(w - 282., footer + 9., 258., 44.),
+							ShowBasket,
+							i18n::msg(Msg::ToBasketBtn),
+							p,
+						);
 					}
 				} else if self.active_tab == WorkspaceTab::Suggestions {
 					draw_glass_surface(c, dock_r, [8.; 4], tier, false, eff_theme, p);
@@ -1248,7 +1254,7 @@ impl State {
 				}
 
 				if self.active_tab == WorkspaceTab::Suggestions {
-					self.draw_step1_suggestions(c, w, h, p);
+					self.draw_tidy_tab(c, w, h, p);
 				} else {
 					// ── Step 2: Map & Folder Explorer (`y = 54 .. footer - 4`) ──
 					draw_glass_surface(c, area(12., 54., w - 24., 34.), [7.; 4], tier, false, eff_theme, p);

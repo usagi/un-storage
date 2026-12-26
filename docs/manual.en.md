@@ -9,7 +9,7 @@ U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scope
 1. **Launch and choose a target**  
    Extract the Windows ZIP and run `unstorage.exe` (no extra runtime required). Pick a drive, folder, WSL2 `ext4.vhdx` image, or saved `.unsnap` snapshot to start inspecting.
 2. **Look at the disc, then pick what to tidy up**  
-   **1. Disk** shows what takes up space. Gold is free space and the green rim is what can be tidied up. Click to select, double-click or press Enter to look inside, and press Esc or the center of the disc to go back. **Review What Can Go** opens **2. Tidy Up**, where you check the exact detection basis and stage only what you want to clean. Rust `target/` folders offer 4 levels (old versions only / + incremental caches / keep programs / all build output). Dot-folders (`.target`, `.cargo/registry`, `.venv`, `.cache`, etc.) are excluded from auto-suggestions by default.
+   **1. Disk** shows what takes up space. Gold is free space and the green rim is what can be tidied up. Click to select, double-click or press Enter to look inside, and press Esc or the center of the disc to go back. **Review What Can Go** opens **2. Tidy Up**, a list of what can go, largest first. Check only the rows you want to clean. The number on a row is what goes into the Basket. For a Rust `target/`, **How Far…** offers four choices. Dot-folders (`.target`, `.cargo/registry`, `.venv`, `.cache`, etc.) are excluded from auto-suggestions by default.
 3. **Check Before → After free space and execute**  
    Open **3. Basket** to review the projected host drive recovery and action mode (held for 7 days by default; permanent delete, cross-drive archive move, or WSL2 `.vhdx` compaction). Every item is written to a log of the run, which you can open later from **History**.
 
@@ -18,7 +18,7 @@ U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scope
 | 1. Disk | 2. Tidy Up | In Custody |
 | --- | --- | --- |
 | [![Disk view](../assets/screenshots/disk-annular.png)](../assets/screenshots/disk-annular.png) | [![Tidy Up view](../assets/screenshots/tidy-lunar.png)](../assets/screenshots/tidy-lunar.png) | [![In Custody view](../assets/screenshots/custody-annular.png)](../assets/screenshots/custody-annular.png) |
-| Free space, what fills the rest, and what can be tidied up on one disc. | Check why each item was recognized and how much is kept. | Restore within seven days, or free the space right away. |
+| Free space, what fills the rest, and what can be tidied up on one disc. | See what happens after each choice, then check what should go. | Restore within seven days, or free the space right away. |
 
 ## FAQ
 
@@ -36,22 +36,22 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 ## Detailed Guide
 
 <details>
-<summary>3-Tier Discovery and 4-Level Rust target/ Cleanup</summary>
+<summary>The Tidy Up List and How Far to Clean Rust target/</summary>
 
-Suggestions are separated into three explicit trust tiers:
+The list has three parts, each with the largest items first. The button on the right of a row shows its choices or contents, and why it is listed.
 
-- **Direct Basket Safe (regenerable caches)**: temporary files, GPU shader caches, Rust `target/`, and package/build caches. 1-click sweeps keep the dependencies of Rust `target/` directories built within the last 7 days, and always keep built programs.
-- **Human Review Tray (never auto-staged)**: `Downloads` installers, archives with extracted sibling folders, scattered document bundles, `Documents` game captures, and oversized `AppData` save warnings.
-- **External Tool Handoff**: `Windows.old` / Windows Update caches, `rustup` toolchains, `conda` environments, shared `.cargo/registry` caches, `Steam` `appmanifest_*.acf` references, and WSL2 `.vhdx` unreclaimed slack.
+- **Apps create these again**: temporary files, GPU shader caches, Rust `target/`, and package/build caches. **Pick What Apps Create Again** takes each row as it is shown. For a `target/` built within the last 7 days that means old versions only, or the incremental caches if there are none; built programs stay. Other caches used within the last 7 days are left out, and the line at the bottom says how many.
+- **Check these yourself (never picked in bulk)**: `Downloads` installers, archives with extracted sibling folders, scattered document bundles, `Documents` game captures, and oversized `AppData` save warnings.
+- **Freed in their own way (Recycle Bin, or by Windows and the tools they belong to)**: `Windows.old` / Windows Update caches, `rustup` toolchains, `conda` environments, shared `.cargo/registry` caches, `Steam` `appmanifest_*.acf` references, and WSL2 `.vhdx` unreclaimed slack.
 
-Rust `target/` offers four levels.
+Rust `target/` offers four choices, each wider than the one above. If you change it later, the Basket follows.
 
-- **Level 1: old versions only** — removes versions of crates left behind whenever a dependency or a build setting changed. Whatever was built within a day of the last build stays, together with everything it was built from, so the next build stays about as fast. If something needed goes after all, Cargo builds just that crate again. To tell them apart, the app reads only the notes Cargo keeps in its `build` folder. If they cannot be read, or an older Cargo made the folder, this level is not available.
-- **Level 2: + incremental caches** — the next build is a little slower, once.
-- **Level 3: keep programs** — built programs and the libraries next to them stay, so your apps still start. Intermediates, debug symbols, and `examples` go, and the next build starts from scratch.
-- **Level 4: all build output** — programs go, too. Used only when you pick it.
+- **Old versions only** — removes versions of crates left behind whenever a dependency or a build setting changed. Whatever was built within a day of the last build stays, together with everything it was built from, so the next build stays about as fast. If something needed goes after all, Cargo builds just that crate again. To tell them apart, the app reads only the notes Cargo keeps in its `build` folder. If they cannot be read, or an older Cargo made the folder, this choice is not available.
+- **Incremental caches, too** — the next build is a little slower, once.
+- **Keep only the programs** — built programs and the libraries next to them stay, so your apps still start. Intermediates, debug symbols, and `examples` go, and the next build starts from scratch.
+- **All build output** — programs go, too. Used only when you pick it.
 
-Other files you put in `target/` stay at every level.
+Other files you put in `target/` stay whatever you choose.
 
 </details>
 
@@ -86,6 +86,7 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 
 - Every scan of a drive or folder keeps a record of names and sizes. File contents are never read.
 - From the second scan on, **What Grew** at the top right of **1. Disk** lists the places that grew, largest first. On the disc, only parts that hold such a place keep their color, and the thickness of the rim shows how much they grew.
+- The list also says whether a place can be created again. For a Rust `target/` or a folder of that kind, choose how far to clean right there and go on to the Basket. Where several such things grew together, **Review What Can Go** opens **2. Tidy Up**.
 - **Compare with** offers older records. They are thinned out automatically: at most 8 per scan target, up to 180 days back.
 - Records live in `%LOCALAPPDATA%\UNStorage\records` (GNU/Linux: `$XDG_DATA_HOME/UNStorage/records`). To stop keeping them, clear **Keep every scan** under **History**. Delete the folder to remove existing records.
 

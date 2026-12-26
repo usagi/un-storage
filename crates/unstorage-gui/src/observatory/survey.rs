@@ -6,8 +6,8 @@
 //! - **Explicit App Phase** (`AppPhase`): `Launcher`, `Scanning`, `Ready`, `Executing`, `ExecutionReport`.
 //! - **Single-Source Capability Matrix** (`capabilities::evaluate_node_capabilities`) shared across
 //!   checkboxes, detail inspector buttons, right-click context menus, and keyboard shortcuts.
-//! - **Zero-Modal Routine Work**: Rust `target/` 3-level selection and `Downloads` contents live
-//!   directly inside the Step 1 Right Inspector; modals are reserved for irreversible/WSL-stop confirmations
+//! - **Zero-Modal Routine Work**: how far to clean a Rust `target/` and what `Downloads` holds unfold
+//!   right below their row (`tidy.rs`); modals are reserved for irreversible/WSL-stop confirmations
 //!   and live execution lockout.
 #![allow(
 	clippy::cast_precision_loss,
@@ -27,6 +27,7 @@ mod overlays;
 mod relief;
 #[cfg(test)]
 mod tests;
+mod tidy;
 mod window;
 
 use data::{Data, LauncherInventory, Meter};
@@ -43,8 +44,8 @@ use std::{
 };
 use unstorage_core::{
 	ArenaTree, ClassificationEvidence, CleanupBasket, DiscoveryInsight, ExportFilter, FreeSpace, Horizon, InsightKind, NodeFlags as Flags,
-	NodeId as Id, PlannedAction, ReclaimCategory, RustTargetTrimPlan, StagedCandidate, TrustTier, analyze_cargo_output,
-	analyze_rust_target_trim, export_markdown_report, forecast, format_bytes as size, split_virtual_guest_path,
+	NodeId as Id, PlannedAction, ReclaimCategory, StagedCandidate, TrustTier, analyze_cargo_output, export_markdown_report, forecast,
+	format_bytes as size, split_virtual_guest_path,
 };
 use unstorage_scan::{
 	CustodyEntry, CustodyStore, ExecutionMode, FileTableUse, ItemOutcome, PreflightOptions, ReleaseReport, ScanOptions, ScanProgress,
@@ -69,7 +70,6 @@ use super::records::{Record, RecordStore, same_root};
 use super::space::{SpaceLog, volume_of};
 use super::unpm;
 
-pub(super) const CATEGORY_COUNT: usize = 7;
 pub(super) const APP_ICON_64_RGBA: &[u8] = include_bytes!("icon_64.rgba");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -189,10 +189,8 @@ enum Action {
 	CloseContextMenu,
 	LaunchVolume(usize),
 	LaunchQuick(usize),
-	InsightsTab(usize),
 	SelectInsight(usize),
 	PickInsightScope(Id, usize),
-	ApplyInsightScope(Id),
 	ToggleCheckInsight(usize),
 	StageArchiveInsight(usize),
 	AddAllSafeToBasket,
@@ -203,7 +201,6 @@ enum Action {
 	EditArchiveDest,
 	Unstage(Id),
 	ClearBasket,
-	BulkSelectCategory(usize),
 	SetDeleteMethod(bool),
 	SetDeleteDefault(bool),
 	ToggleAutoShrinkVhdx,
@@ -386,10 +383,8 @@ pub(super) struct State {
 	active_tab: WorkspaceTab,
 	modal: ModalKind,
 	context_menu: Option<ContextMenuState>,
-	insights_tab: usize,
 	insights_offset: usize,
 	selected_insight: Option<usize>,
-	insight_detail_scroll: usize,
 	insight_scope_choice: HashMap<Id, usize>,
 	basket_offset: usize,
 	history_offset: usize,
@@ -493,10 +488,8 @@ impl Default for State {
 			active_tab: WorkspaceTab::Disk,
 			modal: ModalKind::None,
 			context_menu: None,
-			insights_tab: 0,
 			insights_offset: 0,
 			selected_insight: None,
-			insight_detail_scroll: 0,
 			insight_scope_choice: HashMap::new(),
 			basket_offset: 0,
 			history_offset: 0,
@@ -542,32 +535,6 @@ impl Default for State {
 			atmo_cache: Vec::new(),
 			atmo_key: (0, 0, 0, 0),
 		}
-	}
-}
-
-/// Maps every [`DiscoveryInsight`] to one of 7 mutually-exclusive human-centered categories (`0..7`).
-pub(super) fn insight_category_index(ins: &DiscoveryInsight) -> usize {
-	match ins.kind {
-		InsightKind::SystemRecycleBin => 0,
-		InsightKind::WindowsUpdateAndSystemTemp => 1,
-		InsightKind::GpuDriverInstallerAndCache => 2,
-		InsightKind::RustTargetSurgical | InsightKind::RegenerableBuildOrAppCache => {
-			if ins.tier == TrustTier::ExternalToolHandoff {
-				6
-			} else {
-				3
-			}
-		}
-		InsightKind::DownloadsInstallers
-		| InsightKind::DownloadsExtractedArchive
-		| InsightKind::DownloadsLargeFiles
-		| InsightKind::DownloadsDocumentBundle => 4,
-		InsightKind::SequentialRunSeries
-		| InsightKind::ModelWeightsCluster
-		| InsightKind::GameMediaInDocuments
-		| InsightKind::DerivedGitWorktree
-		| InsightKind::AppDataOversizedProtected => 5,
-		InsightKind::SystemStorageFootprintGuide | InsightKind::ToolchainMultipleVersions | InsightKind::CondaEnvironmentHandoff => 6,
 	}
 }
 
@@ -793,11 +760,6 @@ impl State {
 		});
 	}
 
-	fn first_insight_in_category(&self, d: &Data, cat: usize) -> Option<usize> {
-		let _ = self;
-		d.insights.iter().position(|i| insight_category_index(i) == cat)
-	}
-
 	pub(super) fn is_busy_executing(&self) -> bool {
 		self.phase == AppPhase::Executing || self.job.as_ref().is_some_and(|j| j.m.phase.load(Relaxed) == 8)
 	}
@@ -816,21 +778,6 @@ impl State {
 			}
 		}
 		None
-	}
-
-	fn first_non_empty_category(&self, d: &Data) -> Option<usize> {
-		if d.insights.is_empty() {
-			return None;
-		}
-		for cat in 0..CATEGORY_COUNT {
-			if d.insights
-				.iter()
-				.any(|i| insight_category_index(i) == cat && !i.node.is_some_and(|n| self.is_node_cleaned(n)))
-			{
-				return Some(cat);
-			}
-		}
-		Some(0)
 	}
 
 	pub(super) fn probe_host_volume(root_path: &str) -> Option<(u64, u64)> {
@@ -930,21 +877,6 @@ impl State {
 	/// Bytes of old versions below `target`, once they are known.
 	pub(super) fn old_build_bytes(&self, target: Id) -> Option<u64> {
 		self.old_builds.get(&target)?.as_ref().map(OldBuilds::bytes)
-	}
-
-	/// Chosen cleanup level of a `target/`: 0 old versions, 1 incremental caches as well, 2 all but the programs,
-	/// 3 everything. Programs are given up only when the user picks that level.
-	pub(super) fn rust_scope(&self, target: Id, plan: &RustTargetTrimPlan) -> usize {
-		let default = if plan.is_idle() {
-			2
-		} else if self.old_build_bytes(target).is_some_and(|b| b > 0) {
-			0
-		} else if plan.incremental_only_bytes > 0 {
-			1
-		} else {
-			2
-		};
-		self.insight_scope_choice.get(&target).copied().unwrap_or(default)
 	}
 
 	pub(super) fn is_vhdx_slack_node(d: &Data, id: Id) -> bool {
@@ -1136,40 +1068,8 @@ impl State {
 			return Ok(bytes);
 		}
 		if Self::is_rust_surgical(d, id) {
-			let now = if d.t.scanned_at_unix_secs > 0 {
-				d.t.scanned_at_unix_secs
-			} else {
-				current_unix_secs()
-			};
-			let plan = analyze_rust_target_trim(&d.t, id, now, 7);
-			let (nodes, total_bytes, reason) = plan.default_nodes();
-			if nodes.is_empty() {
-				return Err(i18n::msg(Msg::NoticeNoCargoOutput).to_owned());
-			}
-			let live_host_root = !d.t.root_path.is_empty() && Path::new(&d.t.root_path).exists();
-			self.unstage_overlapping(d, id);
-			let mut actual_staged = 0_u64;
-			for &n in nodes {
-				if live_host_root && !d.t.is_virtual_guest_node(n) && !Path::new(&d.path(n)).exists() {
-					continue;
-				}
-				let nb = d.t.allocated_bytes[n.0 as usize];
-				self.basket
-					.stage(
-						&d.t,
-						StagedCandidate {
-							node: n,
-							action: PlannedAction::MoveToTrash,
-							reclaimable_bytes: nb,
-							reason: reason.to_owned(),
-							proposed_by_mcp: false,
-						},
-					)
-					.map_err(str::to_owned)?;
-				actual_staged = actual_staged.saturating_add(nb);
-			}
-			self.refresh_basket_visuals();
-			return Ok(if actual_staged > 0 { actual_staged } else { total_bytes });
+			let scope = self.rust_scope(&tidy::trim_plan(d, id));
+			return self.stage_rust(d, id, scope);
 		}
 
 		let idx = id.0 as usize;
@@ -1779,7 +1679,6 @@ impl State {
 		self.last_report = None;
 		self.cleaned_nodes.clear();
 		self.insight_scope_choice.clear();
-		self.insight_detail_scroll = 0;
 		self.insights_offset = 0;
 		self.basket_offset = 0;
 		let host_space = Self::probe_host_volume(&data.t.root_path);
@@ -1801,20 +1700,12 @@ impl State {
 			let suggested_arch = data::suggest_default_archive_root(&self.ensure_launcher().storage.clone(), &data.t.root_path);
 			self.archive_dest = suggested_arch;
 		}
-		if data.earlier.is_none()
-			&& let Some(cat) = self.first_non_empty_category(&data)
-		{
-			self.insights_tab = cat;
-			self.selected_insight = self.first_insight_in_category(&data, cat);
-			self.active_tab = WorkspaceTab::Disk;
+		self.active_tab = if data.earlier.is_some() {
+			WorkspaceTab::Explorer
 		} else {
-			self.active_tab = if data.earlier.is_some() {
-				WorkspaceTab::Explorer
-			} else {
-				WorkspaceTab::Disk
-			};
-			self.selected_insight = None;
-		}
+			WorkspaceTab::Disk
+		};
+		self.selected_insight = None;
 		self.modal = ModalKind::None;
 		self.context_menu = None;
 		self.phase = AppPhase::Ready;
@@ -1984,11 +1875,7 @@ impl State {
 		}
 		match self.active_tab {
 			WorkspaceTab::Suggestions => {
-				if k == 2 {
-					self.insight_detail_scroll = self.insight_detail_scroll.saturating_add_signed(by);
-				} else {
-					self.insights_offset = self.insights_offset.saturating_add_signed(by);
-				}
+				self.insights_offset = self.insights_offset.saturating_add_signed(by);
 			}
 			WorkspaceTab::Basket => {
 				self.basket_offset = self.basket_offset.saturating_add_signed(by);
@@ -2267,17 +2154,29 @@ impl State {
 		self.seek_old_builds(bus);
 	}
 
-	/// Looks for old versions below the `target/` on show. Reading Cargo's notes takes a moment, so it happens beside.
+	/// Looks for old versions below the `target/` folders on show, one after another. Reading Cargo's notes takes a moment,
+	/// so it happens beside.
 	fn seek_old_builds(&mut self, bus: &EventLoopProxy<Answer>) {
-		let Some(d) = self.data.clone().filter(|_| self.active_tab == WorkspaceTab::Suggestions) else {
+		if self.old_builds.values().any(Option::is_none) {
+			return;
+		}
+		let Some(d) = self.data.clone() else {
 			return;
 		};
-		let target = self
-			.selected_insight
-			.and_then(|i| d.insights.get(i))
-			.filter(|i| i.kind == InsightKind::RustTargetSurgical)
-			.and_then(|i| i.node);
-		let Some(target) = target.filter(|n| !d.t.is_virtual_guest_node(*n) && !self.old_builds.contains_key(n)) else {
+		let wanted = |i: usize| {
+			let ins = d.insights.get(i).filter(|i| i.kind == InsightKind::RustTargetSurgical)?;
+			ins.node
+				.filter(|n| !d.t.is_virtual_guest_node(*n) && !self.old_builds.contains_key(n))
+		};
+		let target = match self.active_tab {
+			WorkspaceTab::Suggestions => self.selected_insight.into_iter().chain(0..d.insights.len()).find_map(wanted),
+			WorkspaceTab::Disk if self.disc.shows_growth() => {
+				let picked = self.disc.picked().map_or_default(|n| self.suggestions_for(&d, n));
+				picked.into_iter().find_map(wanted)
+			}
+			_ => None,
+		};
+		let Some(target) = target else {
 			return;
 		};
 		self.old_builds.insert(target, None);
@@ -2347,7 +2246,7 @@ impl State {
 			}
 			Id(0)
 		};
-		let (tab, category, sort, desc) = (self.active_tab, self.insights_tab, self.sort, self.desc);
+		let (tab, sort, desc) = (self.active_tab, self.sort, self.desc);
 		let place = nearest(self.root);
 		let selected = self.selected.and_then(moved);
 		let expanded: HashSet<Id> = self.expanded.iter().copied().filter_map(moved).collect();
@@ -2361,6 +2260,7 @@ impl State {
 			.and_then(|i| old.insights.get(i))
 			.and_then(|i| new.insights.iter().position(|o| o.rule_id == i.rule_id && o.path == i.path));
 		let growth = self.disc.shows_growth();
+		let offset = self.insights_offset;
 		let disc_root = nearest(self.disc.root());
 		let disc_picked = self.disc.picked().and_then(moved);
 		let mut basket = CleanupBasket::new();
@@ -2383,8 +2283,8 @@ impl State {
 		self.basket = basket;
 		self.insight_scope_choice = scopes;
 		self.active_tab = tab;
-		self.insights_tab = category;
-		self.selected_insight = insight.or_else(|| self.first_insight_in_category(&new, category));
+		self.selected_insight = insight;
+		self.insights_offset = offset;
 		(self.sort, self.desc) = (sort, desc);
 		self.expanded = expanded;
 		self.go(place, selected);
@@ -2456,148 +2356,18 @@ impl State {
 		};
 	}
 
-	fn bulk_select(&mut self, mode: usize) {
-		let Some(d) = self.data.clone() else {
-			return;
-		};
-		let active_cat = self.insights_tab;
-		let now = if d.t.scanned_at_unix_secs > 0 {
-			d.t.scanned_at_unix_secs
-		} else {
-			current_unix_secs()
-		};
-		let mut added_bytes = 0_u64;
-		for ins in &d.insights {
-			if insight_category_index(ins) != active_cat || ins.tier != TrustTier::DirectBasketSafe {
-				continue;
-			}
-			let Some(nid) = ins.node else {
-				continue;
-			};
-			// What is in the Basket already was chosen on purpose, maybe with a narrower scope.
-			if self.is_target_or_branch_checked(nid) || !self.can_check_node(&d, nid) {
-				continue;
-			}
-			if !d.t.is_virtual_guest_node(nid) && !Path::new(&d.path(nid)).exists() {
-				continue;
-			}
-			match mode {
-				// 1 = 30d+ idle caches only
-				1 => {
-					let mtime = d.t.mtime_unix_secs[nid.0 as usize];
-					if mtime <= 0 || now.saturating_sub(mtime) < 30 * 86_400 {
-						continue;
-					}
-					if let Ok(b) = self.stage_single_for_delete(&d, nid) {
-						added_bytes = added_bytes.saturating_add(b);
-					}
-				}
-				// 2 = incremental caches only across Rust `target/`
-				2 => {
-					if !Self::is_rust_surgical(&d, nid) {
-						continue;
-					}
-					let plan = analyze_rust_target_trim(&d.t, nid, now, 7);
-					if plan.incremental_nodes.is_empty() {
-						continue;
-					}
-					self.unstage_overlapping(&d, nid);
-					for sub in plan.incremental_nodes {
-						let _ = self.basket.stage(
-							&d.t,
-							StagedCandidate {
-								node: sub,
-								action: PlannedAction::MoveToTrash,
-								reclaimable_bytes: d.t.allocated_bytes[sub.0 as usize],
-								reason: plan.incremental_only_impact.to_owned(),
-								proposed_by_mcp: false,
-							},
-						);
-					}
-					added_bytes = added_bytes.saturating_add(plan.incremental_only_bytes);
-				}
-				// 0 = all safe items in the current category
-				_ => {
-					if let Ok(b) = self.stage_single_for_delete(&d, nid) {
-						added_bytes = added_bytes.saturating_add(b);
-					}
-				}
-			}
-		}
-		self.refresh_basket_visuals();
-		self.notice = if added_bytes > 0 {
-			i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))])
-		} else {
-			i18n::msg(Msg::NoticeNothingToAdd).into()
-		};
-	}
-
-	fn add_all_safe_to_basket(&mut self) {
-		let Some(d) = self.data.clone() else {
-			return;
-		};
-		let now = if d.t.scanned_at_unix_secs > 0 {
-			d.t.scanned_at_unix_secs
-		} else {
-			current_unix_secs()
-		};
-		let mut added_bytes = 0_u64;
-		for ins in &d.insights {
-			if ins.tier != TrustTier::DirectBasketSafe || ins.kind == InsightKind::SystemRecycleBin {
-				continue;
-			}
-			let Some(nid) = ins.node else {
-				continue;
-			};
-			// What is in the Basket already was chosen on purpose, maybe with a narrower scope.
-			if self.is_target_or_branch_checked(nid) || !self.can_check_node(&d, nid) {
-				continue;
-			}
-			if !d.t.is_virtual_guest_node(nid) && !Path::new(&d.path(nid)).exists() {
-				continue;
-			}
-			// For build caches in global 1-click sweep, keep active <7d projects warm by only auto-adding what idle builds do not need
-			if Self::is_rust_surgical(&d, nid) {
-				let plan = analyze_rust_target_trim(&d.t, nid, now, 7);
-				if plan.dormant_profiles_bytes == 0 {
-					continue;
-				}
-				if let Ok(b) = self.stage_single_for_delete(&d, nid) {
-					added_bytes = added_bytes.saturating_add(b);
-				}
-			} else if ins.kind == InsightKind::RegenerableBuildOrAppCache {
-				let mtime = d.t.mtime_unix_secs[nid.0 as usize];
-				if mtime > 0 && now.saturating_sub(mtime) < 7 * 86_400 {
-					continue;
-				}
-				if let Ok(b) = self.stage_single_for_delete(&d, nid) {
-					added_bytes = added_bytes.saturating_add(b);
-				}
-			} else if let Ok(b) = self.stage_single_for_delete(&d, nid) {
-				added_bytes = added_bytes.saturating_add(b);
-			}
-		}
-		self.refresh_basket_visuals();
-		self.notice = if added_bytes > 0 {
-			i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))])
-		} else {
-			i18n::msg(Msg::NoticeNothingToAdd).into()
-		};
-	}
-
 	fn act(&mut self, a: Action, bus: &EventLoopProxy<Answer>) {
 		use Action::{
-			AddAllSafeToBasket, AdoptMcp, ApplyInsightScope, AskCompactVhdx, AskEmptyRecycleBin, AskRelease, AskRelief, Back,
-			BulkSelectCategory, Cancel, ClearBasket, Close, CloseContextMenu, CloseOverlay, Compare, CompareRecord, ConfirmCompactVhdx,
-			ConfirmEmptyRecycleBin, ConfirmExecClean, ConfirmRelease, ConfirmRelief, Copy, CopyHiberfilOffCmd, CopyVhdxCompactCmd,
-			CopyWslInspectCmd, DirectDeleteSingle, DiscGrowth, DiscList, DiscOpen, DiscPick, DiscReview, DiscUp, DismissMcp, DismissReport,
-			DragSplit, EditArchiveDest, ExportMarkdown, ExportScript, Find, Fold, Go, HurryRefresh, InsightsTab, JumpToNode, Lang,
-			LaunchQuick, LaunchVolume, Load, Locate, Missing, Open, OpenHistoryDetailLog, OpenSteam, OpenWindowsStorageSettings,
-			PickInsightScope, Reset, RestoreHeld, RevealHeld, RevealNodeOs, RevealOs, Row, Save, Scan, SelectHistory, SelectInsight,
-			SetDeleteDefault, SetDeleteMethod, SetTheme, SetVisualTier, ShowBasket, ShowCustody, ShowDisk, ShowFresh, ShowHistory,
-			ShowInsights, ShowLocations, ShowSettings, Sort, StageArchive, StageArchiveInsight, StopRefresh, Submit, Tile, Toggle,
-			ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight, ToggleExcludeDotDirs, ToggleFastDriveScan, ToggleKeepRecords, Track,
-			Unpm, Unstage, Up, View,
+			AddAllSafeToBasket, AdoptMcp, AskCompactVhdx, AskEmptyRecycleBin, AskRelease, AskRelief, Back, Cancel, ClearBasket, Close,
+			CloseContextMenu, CloseOverlay, Compare, CompareRecord, ConfirmCompactVhdx, ConfirmEmptyRecycleBin, ConfirmExecClean,
+			ConfirmRelease, ConfirmRelief, Copy, CopyHiberfilOffCmd, CopyVhdxCompactCmd, CopyWslInspectCmd, DirectDeleteSingle, DiscGrowth,
+			DiscList, DiscOpen, DiscPick, DiscReview, DiscUp, DismissMcp, DismissReport, DragSplit, EditArchiveDest, ExportMarkdown,
+			ExportScript, Find, Fold, Go, HurryRefresh, JumpToNode, Lang, LaunchQuick, LaunchVolume, Load, Locate, Missing, Open,
+			OpenHistoryDetailLog, OpenSteam, OpenWindowsStorageSettings, PickInsightScope, Reset, RestoreHeld, RevealHeld, RevealNodeOs,
+			RevealOs, Row, Save, Scan, SelectHistory, SelectInsight, SetDeleteDefault, SetDeleteMethod, SetTheme, SetVisualTier,
+			ShowBasket, ShowCustody, ShowDisk, ShowFresh, ShowHistory, ShowInsights, ShowLocations, ShowSettings, Sort, StageArchive,
+			StageArchiveInsight, StopRefresh, Submit, Tile, Toggle, ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight,
+			ToggleExcludeDotDirs, ToggleFastDriveScan, ToggleKeepRecords, Track, Unpm, Unstage, Up, View,
 		};
 		self.notice.clear();
 		if self.job.is_some() && !matches!(a, Cancel | StopRefresh | SetTheme(_) | SetVisualTier(_) | Lang) {
@@ -2635,18 +2405,9 @@ impl State {
 				};
 			}
 			ShowInsights => {
-				let Some(d) = self.data.clone() else {
+				if self.data.is_none() {
 					self.notice = i18n::msg(Msg::NoticeNeedOpenFirst).into();
 					return;
-				};
-				if self.insights_tab >= CATEGORY_COUNT {
-					self.insights_tab = self.first_non_empty_category(&d).unwrap_or(0);
-				}
-				if self.insights_tab == 6 {
-					let _ = self.ensure_steam_games();
-				}
-				if self.selected_insight.is_none() {
-					self.selected_insight = self.first_insight_in_category(&d, self.insights_tab);
 				}
 				self.modal = ModalKind::None;
 				self.active_tab = WorkspaceTab::Suggestions;
@@ -2752,74 +2513,10 @@ impl State {
 					self.active_tab = WorkspaceTab::Disk;
 				}
 			}
-			InsightsTab(tab) => {
-				let t = tab.min(CATEGORY_COUNT - 1);
-				if t == 6 {
-					let _ = self.ensure_steam_games();
-				}
-				self.insights_tab = t;
-				self.insights_offset = 0;
-				self.insight_detail_scroll = 0;
-				self.selected_insight = self.data.as_ref().and_then(|d| self.first_insight_in_category(d, t));
-				self.modal = ModalKind::None;
-				self.active_tab = WorkspaceTab::Suggestions;
-			}
 			SelectInsight(ins_idx) => {
-				self.selected_insight = Some(ins_idx);
-				self.insight_detail_scroll = 0;
+				self.selected_insight = (self.selected_insight != Some(ins_idx)).then_some(ins_idx);
 			}
-			PickInsightScope(target, choice) => {
-				self.insight_scope_choice.insert(target, choice.min(3));
-			}
-			ApplyInsightScope(target) => {
-				if let Some(d) = self.data.clone() {
-					let now = if d.t.scanned_at_unix_secs > 0 {
-						d.t.scanned_at_unix_secs
-					} else {
-						current_unix_secs()
-					};
-					let plan = analyze_rust_target_trim(&d.t, target, now, 7);
-					let choice = self.rust_scope(target, &plan);
-					let old = match self.old_builds.get(&target) {
-						Some(Some(found)) if choice <= 1 => found.clone(),
-						_ => OldBuilds::default(),
-					};
-					let (nodes, bytes, reason) = match choice {
-						0 => (Vec::new(), 0, ""),
-						1 => (plan.incremental_nodes, plan.incremental_only_bytes, plan.incremental_only_impact),
-						2 => (plan.intermediate_nodes, plan.intermediate_bytes, plan.intermediate_impact),
-						_ => (plan.full_clean_nodes, plan.full_clean_bytes, plan.full_clean_impact),
-					};
-					let total_bytes = bytes.saturating_add(old.bytes());
-					self.unstage_overlapping(&d, target);
-					for (node, bytes, versions) in old.folders {
-						let _ = self.basket.stage(
-							&d.t,
-							StagedCandidate {
-								node,
-								action: PlannedAction::RemoveOldBuilds,
-								reclaimable_bytes: bytes,
-								reason: i18n::fmt(Msg::OldBuildsReasonFmt, &[("n", &disc::grouped(versions))]),
-								proposed_by_mcp: false,
-							},
-						);
-					}
-					for n in nodes {
-						let _ = self.basket.stage(
-							&d.t,
-							StagedCandidate {
-								node: n,
-								action: PlannedAction::MoveToTrash,
-								reclaimable_bytes: d.t.allocated_bytes[n.0 as usize],
-								reason: reason.to_owned(),
-								proposed_by_mcp: false,
-							},
-						);
-					}
-					self.refresh_basket_visuals();
-					self.notice = i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(total_bytes))]);
-				}
-			}
+			PickInsightScope(target, choice) => self.pick_scope(target, choice),
 			AddAllSafeToBasket => self.add_all_safe_to_basket(),
 			ToggleCheckInsight(ins_idx) => {
 				let Some(d) = self.data.clone() else {
@@ -3178,7 +2875,6 @@ impl State {
 					self.notice = i18n::msg(Msg::NoticeUnchecked).into();
 				}
 			}
-			BulkSelectCategory(mode) => self.bulk_select(mode),
 			ShowBasket => {
 				if self.data.is_none() {
 					self.notice = i18n::msg(Msg::NoticeNeedOpenFirst).into();

@@ -754,14 +754,19 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 				}
 				s.context_menu = None;
 
-				// Suggestions (all 7 categories), Basket (with ExecutionReport), History, Settings
-				for tab_idx in 0..CATEGORY_COUNT {
+				// The list of what can go: folded, at its end, and with every row unfolded once
+				for open in std::iter::once(None).chain((0..d.insights.len()).map(Some)) {
 					s.active_tab = WorkspaceTab::Suggestions;
-					s.insights_tab = tab_idx;
-					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
-					s.draw(&mut c, win_w, win_h, dpi);
-					assert_hits_valid(&s, win_w, win_h, dpi, &format!("Suggestions/c{tab_idx}/p{pref}"));
+					s.selected_insight = open;
+					for offset in [0, usize::MAX] {
+						s.insights_offset = offset;
+						let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+						s.draw(&mut c, win_w, win_h, dpi);
+						assert_hits_valid(&s, win_w, win_h, dpi, &format!("Tidy/{open:?}/{offset}/p{pref}"));
+					}
 				}
+				s.selected_insight = None;
+
 				for tab in [
 					WorkspaceTab::Disk,
 					WorkspaceTab::Basket,
@@ -1062,4 +1067,95 @@ fn history_shows_the_time_of_the_users_clock() {
 		.offset()
 		.local_minus_utc();
 	assert_eq!(local.and_utc().timestamp(), 1_798_273_080 + i64::from(offset));
+}
+
+/// A project built today, with 2 GiB of incremental caches and 3 GiB of dependencies, 1 GiB of them old versions.
+fn project_in_use() -> (State, Arc<Data>, Id, Id, Id) {
+	let now = current_unix_secs();
+	let mut t = ArenaTree::with_capacity(16);
+	t.root_path = "C:/workspace/in-use".into();
+	t.scanned_at_unix_secs = now;
+	let root = t.add_node(Id::NONE, "in-use", 0, 0, now, Flags::IS_DIR);
+	t.add_node(root, "Cargo.toml", 512, 4096, now, Flags::default());
+	let target = t.add_node(root, "target", 0, 0, now, Flags::IS_DIR);
+	let debug = t.add_node(target, "debug", 0, 0, now, Flags::IS_DIR);
+	t.add_node(debug, ".cargo-lock", 0, 0, now, Flags::default());
+	let inc = t.add_node(debug, "incremental", 0, 0, now, Flags::IS_DIR);
+	t.add_node(inc, "a.bin", 2 << 30, 2 << 30, now, Flags::default());
+	let build = t.add_node(debug, "build", 0, 0, now, Flags::IS_DIR);
+	t.add_node(build, "a.rlib", 3 << 30, 3 << 30, now, Flags::default());
+	t.rollup_subtree_sizes();
+	t.refine_semantic_categories(now, ColdDataPolicy::default());
+	let d = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d.clone())));
+	(s, d, target, inc, build)
+}
+
+#[test]
+fn a_project_in_use_offers_old_versions_once_they_are_known() {
+	let (mut s, d, target, inc, build) = project_in_use();
+	let plan = tidy::trim_plan(&d, target);
+	assert!(s.scope_is_pending(&d, &plan), "nothing is offered before the notes were read");
+
+	let found = OldBuilds {
+		folders: vec![(build, 1 << 30, 4)],
+	};
+	s.finish(Ok(Output::OldBuilds(d.clone(), target, found)));
+	assert!(!s.scope_is_pending(&d, &plan));
+	assert_eq!(s.rust_scope(&plan), 0);
+
+	let index = d.insights.iter().position(|i| i.node == Some(target)).unwrap();
+	let chosen = |s: &State| {
+		let mut items: Vec<_> = s.basket.items().iter().map(|i| (i.node, i.action.clone())).collect();
+		items.sort_by_key(|i| i.0.0);
+		(items, s.staged_total_bytes)
+	};
+	s.stage_rust(&d, target, 0).unwrap();
+	assert_eq!(chosen(&s), (vec![(build, PlannedAction::RemoveOldBuilds)], 1 << 30));
+
+	// What is in the Basket follows the level, and its amount is the one the row shows.
+	s.pick_scope(target, 1);
+	let both = vec![(inc, PlannedAction::MoveToTrash), (build, PlannedAction::RemoveOldBuilds)];
+	assert_eq!(chosen(&s), (both, 3 << 30));
+	assert_eq!(s.scope_pick(&d, &plan, 1).bytes(), 3 << 30);
+	s.pick_scope(target, 2);
+	assert_eq!(s.staged_total_bytes, 5 << 30);
+	assert!(s.basket.items().iter().all(|i| i.action == PlannedAction::MoveToTrash));
+
+	// Without anything in the Basket, picking a level only changes the offer.
+	s.basket = CleanupBasket::new();
+	s.refresh_basket_visuals();
+	s.pick_scope(target, 1);
+	assert_eq!(s.basket.items(), []);
+	assert_eq!(s.rust_scope(&plan), 1);
+
+	// `増えた所` leads to the same row.
+	assert_eq!(s.suggestions_for(&d, Id(0)), [index]);
+	assert_eq!(s.suggestions_for(&d, inc), [index]);
+	s.review_from_disc(inc);
+	assert_eq!((s.active_tab, s.selected_insight), (WorkspaceTab::Suggestions, Some(index)));
+}
+
+#[test]
+fn what_is_left_out_in_bulk_is_said() {
+	let base = std::env::temp_dir().join(format!("unstorage-in-use-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&base);
+	std::fs::create_dir_all(base.join("target/debug/incremental")).unwrap();
+	let (_, d, target, ..) = project_in_use();
+	let mut tree = (*d.t).clone();
+	tree.root_path = base.to_string_lossy().into_owned();
+	let d = Arc::new(Data::new(Arc::new(tree), None, &Meter::default()).unwrap());
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d.clone())));
+
+	s.add_all_safe_to_basket();
+	assert_eq!(s.basket.items(), []);
+	assert_eq!(s.notice, i18n::fmt(Msg::NoticeLeftInUseFmt, &[("n", "1")]));
+
+	// Known to have no old versions, the incremental caches are the gentlest level left.
+	s.finish(Ok(Output::OldBuilds(d, target, OldBuilds::default())));
+	s.add_all_safe_to_basket();
+	assert_eq!(s.staged_total_bytes, 2 << 30);
+	let _ = std::fs::remove_dir_all(&base);
 }

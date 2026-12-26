@@ -616,23 +616,35 @@ fn blend_layer(c: &mut Canvas<'_>, layer: &[[u8; 4]], side: usize, x0: isize, y0
 }
 
 const ROW_H: f32 = 40.;
+const GROWTH_ROW_H: f32 = 50.;
 const CARD_H: f32 = 150.;
 
 impl State {
-	/// Largest suggestion below `node` (or the one covering it).
-	fn suggestion_for(&self, d: &Data, node: Id) -> Option<usize> {
-		d.insights
-			.iter()
-			.enumerate()
-			.filter(|(_, ins)| {
-				ins.tier == TrustTier::DirectBasketSafe
-					&& ins.kind != InsightKind::SystemRecycleBin
+	/// What apps create again below `node`, or the folder of that kind around it. The largest first.
+	pub(super) fn suggestions_for(&self, d: &Data, node: Id) -> Vec<usize> {
+		let mut found: Vec<usize> = (0..d.insights.len())
+			.filter(|&i| {
+				let ins = &d.insights[i];
+				tidy::section_of(d, ins) == tidy::Section::Remake
 					&& ins
 						.node
-						.is_some_and(|n| !self.is_node_cleaned(n) && (d.t.is_ancestor(node, n, true) || d.t.is_ancestor(n, node, false)))
+						.is_some_and(|n| d.t.is_ancestor(node, n, true) || d.t.is_ancestor(n, node, false))
+					&& !self.insight_is_gone(d, ins)
 			})
-			.max_by_key(|(_, ins)| ins.reclaimable_bytes)
-			.map(|(i, _)| i)
+			.collect();
+		found.sort_by_key(|&i| std::cmp::Reverse(d.insights[i].reclaimable_bytes));
+		found
+	}
+
+	/// The one thing `増えた所` can offer for `node` on the spot: a `target/`, which is named next to its levels, or `node` itself.
+	fn growth_offer(&self, d: &Data, node: Id) -> Option<usize> {
+		let found = self.suggestions_for(d, node);
+		let &[only] = found.as_slice() else {
+			return None;
+		};
+		let ins = &d.insights[only];
+		let clear = self.rust_plan_of(d, ins).is_some() || ins.node == Some(node);
+		(clear && self.insight_can_be_checked(d, ins)).then_some(only)
 	}
 
 	/// Opens `② 減らす` at the largest suggestion inside `node`.
@@ -640,15 +652,9 @@ impl State {
 		let Some(d) = self.data.clone() else {
 			return;
 		};
-		let Some(index) = self.suggestion_for(&d, node) else {
-			return;
-		};
-		let category = insight_category_index(&d.insights[index]);
-		self.insights_tab = category;
-		self.selected_insight = Some(index);
-		self.insight_detail_scroll = 0;
-		self.insights_offset = d.insights[..index].iter().filter(|i| insight_category_index(i) == category).count();
-		self.active_tab = WorkspaceTab::Suggestions;
+		if let Some(&index) = self.suggestions_for(&d, node).first() {
+			self.open_tidy_at(&d, index);
+		}
 	}
 
 	pub(super) fn draw_disc_tab(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, p: Palette) {
@@ -794,7 +800,12 @@ impl State {
 		let net = d.delta(disc.root());
 		let msg = if net < 0 { Msg::GrowthSubLessFmt } else { Msg::GrowthSubMoreFmt };
 		let net = size(u64::try_from(net.unsigned_abs()).unwrap_or(u64::MAX));
-		let sub = i18n::fmt(msg, &[("age", &age), ("net", &net)]);
+		let mut sub = i18n::fmt(msg, &[("age", &age), ("net", &net)]);
+		let remake: i128 = disc.model.tidy.iter().map(|&n| d.delta(n).max(0)).sum();
+		if remake >= 1 << 20 {
+			let remake = size(u64::try_from(remake).unwrap_or(u64::MAX));
+			sub = i18n::fmt(Msg::GrowthRemakeFmt, &[("sub", &sub), ("size", &remake)]);
+		}
 		(title, sub)
 	}
 
@@ -912,7 +923,7 @@ impl State {
 			x += 150.;
 		}
 		if let Some(n) = picked {
-			self.draw_disc_card(c, area(r.x, r.bottom() - CARD_H, r.w, CARD_H), d, n, p);
+			self.draw_disc_card(c, area(r.x, r.bottom() - CARD_H, r.w, CARD_H), d, n, None, p);
 		}
 	}
 
@@ -921,13 +932,21 @@ impl State {
 		let picked = self.disc.picked;
 		let spots = self.disc.model.spots.clone().unwrap_or_default();
 		let widest = spots.first().map_or(1, |s| s.grown).max(1);
-		let fits = ((r.h - CARD_H - 52.) / ROW_H).floor().max(1.) as usize;
+		let offer = picked.and_then(|n| self.growth_offer(d, n));
+		let card_h = CARD_H + offer.map_or(0., |i| self.growth_offer_height(d, i));
+		// Where even one row would not fit above the levels, the card leads to `② 減らす` instead.
+		let (offer, card_h) = if r.h - card_h - 52. < GROWTH_ROW_H {
+			(None, CARD_H)
+		} else {
+			(offer, card_h)
+		};
+		let fits = ((r.h - card_h - 52.) / GROWTH_ROW_H).floor().max(1.) as usize;
 		// Keep the selected row visible while the arrow keys walk a long list.
 		let at = picked.and_then(|n| spots.iter().position(|s| s.node == n)).unwrap_or(0);
 		let start = (at + 1).saturating_sub(fits);
 		let name_w = (r.w * 0.46).min(330.);
 		for (i, spot) in spots.iter().skip(start).take(fits).enumerate() {
-			let row = area(r.x, r.y + i as f32 * ROW_H, r.w, ROW_H - 4.);
+			let row = area(r.x, r.y + i as f32 * GROWTH_ROW_H, r.w, GROWTH_ROW_H - 4.);
 			let action = Action::DiscPick(spot.node);
 			self.hits.push((row, action));
 			if picked == Some(spot.node) {
@@ -936,15 +955,17 @@ impl State {
 			} else if self.hover == Some(action) {
 				c.rect(row, 9., p.raised, 0.);
 			}
-			text(c, row.x + 14., row.y + 7., name_w - 14., 13.5, p.ink, spot_label(d, spot.node), 0.);
-			let track = area(row.x + name_w + 10., row.y + 14., (r.w - name_w - 128.).max(30.), 8.);
+			text(c, row.x + 14., row.y + 4., name_w - 14., 13.5, p.ink, spot_label(d, spot.node), 0.);
+			let (kind, ink) = self.growth_kind(d, spot.node, p);
+			text(c, row.x + 14., row.y + 25., name_w - 14., 11., ink, i18n::msg(kind), 0.);
+			let track = area(row.x + name_w + 10., row.y + 18., (r.w - name_w - 128.).max(30.), 8.);
 			c.rect(track, 4., p.bg, 0.);
 			let filled = (track.w * (spot.grown as f32 / widest as f32)).max(3.);
 			c.rect(area(track.x, track.y, filled, track.h), 4., p.rose, 0.);
 			text(
 				c,
 				row.right() - 108.,
-				row.y + 7.,
+				row.y + 11.,
 				96.,
 				13.,
 				p.ink,
@@ -953,14 +974,20 @@ impl State {
 			);
 		}
 		let shown = spots.len().min(fits);
-		let y = r.y + shown as f32 * ROW_H + 6.;
+		let y = r.y + shown as f32 * GROWTH_ROW_H + 6.;
+		let hidden = spots.len() - shown;
+		let right = if hidden > 0 { r.right() - 100. } else { r.right() };
+		if hidden > 0 {
+			let more = i18n::fmt(Msg::GrowthMoreFmt, &[("n", &hidden.to_string())]);
+			text(c, right + 4., y + 5., 88., 11.5, p.dim, more, 1.);
+		}
 		if !self.records.is_empty() && self.job.is_none() {
 			text(c, r.x + 14., y + 5., 92., 11.5, p.dim, i18n::msg(Msg::GrowthCompareWith), 0.);
 			let mut x = r.x + 108.;
 			let ages: Vec<(usize, i64)> = self.records.iter().map(|rec| rec.scanned_at).enumerate().collect();
 			for (i, at) in ages {
 				let label = i18n::fmt(Msg::GrowthAgoFmt, &[("age", &age_text(d.t.scanned_at_unix_secs - at))]);
-				if x + 92. > r.right() {
+				if x + 92. > right {
 					break;
 				}
 				draw_step_button(
@@ -976,12 +1003,30 @@ impl State {
 			}
 		}
 		if let Some(n) = picked.filter(|_| d.earlier.is_some()) {
-			self.draw_disc_card(c, area(r.x, r.bottom() - CARD_H, r.w, CARD_H), d, n, p);
+			self.draw_disc_card(c, area(r.x, r.bottom() - card_h, r.w, card_h), d, n, offer, p);
+		}
+	}
+
+	/// What a place that grew is, in the words `② 減らす` uses.
+	fn growth_kind(&self, d: &Data, node: Id, p: Palette) -> (Msg, u32) {
+		let found = self.suggestions_for(d, node);
+		let around = |&i: &usize| d.insights[i].node.is_some_and(|n| d.t.is_ancestor(n, node, true));
+		if found.iter().any(around) {
+			(Msg::GrowthCanRemake, p.mint)
+		} else if !found.is_empty() {
+			(Msg::GrowthHasRemake, p.mint)
+		} else if is_system(d, node) {
+			(Msg::DiscSystem, p.dim)
+		} else if d.t.node_name(node).to_ascii_lowercase().ends_with(".vhdx") {
+			(Msg::GrowthVhdx, p.dim)
+		} else {
+			(Msg::GrowthOwn, p.dim)
 		}
 	}
 
 	/// What is selected, what can be done about it, and one gold next step.
-	fn draw_disc_card(&mut self, c: &mut Canvas<'_>, card: Bounds, d: &Data, n: Id, p: Palette) {
+	/// `offer` is the suggestion that can be chosen without leaving the view.
+	fn draw_disc_card(&mut self, c: &mut Canvas<'_>, card: Bounds, d: &Data, n: Id, offer: Option<usize>, p: Palette) {
 		let bytes = d.t.allocated_bytes[n.0 as usize];
 		let tidy = tidy_bytes(d, &self.disc.model.tidy, n);
 		let growing = self.disc.model.spots.is_some();
@@ -1017,15 +1062,21 @@ impl State {
 			story,
 			0.,
 		);
+		if let Some(index) = offer {
+			self.draw_growth_offer(c, area(x, card.y + 92., tw, card.h - 150.), d, index, p);
+		}
 		if self.job.is_some() {
 			return;
 		}
 		let y = card.bottom() - 52.;
 		let can_open = d.dir(n) && !d.hidden[n.0 as usize] && d.t.children_of(n).next().is_some();
-		let review = tidy > 0 && self.suggestion_for(d, n).is_some();
+		let review = offer.is_none() && !self.suggestions_for(d, n).is_empty();
 		let mut at = x;
 		// Making room comes first; its card then holds the only gold step.
 		let calm = self.needs_room(d);
+		if let Some(index) = offer {
+			at += self.draw_growth_step(c, area(at, y, (tw * 0.40).clamp(180., 220.), 38.), d, index, !calm, p);
+		}
 		if review {
 			let bw = (tw * 0.46).clamp(190., 236.);
 			let r = area(at, y, bw, 38.);
@@ -1038,7 +1089,7 @@ impl State {
 		}
 		if can_open {
 			let area_open = area(at, y, 112., 38.);
-			if review || calm {
+			if review || offer.is_some() || calm {
 				draw_button(self, c, area_open, Action::DiscOpen(n), i18n::msg(Msg::DiscOpenBtn), false, p);
 			} else {
 				draw_mint_cta(self, c, area_open, Action::DiscOpen(n), i18n::msg(Msg::DiscOpenBtn), p);

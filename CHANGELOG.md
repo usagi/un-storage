@@ -2,6 +2,13 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [Unreleased]
+
+- **Tidy Up** is one list, largest first, instead of seven categories. A row shows one number: what goes into the Basket. Rust `target/` folders say what happens after each choice, and changing it updates the Basket at once.
+- **What Grew** leads straight to the cleanup: choose how far to clean where you noticed the growth, then check it in the Basket.
+- **Picking in bulk** takes only old versions from Rust projects in use, or their incremental caches if there are none, and says how many places were left out.
+- **Steam games** are listed only when they are in the place you scanned.
+
 ## [0.5.0] - 2026-12-26
 
 This version closes gaps where a cleanup could reach further than what you had checked.
