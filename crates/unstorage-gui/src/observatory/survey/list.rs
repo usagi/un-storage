@@ -499,6 +499,8 @@ impl State {
 			dim(Msg::InspWslGuestExplain)
 		} else if disc::is_system(d, n) {
 			dim(Msg::DiscSystem)
+		} else if d.removable(n) == 0 && bytes > 0 {
+			dim(Msg::TempInUse)
 		} else if d.t.evidence[i] == ClassificationEvidence::None {
 			dim(Msg::DiscNoTidy)
 		} else {

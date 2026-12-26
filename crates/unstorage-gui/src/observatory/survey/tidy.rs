@@ -230,7 +230,7 @@ impl State {
 	fn basket_bytes_of(&self, d: &Data, ins: &DiscoveryInsight) -> u64 {
 		Self::insight_effective_targets(d, ins).into_iter().fold(0, |sum: u64, n| {
 			let bytes = if self.is_node_staged(n) {
-				d.t.allocated_bytes[n.0 as usize]
+				d.removable(n)
 			} else {
 				self.basket_branch_bytes_for(n)
 			};
@@ -246,7 +246,7 @@ impl State {
 			return self.scope_pick(d, &plan, SCOPES - 1).bytes() == 0;
 		}
 		let targets = Self::insight_effective_targets(d, ins);
-		!targets.is_empty() && targets.iter().all(|&n| self.is_node_cleaned(n))
+		!targets.is_empty() && targets.iter().all(|&n| self.is_used_up(d, n))
 	}
 
 	fn insight_bytes(&self, ins: &DiscoveryInsight) -> u64 {
@@ -640,7 +640,14 @@ impl State {
 			let button = area(r.right() - 58., r.y + 3., 48., 24.);
 			draw_button(self, c, button, Action::RevealNodeOs(node), "↗", false, p);
 		}
-		let ink = if caps.is_cleaned { p.dim } else { p.ink };
+		let removable = d.removable(node);
+		let gone = caps.is_cleaned || self.is_used_up(d, node);
+		let ink = if gone || removable == 0 { p.dim } else { p.ink };
+		let amount = if removable == 0 {
+			i18n::msg(Msg::TempInUseShort).to_owned()
+		} else {
+			size(removable)
+		};
 		let amount_x = r.right() - 234.;
 		text(
 			c,
@@ -649,7 +656,7 @@ impl State {
 			98.,
 			12.,
 			if caps.is_staged { p.mint } else { ink },
-			size(d.t.allocated_bytes[node.0 as usize]),
+			amount,
 			1.,
 		);
 		let name = fit_path_middle(c, d.name(node), 12., (amount_x - r.x - 40.).max(40.));

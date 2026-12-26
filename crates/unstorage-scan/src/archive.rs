@@ -142,7 +142,7 @@ mod tests {
 
 	impl Folder {
 		fn new(tag: &str) -> Self {
-			let root = std::env::temp_dir().join(format!("unstorage-archive-{tag}-{}", std::process::id()));
+			let root = crate::test_dir().join(format!("unstorage-archive-{tag}-{}", std::process::id()));
 			let _ = fs::remove_dir_all(&root);
 			fs::create_dir_all(root.join("src").join("sub")).unwrap();
 			fs::write(root.join("src").join("a.txt"), "a").unwrap();

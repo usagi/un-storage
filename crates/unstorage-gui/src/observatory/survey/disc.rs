@@ -256,11 +256,11 @@ pub(super) fn tidy_nodes(d: &Data) -> Vec<Id> {
 
 pub(super) fn tidy_bytes(d: &Data, tidy: &[Id], node: Id) -> u64 {
 	if tidy.iter().any(|&t| d.t.is_ancestor(t, node, true)) {
-		return d.t.allocated_bytes[node.0 as usize];
+		return d.removable(node);
 	}
 	tidy.iter()
 		.filter(|&&t| d.t.is_ancestor(node, t, false))
-		.fold(0, |sum, t| sum.saturating_add(d.t.allocated_bytes[t.0 as usize]))
+		.fold(0, |sum, t| sum.saturating_add(d.removable(*t)))
 }
 
 impl Model {
@@ -1051,6 +1051,8 @@ impl State {
 			i18n::fmt(Msg::DiscTidyFmt, &[("size", &size(tidy)), ("pct", &share(tidy, bytes))])
 		} else if is_system(d, n) {
 			i18n::msg(Msg::DiscSystem).to_owned()
+		} else if d.removable(n) == 0 {
+			i18n::msg(Msg::TempInUse).to_owned()
 		} else {
 			i18n::msg(Msg::DiscNoTidy).to_owned()
 		};

@@ -1655,7 +1655,7 @@ mod tests {
 
 	#[test]
 	fn freedesktop_trash_spec_creates_trashinfo_handles_collisions_and_preserves_files() {
-		let base = std::env::temp_dir().join(format!("unstorage_trash_test_{}", std::process::id()));
+		let base = crate::test_dir().join(format!("unstorage_trash_test_{}", std::process::id()));
 		let _ = fs::remove_dir_all(&base);
 		let work = base.join("work");
 		let trash = base.join("Trash");
@@ -1682,7 +1682,7 @@ mod tests {
 
 	#[test]
 	fn preflight_detects_same_volume_archive_trap_and_toctou_modification() {
-		let base = std::env::temp_dir().join(format!("unstorage_preflight_test_{}", std::process::id()));
+		let base = crate::test_dir().join(format!("unstorage_preflight_test_{}", std::process::id()));
 		let _ = fs::remove_dir_all(&base);
 		let src_root = base.join("workspace");
 		let same_vol_archive = base.join("same_drive_archive");
@@ -1730,7 +1730,7 @@ mod tests {
 		assert!(delete_path_directly_guarded(Path::new(r"C:\Users\alice"), i64::MAX).is_err());
 		assert!(delete_path_directly_guarded(Path::new(r"C:\Program Files\App"), i64::MAX).is_err());
 
-		let base = std::env::temp_dir().join(format!("unstorage_direct_del_test_{}", std::process::id()));
+		let base = crate::test_dir().join(format!("unstorage_direct_del_test_{}", std::process::id()));
 		let _ = fs::remove_dir_all(&base);
 		let fake_temp = base.join("DXCache");
 		let build_target = base.join("proj").join("target");
@@ -1773,7 +1773,7 @@ mod tests {
 	#[test]
 	#[ignore = "moves a real folder into the Recycle Bin"]
 	fn recycle_bin_receives_the_whole_folder() {
-		let base = std::env::temp_dir().join(format!("unstorage_bin_test_{}", std::process::id()));
+		let base = crate::test_dir().join(format!("unstorage_bin_test_{}", std::process::id()));
 		let item = base.join("it's a 試験 $dir");
 		fs::create_dir_all(&item).unwrap();
 		fs::write(item.join("a.txt"), "12345").unwrap();
@@ -1807,7 +1807,7 @@ mod tests {
 
 	#[test]
 	fn plan_refuses_a_cargo_target_that_holds_other_files() {
-		let base = std::env::temp_dir().join(format!("unstorage_foreign_test_{}", std::process::id()));
+		let base = crate::test_dir().join(format!("unstorage_foreign_test_{}", std::process::id()));
 		let _ = fs::remove_dir_all(&base);
 		let target = base.join("app").join("target");
 		fs::create_dir_all(target.join("debug").join("deps")).unwrap();

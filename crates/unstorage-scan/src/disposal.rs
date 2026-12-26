@@ -8,13 +8,11 @@ use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use unstorage_core::CUSTODY_DIR_NAME;
+use unstorage_core::{CUSTODY_DIR_NAME, TEMP_IDLE_SECS, is_temp_shelf, temp_depth};
 
 use crate::archive::device;
 use crate::executor::is_symlink_or_reparse;
 use crate::old_builds::find_old_builds;
-
-const TEMP_MIN_IDLE_SECS: i64 = 7 * 86_400;
 
 /// Why an entry was left in place.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +52,17 @@ pub(crate) struct Disposal {
 	pub build_locks: Vec<File>,
 	/// The same for locks inside the item. A folder cannot be renamed while they are held.
 	pub inner_locks: Vec<File>,
+}
+
+impl Disposal {
+	/// The plan, or why nothing in it may go.
+	fn or_reason(self) -> Result<Self, String> {
+		if self.units.is_empty() {
+			let reason = self.kept.first();
+			return Err(reason.map_or_else(|| "整理できるものはありませんでした".to_owned(), ToString::to_string));
+		}
+		Ok(self)
+	}
 }
 
 /// Which part of an item goes.
@@ -98,51 +107,86 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 	if is_symlink_or_reparse(&meta) {
 		return Err(format!("refusing cleanup on symlink or junction `{}`", target.display()));
 	}
-	if part == Part::OldBuilds {
-		return plan_old_builds(target, scanned_at_unix_secs);
-	}
 	let name = target
 		.file_name()
 		.map_or_else(String::new, |n| n.to_string_lossy().to_ascii_lowercase());
-	let mut plan = Disposal::default();
-	if !(meta.is_dir() && is_shared_container(&name)) {
-		(plan.build_locks, plan.inner_locks) = hold_build_locks(target).map_err(|r| r.to_string())?;
-		plan.bytes = inspect(target, scanned_at_unix_secs, false).map_err(|r| r.to_string())?;
-		plan.units.push(target.to_path_buf());
-		return Ok(plan);
-	}
-
-	let idle_cutoff = if matches!(name.as_str(), "temp" | "tmp") {
-		current_unix_secs().saturating_sub(TEMP_MIN_IDLE_SECS).min(scanned_at_unix_secs)
+	// Other folders of that name follow the same rule, but nothing is known about what lies in them.
+	let in_temp = temp_depth(&target.to_string_lossy()).or_else(|| (meta.is_dir() && matches!(name.as_str(), "temp" | "tmp")).then_some(0));
+	let cutoff = if in_temp.is_some() {
+		current_unix_secs().saturating_sub(TEMP_IDLE_SECS).min(scanned_at_unix_secs)
 	} else {
 		scanned_at_unix_secs
 	};
+	if part == Part::OldBuilds {
+		return plan_old_builds(target, cutoff);
+	}
+	let mut plan = Disposal::default();
+	if let Some(depth) = in_temp {
+		take_idle(target, depth, cutoff, &mut plan);
+		return plan.or_reason();
+	}
+	if !(meta.is_dir() && is_shared_container(&name)) {
+		(plan.build_locks, plan.inner_locks) = hold_build_locks(target).map_err(|r| r.to_string())?;
+		plan.bytes = inspect(target, cutoff, false).map_err(|r| r.to_string())?;
+		plan.units.push(target.to_path_buf());
+		return Ok(plan);
+	}
 	let entries = fs::read_dir(target).map_err(|e| format!("cannot read `{}`: {e}", target.display()))?;
 	for entry in entries {
-		let Ok(entry) = entry else {
-			plan.kept.push(KeepReason::Unreadable(target.to_path_buf()));
-			continue;
-		};
-		let path = entry.path();
-		let checked = hold_build_locks(&path).and_then(|locks| Ok((locks, inspect(&path, idle_cutoff, false)?)));
-		match checked {
-			Ok(((around, inside), bytes)) => {
-				plan.build_locks.extend(around);
-				plan.inner_locks.extend(inside);
-				plan.bytes = plan.bytes.saturating_add(bytes);
-				plan.units.push(path);
+		match entry {
+			Ok(entry) => {
+				if let Err(reason) = take(&entry.path(), cutoff, &mut plan) {
+					plan.kept.push(reason);
+				}
 			}
-			Err(KeepReason::ChangedSinceScan(p)) if idle_cutoff < scanned_at_unix_secs => plan.kept.push(KeepReason::RecentlyUsed(p)),
-			Err(reason) => plan.kept.push(reason),
+			Err(_) => plan.kept.push(KeepReason::Unreadable(target.to_path_buf())),
 		}
 	}
-	if plan.units.is_empty() {
-		return Err(plan
-			.kept
-			.first()
-			.map_or_else(|| "整理できるものはありませんでした".to_owned(), ToString::to_string));
+	plan.or_reason()
+}
+
+/// Adds `path` as one unit if nothing speaks against it.
+fn take(path: &Path, cutoff_unix_secs: i64, plan: &mut Disposal) -> Result<(), KeepReason> {
+	let (around, inside) = hold_build_locks(path)?;
+	let bytes = inspect(path, cutoff_unix_secs, false)?;
+	plan.build_locks.extend(around);
+	plan.inner_locks.extend(inside);
+	plan.bytes = plan.bytes.saturating_add(bytes);
+	plan.units.push(path.to_path_buf());
+	Ok(())
+}
+
+/// Takes what lay untouched in a folder for temporary files. `depth` counts the levels below that folder, which stays.
+fn take_idle(path: &Path, depth: usize, cutoff_unix_secs: i64, plan: &mut Disposal) {
+	let reason = if depth == 0 {
+		KeepReason::Unreadable(path.to_path_buf())
+	} else {
+		match take(path, cutoff_unix_secs, plan) {
+			Ok(()) => return,
+			Err(KeepReason::ChangedSinceScan(p)) => KeepReason::RecentlyUsed(p),
+			Err(reason) => reason,
+		}
+	};
+	let is_folder = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_symlink_or_reparse(&m));
+	let entries: Option<Vec<fs::DirEntry>> = (is_folder && !matches!(reason, KeepReason::BuildRunning(_)))
+		.then(|| fs::read_dir(path).ok()?.collect::<Result<_, _>>().ok())
+		.flatten();
+	let named: Vec<(String, bool)> = entries
+		.iter()
+		.flatten()
+		.map(|e| {
+			let folder = e.metadata().is_ok_and(|m| m.is_dir() && !is_symlink_or_reparse(&m));
+			(e.file_name().to_string_lossy().into_owned(), folder)
+		})
+		.collect();
+	match entries {
+		Some(entries) if is_temp_shelf(depth, named.iter().map(|(name, folder)| (name.as_str(), *folder))) => {
+			for entry in entries {
+				take_idle(&entry.path(), depth + 1, cutoff_unix_secs, plan);
+			}
+		}
+		_ => plan.kept.push(reason),
 	}
-	Ok(plan)
 }
 
 /// Refuses `target` while Cargo builds in it or around it. Returns the locks around and inside it, now held by us.
@@ -278,9 +322,7 @@ fn remove_on(path: &Path, meta: &fs::Metadata, home: Option<u64>) -> (u64, usize
 fn is_shared_container(lowercase_name: &str) -> bool {
 	matches!(
 		lowercase_name,
-		"temp"
-			| "tmp"
-			| "dxcache"
+		"dxcache"
 			| "d3dscache"
 			| "glcache"
 			| "nv_cache"
@@ -393,7 +435,7 @@ mod tests {
 
 	impl Fixture {
 		fn new(tag: &str) -> Self {
-			let base = std::env::temp_dir().join(format!("unstorage_disposal_{tag}_{}", std::process::id()));
+			let base = crate::test_dir().join(format!("unstorage_disposal_{tag}_{}", std::process::id()));
 			let _ = fs::remove_dir_all(&base);
 			fs::create_dir_all(&base).unwrap();
 			Self(base)
@@ -460,6 +502,41 @@ mod tests {
 		fs::write(temp.join("running-app").join("state"), "live").unwrap();
 		assert!(plan_disposal(&temp, current_unix_secs() + 5, Part::Whole).is_err());
 		assert!(temp.join("running-app").join("state").exists());
+	}
+
+	#[test]
+	fn whatever_is_picked_inside_temp_follows_the_same_rule() {
+		let fx = Fixture::new("temp-parts");
+		let temp = fx.0.join("AppData").join("Local").join("Temp");
+		let sessions = temp.join("tool").join("sessions");
+		for name in ["live", "done"] {
+			fs::create_dir_all(sessions.join(name).join("work")).unwrap();
+			fs::write(sessions.join(name).join("notes.txt"), name).unwrap();
+			fs::write(sessions.join(name).join("work").join("a.bin"), "12345").unwrap();
+		}
+		// All of it is new, so nothing goes, whichever level was picked.
+		let later = current_unix_secs() + 5;
+		for picked in [
+			&temp,
+			&temp.join("tool"),
+			&sessions,
+			&sessions.join("done"),
+			&sessions.join("done").join("work"),
+		] {
+			let refused = plan_disposal(picked, later, Part::Whole).unwrap_err();
+			assert!(refused.contains("7日以内"), "{refused}");
+		}
+
+		// Seen from a later day, only `live` was used since.
+		let used = SystemTime::now() + std::time::Duration::from_secs(3600);
+		let file = File::options().write(true).open(sessions.join("live").join("notes.txt")).unwrap();
+		file.set_modified(used).unwrap();
+		for (picked, depth) in [(&temp, 0), (&temp.join("tool"), 1), (&sessions, 2)] {
+			let mut plan = Disposal::default();
+			take_idle(picked, depth, later, &mut plan);
+			assert_eq!(plan.units, [sessions.join("done")]);
+			assert!(matches!(&plan.kept[..], [KeepReason::RecentlyUsed(_)]));
+		}
 	}
 
 	#[cfg(windows)]

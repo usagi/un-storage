@@ -6,6 +6,7 @@ All notable changes to **U.N. Storage** are documented in this file.
 
 - **The list** is one table that opens in place, with what can be tidied up, the size, and the change since an earlier record in each row. The separate tree, map and view modes are gone.
 - **Largest Files** lists up to 1,000 of the largest files, wherever they are.
+- **Temporary files** used in the last seven days stay, whichever folder inside `Temp` you pick. Before, the rule held only for `Temp` as a whole. The sizes shown are now what can really go.
 - **Tidy Up** is one list, largest first, instead of seven categories. A row shows one number: what goes into the Basket. Rust `target/` folders say what happens after each choice, and changing it updates the Basket at once.
 - **What Grew** leads straight to the cleanup: choose how far to clean where you noticed the growth, then check it in the Basket.
 - **Picking in bulk** takes only old versions from Rust projects in use, or their incremental caches if there are none, and says how many places were left out.

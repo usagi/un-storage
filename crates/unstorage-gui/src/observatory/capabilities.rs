@@ -46,7 +46,7 @@ pub(super) fn evaluate_node_capabilities(s: &State, d: &Data, id: Id) -> NodeCap
 		s.basket_branch_bytes_for(id)
 	};
 	let is_partial = !is_staged && branch_b > 0;
-	let bytes = d.t.allocated_bytes[idx];
+	let bytes = if s.is_used_up(d, id) { 0 } else { d.removable(id) };
 	let is_protected = id == Id(0) || (!is_vhdx_slack && !is_recycle && State::is_protected_ui_container(d, id));
 
 	let can_empty_recycle_bin = !executing && is_recycle && !is_cleaned && bytes > 0;
@@ -64,7 +64,8 @@ pub(super) fn evaluate_node_capabilities(s: &State, d: &Data, id: Id) -> NodeCap
 	let can_stage_delete =
 		!executing && !is_cleaned && id != Id(0) && !is_recycle && bytes > 0 && (can_compact_vhdx_now || (!is_protected && wsl_deletable));
 
-	let can_stage_archive = can_stage_delete && !is_vhdx_slack;
+	// Moving takes the whole item; temporary files still in use must not go along.
+	let can_stage_archive = can_stage_delete && !is_vhdx_slack && bytes == d.t.allocated_bytes[idx];
 	let can_pick_rust_scope = !executing && !is_cleaned && !is_protected && wsl_deletable && State::is_rust_surgical(d, id);
 	let can_open_in_os = !is_vhdx_slack && !is_wsl_guest;
 	let can_copy_wsl_cmd = is_wsl_guest;

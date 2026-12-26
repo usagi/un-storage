@@ -46,7 +46,7 @@ use std::{
 use unstorage_core::{
 	ArenaTree, ClassificationEvidence, CleanupBasket, DiscoveryInsight, ExportFilter, FreeSpace, Horizon, InsightKind, NodeFlags as Flags,
 	NodeId as Id, PlannedAction, ReclaimCategory, StagedCandidate, TrustTier, analyze_cargo_output, export_markdown_report, forecast,
-	format_bytes as size, split_virtual_guest_path,
+	format_bytes as size, idle_temp_parts, split_virtual_guest_path,
 };
 use unstorage_scan::{
 	CustodyEntry, CustodyStore, ExecutionMode, FileTableUse, ItemOutcome, PreflightOptions, ReleaseReport, ScanOptions, ScanProgress,
@@ -812,6 +812,13 @@ impl State {
 		self.is_node_staged(id) || self.basket_branch_bytes.get(&id).copied().unwrap_or(0) > 0
 	}
 
+	/// Whether everything a cleanup can take from `id` is gone already.
+	pub(super) fn is_used_up(&self, d: &Data, id: Id) -> bool {
+		self.is_node_cleaned(id)
+			|| !self.cleaned_nodes.is_empty()
+				&& idle_temp_parts(&d.t, id).is_some_and(|parts| !parts.is_empty() && parts.iter().all(|&n| self.is_node_cleaned(n)))
+	}
+
 	pub(super) fn is_node_cleaned(&self, mut id: Id) -> bool {
 		if self.cleaned_nodes.is_empty() {
 			return false;
@@ -980,7 +987,21 @@ impl State {
 		} else {
 			Vec::new()
 		};
-		list.sort_by_key(|&n| std::cmp::Reverse(d.t.allocated_bytes[n.0 as usize]));
+		let size = |n: Id| d.t.allocated_bytes[n.0 as usize];
+		if let Some(parts) = ins.node.and_then(|n| idle_temp_parts(&d.t, n)) {
+			// What can go comes first, however large the rest is.
+			let mut idle: HashMap<Id, u64> = HashMap::new();
+			for part in parts {
+				let mut at = part;
+				while Some(d.t.parent[at.0 as usize]) != ins.node && d.t.parent[at.0 as usize].is_some() {
+					at = d.t.parent[at.0 as usize];
+				}
+				*idle.entry(at).or_default() += size(part);
+			}
+			list.sort_by_key(|&n| std::cmp::Reverse((idle.get(&n).copied().unwrap_or(0), size(n))));
+		} else {
+			list.sort_by_key(|&n| std::cmp::Reverse(size(n)));
+		}
 		list.truncate(64);
 		list
 	}
@@ -1036,8 +1057,7 @@ impl State {
 			return self.stage_rust(d, id, scope);
 		}
 
-		let idx = id.0 as usize;
-		let bytes = d.t.allocated_bytes[idx];
+		let bytes = d.removable(id);
 		let reason = Self::describe_node_reason(d, id);
 		self.unstage_overlapping(d, id);
 		self.basket
@@ -1426,6 +1446,9 @@ impl State {
 						for found in self.old_builds.values_mut().flatten() {
 							found.folders.retain(|f| f.0 != n);
 						}
+					} else if let Some(parts) = self.data.as_ref().and_then(|d| idle_temp_parts(&d.t, n)) {
+						// What was in use is still there.
+						self.cleaned_nodes.extend(parts);
 					} else {
 						self.cleaned_nodes.insert(n);
 					}
@@ -2368,7 +2391,7 @@ impl State {
 							StagedCandidate {
 								node: n,
 								action: PlannedAction::MoveToTrash,
-								reclaimable_bytes: d.t.allocated_bytes[n.0 as usize],
+								reclaimable_bytes: d.removable(n),
 								reason: ins.factual_title.clone(),
 								proposed_by_mcp: false,
 							},

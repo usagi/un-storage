@@ -472,6 +472,11 @@ impl Data {
 		i128::from(self.now(id)) - i128::from(self.before.get(i).copied().unwrap_or(0))
 	}
 
+	/// How much of `id` a cleanup can take. Less than its size where temporary files are still in use.
+	pub fn removable(&self, id: Id) -> u64 {
+		unstorage_core::removable_bytes(&self.t, id)
+	}
+
 	pub fn dir(&self, id: Id) -> bool {
 		!self.hidden[id.0 as usize] && self.t.flags[id.0 as usize].contains(Flags::IS_DIR)
 	}

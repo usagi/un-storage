@@ -861,6 +861,17 @@ fn extract_file_metrics(meta: &Metadata) -> (u64, u64, NodeFlags) {
 	(logical, allocated, NodeFlags::default())
 }
 
+/// Where tests put files. The folder for temporary files has rules of its own.
+#[cfg(test)]
+pub(crate) fn test_dir() -> std::path::PathBuf {
+	std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+		.ancestors()
+		.nth(2)
+		.expect("workspace")
+		.join("target")
+		.join("test-files")
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

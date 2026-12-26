@@ -36,6 +36,15 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 ## Detailed Guide
 
 <details>
+<summary>Temporary Files: Only What Nobody Used for Seven Days</summary>
+
+`Temp` also holds what running apps are working on. So whatever you pick inside it, anything used in the last seven days stays. The size shown is only what can really go. Items marked **Used lately** cannot be picked. The row appears only when at least 16 MiB can go.
+
+A folder that holds nothing but folders is judged one by one, down to three levels below `Temp`. A folder with files in it stays whole if anything in it was used lately.
+
+</details>
+
+<details>
 <summary>The List (Folders and Largest Files)</summary>
 
 Press **As a List** on the Disk screen to see the same place as a table.

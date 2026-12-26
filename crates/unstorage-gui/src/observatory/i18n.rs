@@ -388,6 +388,8 @@ messages! {
 	DiscKeyUsed => ("disc.key_used", "Used", "使っている量"),
 	DiscKeyTidy => ("disc.key_tidy", "Can be tidied up", "うち、片付けられる物"),
 	DiscTidyFmt => ("disc.tidy", "%{size} of it can be tidied up (%{pct}).", "このうち %{size}（%{pct}）は、片付けられます。"),
+	TempInUse => ("temp.in_use", "Used in the last 7 days, so it stays.", "7日以内に使われているため、片付けません。"),
+	TempInUseShort => ("temp.in_use_short", "Used lately", "最近使用"),
 	DiscNoTidy => ("disc.no_tidy", "Nothing here is known to be safe to tidy up.", "片付けてよいと確かめられる物は、ここにはありません。"),
 	DiscSystem => ("disc.system", "Needed by Windows or installed apps.", "Windows やアプリが使っている場所です。"),
 	DiscReviewBtn => ("disc.review", "Review What Can Go", "片付けられる物を見る"),

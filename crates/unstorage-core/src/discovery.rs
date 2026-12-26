@@ -16,7 +16,11 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::cargo_output::analyze_cargo_output;
+use crate::temp::{idle_temp_parts, removable_bytes};
 use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId, ReclaimCategory, format_bytes};
+
+/// Below this, idle temporary files are not worth a row.
+const MIN_IDLE_TEMP_BYTES: u64 = 16 << 20;
 
 /// Explicit trust boundary separating auto-safe caches from human review trays and external tool handoffs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -292,6 +296,14 @@ pub fn discover_insights(tree: &ArenaTree, options: DiscoveryOptions) -> Vec<Dis
 
 	let mut out = Vec::new();
 	walk_discovery(tree, root, false, false, opts, &mut out);
+	// Temporary files count only as far as nobody uses them.
+	out.retain_mut(|insight| {
+		let Some(node) = insight.node.filter(|&n| idle_temp_parts(tree, n).is_some()) else {
+			return true;
+		};
+		insight.reclaimable_bytes = insight.reclaimable_bytes.min(removable_bytes(tree, node));
+		insight.reclaimable_bytes >= MIN_IDLE_TEMP_BYTES
+	});
 
 	out.sort_by(|a, b| {
 		b.allocated_bytes
@@ -1498,7 +1510,15 @@ mod tests {
 		let appdata = tree.add_node(dev, "AppData", 0, 0, now, NodeFlags::IS_DIR);
 		let local = tree.add_node(appdata, "Local", 0, 0, now, NodeFlags::IS_DIR);
 		let temp = tree.add_node(local, "Temp", 0, 0, now, NodeFlags::IS_DIR);
-		tree.add_node(temp, "scratch.tmp", 2_000_000_000, 2_000_004_096, now, NodeFlags::default());
+		tree.add_node(
+			temp,
+			"scratch.tmp",
+			2_000_000_000,
+			2_000_004_096,
+			now - 30 * 86_400,
+			NodeFlags::default(),
+		);
+		tree.add_node(temp, "open.tmp", 9_000_000_000, 9_000_000_000, now, NodeFlags::default());
 		let nv_local = tree.add_node(local, "NVIDIA", 0, 0, now, NodeFlags::IS_DIR);
 		let dxcache = tree.add_node(nv_local, "DXCache", 0, 0, now, NodeFlags::IS_DIR);
 		tree.add_node(dxcache, "shader.nvph", 8_000_000_000, 8_000_004_096, now, NodeFlags::default());
@@ -1542,6 +1562,8 @@ mod tests {
 				"missing expected insight rule `{expected_rule}`"
 			);
 		}
+		let idle = insights.iter().find(|i| i.rule_id == "system.user_temp").unwrap();
+		assert_eq!(idle.reclaimable_bytes, 2_000_004_096);
 	}
 
 	#[test]

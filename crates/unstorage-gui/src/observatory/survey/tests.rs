@@ -53,6 +53,16 @@ fn build_sample_state() -> (State, Id, Id, Id, Id, Id, Id, Id) {
 	(s, bin, git_obj, target, inc, slack, devuser, wsl_work)
 }
 
+/// The folder for temporary files has rules of its own.
+fn test_dir() -> PathBuf {
+	Path::new(env!("CARGO_MANIFEST_DIR"))
+		.ancestors()
+		.nth(2)
+		.unwrap()
+		.join("target")
+		.join("test-files")
+}
+
 fn with_large_caches(d: &Data, nodes: &[Id]) -> Arc<Data> {
 	let mut tree = (*d.t).clone();
 	for n in nodes {
@@ -135,7 +145,7 @@ fn suggestion_by_user(d: &Data, node: Id) -> StagedCandidate {
 
 #[test]
 fn free_space_is_remembered_and_forecast_only_when_records_are_kept() {
-	let dir = std::env::temp_dir().join(format!("unstorage-horizon-{}", std::process::id()));
+	let dir = test_dir().join(format!("unstorage-horizon-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&dir);
 	let log = SpaceLog::at(dir.join("free-space.tsv"));
 	let (mut s, ..) = build_sample_state();
@@ -215,7 +225,7 @@ fn the_named_cause_is_the_part_that_stands_out() {
 
 #[test]
 fn a_thinned_out_record_is_replaced_by_its_neighbor() {
-	let dir = std::env::temp_dir().join(format!("unstorage-living-{}", std::process::id()));
+	let dir = test_dir().join(format!("unstorage-living-{}", std::process::id()));
 	std::fs::create_dir_all(&dir).unwrap();
 	let records = [300, 200, 100]
 		.map(|at| Record {
@@ -304,7 +314,7 @@ fn capability_matrix_enforces_safety_and_execution_lockout() {
 
 #[test]
 fn persistence_round_trip_and_unknown_keys() {
-	let tmp_dir = std::env::temp_dir().join(format!("unstorage-persist-test-{}", std::process::id()));
+	let tmp_dir = test_dir().join(format!("unstorage-persist-test-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp_dir);
 	std::fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -440,7 +450,7 @@ fn suggestion(d: &Data, node: Id) -> StagedCandidate {
 #[test]
 fn suggestion_files_cannot_bring_in_unproven_items() {
 	let (mut s, _bin, _git_obj, target, ..) = build_sample_state();
-	let file = std::env::temp_dir().join(format!("unstorage-proposals-{}.json", std::process::id()));
+	let file = test_dir().join(format!("unstorage-proposals-{}.json", std::process::id()));
 	let entry = |path: &str| serde_json::json!({ "path": path, "action": "move_to_trash", "reason": "only a cache" });
 	let list = [
 		"C:/workspace/project",
@@ -676,7 +686,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 		first_error: Some("Permission denied".into()),
 	});
 
-	let held_dir = std::env::temp_dir().join(format!("unstorage-custody-ui-{}", std::process::id()));
+	let held_dir = test_dir().join(format!("unstorage-custody-ui-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&held_dir);
 	let store = CustodyStore::at(held_dir.join("home"));
 	for name in ["first", "second"] {
@@ -987,7 +997,7 @@ fn disappearing_items_and_search() {
 
 #[test]
 fn a_run_that_was_cut_off_shows_up_in_the_history() {
-	let dir = std::env::temp_dir().join(format!("unstorage-cut-off-{}", std::process::id()));
+	let dir = test_dir().join(format!("unstorage-cut-off-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&dir);
 	let item = |status: &str, action: &str, path: &str, bytes| ExecutedItemLog {
 		status: status.to_owned(),
@@ -1024,7 +1034,7 @@ fn a_run_that_was_cut_off_shows_up_in_the_history() {
 
 #[test]
 fn adding_in_bulk_leaves_a_narrower_choice_alone() {
-	let base = std::env::temp_dir().join(format!("unstorage-bulk-{}", std::process::id()));
+	let base = test_dir().join(format!("unstorage-bulk-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&base);
 	std::fs::create_dir_all(base.join("target/debug/incremental")).unwrap();
 	std::fs::create_dir_all(base.join("target/debug/deps")).unwrap();
@@ -1168,7 +1178,7 @@ fn a_project_in_use_offers_old_versions_once_they_are_known() {
 
 #[test]
 fn what_is_left_out_in_bulk_is_said() {
-	let base = std::env::temp_dir().join(format!("unstorage-in-use-{}", std::process::id()));
+	let base = test_dir().join(format!("unstorage-in-use-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&base);
 	std::fs::create_dir_all(base.join("target/debug/incremental")).unwrap();
 	let (_, d, target, ..) = project_in_use();
@@ -1209,4 +1219,44 @@ fn a_virtual_disk_is_shrunk_rather_than_picked_with_one_key() {
 	let mut s = State::default();
 	s.finish(Ok(Output::Tree(d.clone())));
 	assert!(!s.may_check(&d, file));
+}
+
+#[test]
+fn temporary_files_in_use_can_be_seen_but_not_picked() {
+	const GIB: u64 = 1 << 30;
+	let now = 1_800_000_000;
+	let old = now - 30 * 86_400;
+	let mut t = ArenaTree::with_capacity(16);
+	t.root_path = "C:/Users/workspace_user".into();
+	t.scanned_at_unix_secs = now;
+	let root = t.add_node(Id::NONE, "workspace_user", 0, 0, old, Flags::IS_DIR);
+	let app_data = t.add_node(root, "AppData", 0, 0, old, Flags::IS_DIR);
+	let local = t.add_node(app_data, "Local", 0, 0, old, Flags::IS_DIR);
+	let temp = t.add_node(local, "Temp", 0, 0, old, Flags::IS_DIR);
+	let tool = t.add_node(temp, "tool", 0, 0, old, Flags::IS_DIR);
+	let live = t.add_node(tool, "live", 0, 0, old, Flags::IS_DIR);
+	t.add_node(live, "a.bin", 30 * GIB, 30 * GIB, now - 60, Flags::default());
+	let done = t.add_node(tool, "done", 0, 0, old, Flags::IS_DIR);
+	t.add_node(done, "b.bin", GIB, GIB, old, Flags::default());
+	let busy = t.add_node(temp, "busy.tmp", 9 * GIB, 9 * GIB, now - 60, Flags::default());
+	let idle = t.add_node(temp, "idle.tmp", 2 * GIB, 2 * GIB, old, Flags::default());
+	t.rollup_subtree_sizes();
+	t.refine_semantic_categories(now, ColdDataPolicy::default());
+	let d = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d.clone())));
+
+	let ins = d.insights.iter().find(|i| i.node == Some(temp)).unwrap();
+	assert_eq!((ins.allocated_bytes, ins.reclaimable_bytes), (42 * GIB, 3 * GIB));
+	assert_eq!(State::insight_inline_children(&d, ins), [idle, tool, busy]);
+	assert!(!s.may_check(&d, live) && !s.may_check(&d, busy));
+	let moves = |s: &State, n| s.capabilities(&d, n).can_stage_archive;
+	assert!(!moves(&s, tool) && moves(&s, done));
+	assert_eq!(s.stage_single_for_delete(&d, tool), Ok(GIB));
+	assert_eq!(s.staged_total_bytes, GIB);
+	assert!(s.stage_single_for_delete(&d, live).is_err());
+
+	// After the cleanup the rest is still there, and nothing more can go.
+	s.cleaned_nodes.extend(idle_temp_parts(&d.t, tool).unwrap());
+	assert!(s.is_used_up(&d, tool) && !s.is_node_cleaned(live) && !s.is_used_up(&d, temp));
 }

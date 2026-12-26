@@ -151,7 +151,7 @@ pub(crate) mod tests {
 
 	impl Profile {
 		pub(crate) fn new(tag: &str) -> Self {
-			let root = std::env::temp_dir().join(format!("unstorage-old-builds-{tag}-{}", std::process::id()));
+			let root = crate::test_dir().join(format!("unstorage-old-builds-{tag}-{}", std::process::id()));
 			let _ = fs::remove_dir_all(&root);
 			fs::create_dir_all(root.join("target/debug/build")).unwrap();
 			fs::write(root.join("target/debug/.cargo-lock"), "").unwrap();

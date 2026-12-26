@@ -479,7 +479,7 @@ mod tests {
 
 	impl Fixture {
 		fn new(tag: &str) -> Self {
-			let base = std::env::temp_dir().join(format!("unstorage_custody_{tag}_{}", std::process::id()));
+			let base = crate::test_dir().join(format!("unstorage_custody_{tag}_{}", std::process::id()));
 			let _ = fs::remove_dir_all(&base);
 			fs::create_dir_all(base.join("work").join("cache").join("deep")).unwrap();
 			fs::write(base.join("work").join("cache").join("deep").join("a.bin"), "12345").unwrap();

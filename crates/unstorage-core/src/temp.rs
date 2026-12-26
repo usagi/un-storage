@@ -1,0 +1,176 @@
+//! What may go from a folder for temporary files: only what nobody has used for a week.
+//!
+//! The rule holds for the folder itself and for everything picked inside it, however deep.
+
+use std::sync::OnceLock;
+
+use crate::{ArenaTree, NodeFlags, NodeId};
+
+/// How long something in a folder for temporary files has to lie untouched.
+pub const TEMP_IDLE_SECS: i64 = 7 * 86_400;
+
+/// How far below the folder a part may be judged on its own. Below that, apps would lose pieces of what they use.
+pub const TEMP_PART_LEVELS: usize = 3;
+
+fn parts(path: &str) -> Vec<&str> {
+	path.split(['/', '\\']).filter(|p| !p.is_empty()).collect()
+}
+
+fn configured_temp() -> &'static [String] {
+	static TEMP: OnceLock<Vec<String>> = OnceLock::new();
+	TEMP.get_or_init(|| {
+		let path = std::env::temp_dir();
+		parts(&path.to_string_lossy()).into_iter().map(str::to_owned).collect()
+	})
+}
+
+/// Levels between `path` and the system's folder for temporary files it lies in; 0 for that folder itself.
+#[must_use]
+pub fn temp_depth(path: &str) -> Option<usize> {
+	let same = |a: &str, b: &str| {
+		if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+	};
+	let all = parts(path);
+	let unix = path.starts_with('/');
+	let configured = configured_temp();
+	(1..=all.len())
+		.find(|&n| match all[..n] {
+			[.., a, b, c] if a.eq_ignore_ascii_case("AppData") && b.eq_ignore_ascii_case("Local") => c.eq_ignore_ascii_case("Temp"),
+			[drive, a, b] if drive.ends_with(':') => a.eq_ignore_ascii_case("Windows") && b.eq_ignore_ascii_case("Temp"),
+			["tmp"] | ["var", "tmp"] => unix,
+			_ => false,
+		} || (!configured.is_empty() && n == configured.len() && all[..n].iter().zip(configured).all(|(a, b)| same(a, b))))
+		.map(|n| all.len() - n)
+}
+
+/// Whether the folder at `depth` is only a shelf for others, so that each of them can be judged on its own.
+///
+/// `children` gives the name of each entry and whether it is a real folder.
+pub fn is_temp_shelf<'a>(depth: usize, children: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
+	depth == 0
+		|| depth < TEMP_PART_LEVELS
+			&& children
+				.into_iter()
+				.all(|(name, folder)| folder && ![".git", ".svn", ".hg"].iter().any(|v| name.eq_ignore_ascii_case(v)))
+}
+
+/// The parts of `node` that were untouched for a week when the scan ran. `None` when `node` holds no temporary files.
+///
+/// The cleanup itself looks at the disk again and may leave more in place.
+#[must_use]
+pub fn idle_temp_parts(tree: &ArenaTree, node: NodeId) -> Option<Vec<NodeId>> {
+	if tree.scanned_at_unix_secs <= 0 || tree.is_virtual_guest_node(node) {
+		return None;
+	}
+	let depth = temp_depth(&tree.node_path(node))?;
+	let cutoff = tree.scanned_at_unix_secs - TEMP_IDLE_SECS;
+	let mut found = Vec::new();
+	let mut open = vec![(node, depth)];
+	while let Some((node, depth)) = open.pop() {
+		let touched = tree.mtime_unix_secs[node.0 as usize];
+		if depth > 0 && touched > 0 && touched <= cutoff {
+			found.push(node);
+			continue;
+		}
+		let is_folder = |n: NodeId| {
+			let flags = tree.flags[n.0 as usize];
+			flags.contains(NodeFlags::IS_DIR) && !flags.contains(NodeFlags::IS_SYMLINK_OR_JUNCTION)
+		};
+		if is_folder(node) && is_temp_shelf(depth, tree.children_of(node).map(|c| (tree.node_name(c), is_folder(c)))) {
+			open.extend(tree.children_of(node).map(|c| (c, depth + 1)));
+		}
+	}
+	Some(found)
+}
+
+/// How much of `node` a cleanup can take: all of it, or its idle parts when it holds temporary files.
+#[must_use]
+pub fn removable_bytes(tree: &ArenaTree, node: NodeId) -> u64 {
+	let size = |n: NodeId| tree.allocated_bytes[n.0 as usize];
+	idle_temp_parts(tree, node).map_or_else(
+		|| size(node),
+		|parts| parts.into_iter().fold(0, |sum, n| sum.saturating_add(size(n))),
+	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{CleanupBasket, PlannedAction, StagedCandidate};
+
+	const NOW: i64 = 1_800_000_000;
+	const OLD: i64 = NOW - 30 * 86_400;
+
+	#[test]
+	fn only_the_systems_own_folders_count() {
+		assert_eq!(temp_depth("C:/Users/workspace_user/AppData/Local/Temp"), Some(0));
+		assert_eq!(temp_depth(r"C:\Users\workspace_user\appdata\local\temp\app\a.bin"), Some(2));
+		assert_eq!(temp_depth("C:/Windows/Temp/x"), Some(1));
+		assert_eq!(temp_depth("/var/tmp/x"), Some(1));
+		assert_eq!(temp_depth("D:/work/Temp/x"), None);
+		assert_eq!(temp_depth("D:/work/tmp"), None);
+		assert_eq!(temp_depth("C:/Users/workspace_user/AppData/Local/Temporary"), None);
+	}
+
+	#[test]
+	fn a_part_in_use_keeps_itself_but_not_its_idle_neighbours() {
+		let mut t = ArenaTree::with_capacity(32);
+		t.root_path = "C:/Users/workspace_user/AppData/Local".into();
+		t.scanned_at_unix_secs = NOW;
+		let dir = NodeFlags::IS_DIR;
+		let root = t.add_node(NodeId::NONE, "Local", 0, 0, OLD, dir);
+		let temp = t.add_node(root, "Temp", 0, 0, OLD, dir);
+		let tool = t.add_node(temp, "tool", 0, 0, OLD, dir);
+		let sessions = t.add_node(tool, "sessions", 0, 0, OLD, dir);
+		let live = t.add_node(sessions, "live", 0, 0, OLD, dir);
+		let live_old = t.add_node(live, "old", 0, 0, OLD, dir);
+		t.add_node(live_old, "a", 10, 10, OLD, NodeFlags::default());
+		let live_new = t.add_node(live, "new", 0, 0, OLD, dir);
+		t.add_node(live_new, "b", 20, 20, NOW - 60, NodeFlags::default());
+		let done = t.add_node(sessions, "done", 0, 0, OLD, dir);
+		t.add_node(done, "c", 300, 300, OLD, NodeFlags::default());
+		// Files next to folders: one thing that belongs together.
+		let app = t.add_node(temp, "app", 0, 0, OLD, dir);
+		t.add_node(app, "lock", 1, 1, NOW - 60, NodeFlags::default());
+		let data = t.add_node(app, "data", 0, 0, OLD, dir);
+		t.add_node(data, "d", 4000, 4000, OLD, NodeFlags::default());
+		// A repository is never taken apart.
+		let repo = t.add_node(temp, "repo", 0, 0, OLD, dir);
+		let git = t.add_node(repo, ".git", 0, 0, OLD, dir);
+		t.add_node(git, "e", 1, 1, NOW - 60, NodeFlags::default());
+		let source = t.add_node(repo, "src", 0, 0, OLD, dir);
+		t.add_node(source, "f", 50_000, 50_000, OLD, NodeFlags::default());
+		t.rollup_subtree_sizes();
+
+		for node in [temp, tool, sessions] {
+			assert_eq!(idle_temp_parts(&t, node), Some(vec![done]));
+			assert_eq!(removable_bytes(&t, node), 300);
+		}
+		for node in [live, app, repo] {
+			assert_eq!(removable_bytes(&t, node), 0);
+		}
+		assert_eq!(idle_temp_parts(&t, root), None);
+
+		let mut basket = CleanupBasket::new();
+		let mut stage = |node: NodeId, action: PlannedAction| {
+			basket.stage(
+				&t,
+				StagedCandidate {
+					node,
+					action,
+					reclaimable_bytes: t.allocated_bytes[node.0 as usize],
+					reason: String::new(),
+					proposed_by_mcp: false,
+				},
+			)
+		};
+		let away = || PlannedAction::MoveToArchive {
+			destination_root: "D:/archive".into(),
+		};
+		assert!(stage(live, PlannedAction::MoveToTrash).is_err() && stage(app, PlannedAction::MoveToTrash).is_err());
+		assert!(stage(tool, away()).is_err() && stage(live, away()).is_err());
+		assert!(stage(tool, PlannedAction::MoveToTrash).is_ok());
+		assert!(stage(done, away()).is_ok());
+		assert_eq!(basket.items()[0].reclaimable_bytes, 300);
+	}
+}

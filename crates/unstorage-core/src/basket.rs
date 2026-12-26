@@ -3,7 +3,10 @@
 
 use crate::cargo_output::analyze_cargo_output;
 use crate::discovery::may_hold_user_files;
+use crate::temp::{idle_temp_parts, removable_bytes};
 use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId, ReclaimCategory};
+
+const TEMP_IN_USE: &str = "Refusing: these temporary files were used within the last 7 days.";
 
 /// Planned non-destructive action inside the user's Cleanup Staging Basket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +83,7 @@ impl CleanupBasket {
 	/// # Errors
 	/// Returns an error if `node` is out of bounds, marked `ACCESS_DENIED`, or inside a protected system/VCS tree,
 	/// or if an external proposal is not proven to be rebuildable.
-	pub fn stage(&mut self, tree: &ArenaTree, candidate: StagedCandidate) -> Result<(), &'static str> {
+	pub fn stage(&mut self, tree: &ArenaTree, mut candidate: StagedCandidate) -> Result<(), &'static str> {
 		let idx = candidate.node.0 as usize;
 		if idx >= tree.len() {
 			return Err("Candidate NodeId is out of bounds for this ArenaTree.");
@@ -90,6 +93,18 @@ impl CleanupBasket {
 		}
 		if tree.flags[idx].contains(NodeFlags::ACCESS_DENIED) {
 			return Err("Refusing to stage unreadable (access-denied) node.");
+		}
+
+		if matches!(candidate.action, PlannedAction::MoveToTrash | PlannedAction::MoveToArchive { .. })
+			&& let Some(parts) = idle_temp_parts(tree, candidate.node)
+		{
+			// Moving to another drive takes the whole item, so all of it has to be idle.
+			let moves_whole = candidate.action != PlannedAction::MoveToTrash;
+			if parts.is_empty() || moves_whole && parts != [candidate.node] {
+				return Err(TEMP_IN_USE);
+			}
+			let idle = removable_bytes(tree, candidate.node);
+			candidate.reclaimable_bytes = candidate.reclaimable_bytes.min(idle);
 		}
 
 		if self.adopted.iter().any(|existing| existing.node == candidate.node) {
@@ -232,6 +247,9 @@ pub fn check_external_proposal(tree: &ArenaTree, node: NodeId, action: &PlannedA
 			return Err("Refusing: moving user files is the user's own decision and cannot be proposed.");
 		}
 		PlannedAction::MoveToTrash => {}
+	}
+	if idle_temp_parts(tree, node).is_some_and(|parts| parts.is_empty()) {
+		return Err(TEMP_IN_USE);
 	}
 	if tree.is_virtual_guest_node(node) {
 		return Err("Refusing: files inside a virtual disk cannot be proposed.");
