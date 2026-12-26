@@ -14,6 +14,15 @@ struct Copied {
 	source: PathBuf,
 	destination: PathBuf,
 	file: Option<(u64, SystemTime)>,
+	/// What the finished copy looked like. `None` for folders and for a copy that broke off.
+	arrived: Option<(u64, SystemTime)>,
+}
+
+impl Copied {
+	/// Whether the copy is still the one that was made here.
+	fn is_in_place(&self) -> bool {
+		self.file.is_none() || self.arrived.is_some() && stat(&self.destination).and_then(|m| state(&m)).ok() == self.arrived
+	}
 }
 
 /// A finished copy whose original still exists.
@@ -31,7 +40,8 @@ pub(crate) fn copy_and_verify(source: &Path, destination: &Path) -> Result<Verif
 	match done {
 		Ok(()) => Ok(copy),
 		Err(e) => {
-			for c in &copy.copied {
+			// A file that somebody else put in the place of a copy is not ours to remove.
+			for c in copy.copied.iter().filter(|c| c.arrived.is_none() || c.is_in_place()) {
 				let _ = remove(&c.destination, c.file.is_some());
 			}
 			Err(format!("{e}。元はそのまま残しました"))
@@ -62,6 +72,7 @@ impl VerifiedCopy {
 				source: source.to_path_buf(),
 				destination: destination.to_path_buf(),
 				file: None,
+				arrived: None,
 			});
 			return done;
 		}
@@ -69,10 +80,15 @@ impl VerifiedCopy {
 			source: source.to_path_buf(),
 			destination: destination.to_path_buf(),
 			file: Some(state(&meta)?),
+			arrived: None,
 		});
 		let bytes = fs::copy(source, destination).map_err(problem)?;
-		if bytes != meta.len() || stat(destination)?.len() != bytes {
+		let arrived = state(&stat(destination)?)?;
+		if bytes != meta.len() || arrived.0 != bytes {
 			return Err(format!("写した大きさが元と違います（{}）", source.display()));
+		}
+		if let Some(copied) = self.copied.last_mut() {
+			copied.arrived = Some(arrived);
 		}
 		Ok(())
 	}
@@ -83,6 +99,9 @@ impl VerifiedCopy {
 			let now = if meta.is_dir() { None } else { Some(state(&meta)?) };
 			if is_symlink_or_reparse(&meta) || now != c.file {
 				return Err(format!("写している間に元が変わりました（{}）", c.source.display()));
+			}
+			if !c.is_in_place() {
+				return Err(format!("写した先が変わったか、無くなりました（{}）", c.destination.display()));
 			}
 		}
 		let now = count(source)?;
@@ -97,9 +116,9 @@ impl VerifiedCopy {
 		self.copied.len()
 	}
 
-	/// Removes the original, item by item and only what was copied and is still the same. Returns how many had to stay.
+	/// Removes the original, item by item and only what is still the same on both sides. Returns how many had to stay.
 	pub(crate) fn remove_original(&self) -> usize {
-		let is_copied = |c: &Copied| c.file.is_none() || stat(&c.source).and_then(|m| state(&m)).ok() == c.file;
+		let is_copied = |c: &Copied| c.file.is_none() || stat(&c.source).and_then(|m| state(&m)).ok() == c.file && c.is_in_place();
 		self.copied
 			.iter()
 			.filter(|c| !is_copied(c) || remove(&c.source, c.file.is_some()).is_err())
@@ -159,6 +178,15 @@ mod tests {
 		assert_eq!(copy.remove_original(), 2);
 		assert!(!from.join("a.txt").exists());
 		assert_eq!(fs::read_to_string(from.join("b.txt")).unwrap(), "newer");
+
+		// The copy is gone or was replaced before its original went: the original stays.
+		let to = base.join("again");
+		fs::write(from.join("c.txt"), "c").unwrap();
+		let copy = copy_and_verify(&from, &to).unwrap();
+		fs::remove_file(to.join("b.txt")).unwrap();
+		fs::write(to.join("c.txt"), "somebody else's").unwrap();
+		assert_eq!(copy.remove_original(), 3);
+		assert!(from.join("b.txt").exists() && from.join("c.txt").exists());
 		fs::remove_dir_all(&base).unwrap();
 	}
 

@@ -11,7 +11,7 @@
 
 use std::fmt::Write as _;
 
-use crate::{NodeId, PlannedAction, format_bytes, needs_live_check, split_virtual_guest_path};
+use crate::{NodeId, PlannedAction, format_bytes, split_virtual_guest_path};
 
 /// Severity of a preflight finding on a staged cleanup candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,6 +66,8 @@ pub struct ValidatedPlanItem {
 	/// Relative path under `root_path` preserved when archiving to another volume.
 	pub relative_path: String,
 	pub is_dir: bool,
+	/// Temporary files lie in or around it, see [`crate::needs_live_check`].
+	pub needs_live_check: bool,
 	pub action: PlannedAction,
 	pub projected_bytes: u64,
 	pub proposed_by_mcp: bool,
@@ -89,7 +91,7 @@ impl ValidatedPlanItem {
 	fn is_for_the_app_only(&self) -> bool {
 		match self.action {
 			PlannedAction::MoveToTrash | PlannedAction::MoveToArchive { .. } => {
-				needs_live_check(&self.source_path, self.is_dir) || split_virtual_guest_path(&self.source_path).is_some()
+				self.needs_live_check || split_virtual_guest_path(&self.source_path).is_some()
 			}
 			PlannedAction::RemoveOldBuilds | PlannedAction::CompactVhdxSlack => true,
 		}
@@ -345,6 +347,7 @@ mod tests {
 					source_path: "C:/workspace/app/target".to_owned(),
 					relative_path: "app/target".to_owned(),
 					is_dir: true,
+					needs_live_check: false,
 					action: PlannedAction::MoveToTrash,
 					projected_bytes: 104_857_600,
 					proposed_by_mcp: false,
@@ -356,6 +359,7 @@ mod tests {
 					source_path: "C:/workspace/runs/R01".to_owned(),
 					relative_path: "runs/R01".to_owned(),
 					is_dir: true,
+					needs_live_check: false,
 					action: PlannedAction::MoveToArchive {
 						destination_root: "R:/Archive".to_owned(),
 					},
@@ -369,6 +373,7 @@ mod tests {
 					source_path: "C:/workspace/app/tmp".to_owned(),
 					relative_path: "app/tmp".to_owned(),
 					is_dir: true,
+					needs_live_check: true,
 					action: PlannedAction::MoveToTrash,
 					projected_bytes: 1 << 40,
 					proposed_by_mcp: false,

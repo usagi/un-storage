@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 use unstorage_core::CUSTODY_DIR_NAME;
 
-use crate::disposal::{Part, current_unix_secs, inspect, plan_disposal, remove_unit};
+use crate::disposal::{Part, Seen, current_unix_secs, inspect, plan_disposal, remove_unit};
 use crate::executor::{is_symlink_or_reparse, refuse_protected_path};
 
 pub const CUSTODY_DAYS: i64 = 7;
@@ -67,13 +67,20 @@ impl CustodyEntry {
 		Some(self.slot(index).join(self.units.get(index)?.file_name()?))
 	}
 
-	/// Something in the item is not as it was when it was held, or that cannot be told.
-	fn changed(&self) -> bool {
-		self.seal.is_none() || self.digest() != self.seal
+	/// Everything held, if all of it is as it was. `None` once anything changed, or when that cannot be told.
+	fn unchanged(&self) -> Option<Seen> {
+		let seal = self.seal?;
+		self.look().filter(|(hash, _)| *hash == seal).map(|(_, seen)| seen)
 	}
 
 	/// Names, sizes, and dates of everything held. `None` when a part cannot be read.
 	fn digest(&self) -> Option<u64> {
+		self.look().map(|(hash, _)| hash)
+	}
+
+	/// The digest together with every entry it was made from.
+	fn look(&self) -> Option<(u64, Seen)> {
+		let mut seen = Seen::default();
 		// FNV-1a: the value is kept on disk, so it must stay the same in every version.
 		let mut hash = 0xcbf2_9ce4_8422_2325_u64;
 		let mut add = |bytes: &[u8]| {
@@ -91,6 +98,7 @@ impl CustodyEntry {
 					}
 					return None;
 				};
+				seen.note(&path, &meta);
 				add(path.strip_prefix(&self.dir).ok()?.as_os_str().as_encoded_bytes());
 				if meta.is_dir() && !is_symlink_or_reparse(&meta) {
 					let mut inside: Vec<PathBuf> = fs::read_dir(&path)
@@ -112,7 +120,7 @@ impl CustodyEntry {
 				}
 			}
 		}
-		Some(hash)
+		Some((hash, seen))
 	}
 
 	fn keep(&mut self) {
@@ -316,10 +324,15 @@ impl CustodyStore {
 	/// # Errors
 	/// Returns a reason when the entry does not belong to this store.
 	pub fn release(&self, entry: &CustodyEntry) -> Result<ReleaseReport, String> {
+		self.release_seen(entry, entry.look().map(|(_, seen)| seen).as_ref())
+	}
+
+	/// With `seen`, only that goes; anything that came since then stays.
+	fn release_seen(&self, entry: &CustodyEntry, seen: Option<&Seen>) -> Result<ReleaseReport, String> {
 		self.ensure_owned(entry)?;
 		let mut report = ReleaseReport::default();
 		for (i, stored, _) in entry.present() {
-			let (freed, left) = remove_unit(&stored, None);
+			let (freed, left) = remove_unit(&stored, seen);
 			report.freed_bytes = report.freed_bytes.saturating_add(freed);
 			report.in_use_count += left;
 			let _ = fs::remove_dir(entry.slot(i));
@@ -329,7 +342,10 @@ impl CustodyStore {
 			report.released.push(entry.original.clone());
 		} else {
 			let mut rest = entry.clone();
-			rest.seal = rest.digest();
+			// Parts in use are tried again next time. Something that came or changed meanwhile waits for the user.
+			let now = rest.look();
+			rest.kept |= seen.is_none_or(|seen| now.as_ref().is_none_or(|(_, now)| !seen.covers_all_of(now)));
+			rest.seal = now.map(|(hash, _)| hash);
 			let _ = write_record(&rest);
 		}
 		Ok(report)
@@ -340,9 +356,11 @@ impl CustodyStore {
 	pub fn release_due(&self, now_unix_secs: i64) -> ReleaseReport {
 		let mut total = ReleaseReport::default();
 		for mut entry in self.entries().into_iter().filter(|e| e.is_due(now_unix_secs)) {
-			if entry.changed() {
+			let Some(seen) = entry.unchanged() else {
 				entry.keep();
-			} else if let Ok(one) = self.release(&entry) {
+				continue;
+			};
+			if let Ok(one) = self.release_seen(&entry, Some(&seen)) {
 				total.freed_bytes = total.freed_bytes.saturating_add(one.freed_bytes);
 				total.in_use_count += one.in_use_count;
 				total.released.extend(one.released);
@@ -628,11 +646,26 @@ mod tests {
 	}
 
 	#[test]
+	fn what_arrives_during_a_release_stays() {
+		let fx = Fixture::new("arrives");
+		fx.hold();
+		let entry = fx.store.entries().remove(0);
+		let seen = entry.unchanged().unwrap();
+		let late = entry.present()[0].1.join("deep").join("late.txt");
+		fs::write(&late, "mine").unwrap();
+		assert!(!seen.covers_all_of(&entry.look().unwrap().1));
+		let report = fx.store.release_seen(&entry, Some(&seen)).unwrap();
+		assert!(report.in_use_count > 0 && report.released.is_empty());
+		assert_eq!(fs::read_to_string(&late).unwrap(), "mine");
+		assert!(fx.store.entries()[0].kept);
+	}
+
+	#[test]
 	fn an_older_file_put_in_the_place_of_another_is_noticed() {
 		let fx = Fixture::new("swapped");
 		fx.hold();
 		let entry = fx.store.entries().remove(0);
-		assert!(!entry.changed());
+		assert!(entry.unchanged().is_some());
 		let file = entry.present()[0].1.join("deep").join("a.bin");
 		fs::write(&file, "mine").unwrap();
 		let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);

@@ -507,8 +507,8 @@ impl Default for State {
 }
 
 /// Entries that stayed although their item was cleaned up.
-const fn left_behind(outcome: &ItemOutcome, temporary: bool) -> usize {
-	let (in_use, kept) = match outcome {
+const fn left_behind(outcome: &ItemOutcome) -> usize {
+	match outcome {
 		ItemOutcome::DeletedDirectly {
 			locked_skipped_count,
 			kept_count,
@@ -518,12 +518,11 @@ const fn left_behind(outcome: &ItemOutcome, temporary: bool) -> usize {
 			locked_skipped_count,
 			kept_count,
 			..
-		} => (*locked_skipped_count, *kept_count),
-		ItemOutcome::MovedToTrash { kept_count, .. } => (0, *kept_count),
-		ItemOutcome::MovedToArchive { left_count, .. } => (*left_count, 0),
-		_ => (0, 0),
-	};
-	if temporary { in_use } else { in_use + kept }
+		} => *locked_skipped_count + *kept_count,
+		ItemOutcome::MovedToTrash { kept_count, .. } => *kept_count,
+		ItemOutcome::MovedToArchive { left_count, .. } => *left_count,
+		_ => 0,
+	}
 }
 
 impl State {
@@ -1532,7 +1531,7 @@ impl State {
 					self.basket_offset = 0;
 					self.phase = AppPhase::ExecutionReport;
 				}
-				if ok == 0 && untouched > 0 {
+				if ok == 0 && untouched > 0 && direct_freed_bytes + held_bytes + trash_bytes + archive_bytes == 0 {
 					let detail = first_err.unwrap_or_default();
 					self.notice = if detail.is_empty() {
 						i18n::fmt(Msg::ReportFailedFmt, &[("fail", &untouched.to_string())])
@@ -3007,9 +3006,15 @@ impl State {
 				trash_bytes = trash_bytes.saturating_add(sum.trash_moved_bytes);
 				held_bytes = held_bytes.saturating_add(sum.held_bytes);
 				archive_bytes = archive_bytes.saturating_add(sum.archive_moved_bytes);
-				// What was in use among temporary files was never counted, so only the rest is missing.
-				let temporary = idle_temp_parts(&d.t, item.node).is_some();
-				let left: usize = sum.outcomes.iter().map(|o| left_behind(o, temporary)).sum();
+				// Among temporary files, only those count that were announced. What was in use had never been part of it.
+				let left: usize = idle_temp_parts(&d.t, item.node).map_or_else(
+					|| sum.outcomes.iter().map(left_behind).sum(),
+					|parts| parts.into_iter().filter(|&n| std::fs::symlink_metadata(d.path(n)).is_ok()).count(),
+				);
+				if sum.succeeded_count > 0 && left > 0 {
+					ok = ok.saturating_sub(1);
+					untouched += 1;
+				}
 				for outcome in sum.outcomes {
 					match outcome {
 						ItemOutcome::DeletedDirectly {

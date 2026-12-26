@@ -381,7 +381,7 @@ impl State {
 			}
 			c.rect(banner, 8., banner_col, 1.5);
 
-			let headline = if rep.ok_count > 0 && rep.held_bytes + rep.trash_bytes > 0 {
+			let headline = if rep.held_bytes + rep.trash_bytes > 0 {
 				i18n::fmt(
 					Msg::ReportTrashFmt,
 					&[
@@ -396,7 +396,7 @@ impl State {
 					Msg::ReportAllOkFmt,
 					&[("ok", &rep.ok_count.to_string()), ("freed", &size(rep.freed_bytes))],
 				)
-			} else if rep.ok_count > 0 {
+			} else if rep.ok_count > 0 || rep.freed_bytes > 0 {
 				i18n::fmt(
 					Msg::ReportPartialFmt,
 					&[

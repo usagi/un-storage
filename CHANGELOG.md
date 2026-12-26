@@ -9,15 +9,15 @@ All notable changes to **U.N. Storage** are documented in this file.
 - **Temporary files** used in the last seven days stay, whichever folder inside `Temp` you pick. Before, the rule held only for `Temp` as a whole. The sizes shown are now what can really go.
 - **Folders that hold other things, too**: the list puts only the parts that can be tidied up into the Basket. Before, Space took the whole folder, source code included. Taking everything is now a choice of its own.
 - **Faster cleanup**: large folders are checked and deleted by several threads, about four times as fast in our measurements. Nothing is deleted before the whole item has been checked, as before.
-- **Permanent deletion** takes only what the check saw. A file that appears or changes while a folder is being deleted stays.
-- **Keep only the programs** keeps the programs in `examples`, too, and files of your own next to them.
-- **Partly cleaned items** stay in the Basket and say how many entries are left. Before, the whole item counted as done.
-- **The same protection from everywhere**: home folders, `AppData`, and `Documents` cannot be picked as a whole, wherever the scan began. Files of your own in a Rust `target/` also stay when a folder inside it is picked, and a running build is noticed from any depth.
+- **Permanent deletion** takes only what the check saw. A file that appears, changes, or is swapped for another of the same name meanwhile stays. The same holds inside WSL2 and when held items are deleted after seven days.
+- **Keep only the programs** keeps the programs in `examples`, too, and files of your own next to them. A copy such as `app.backup.pdb` is no longer taken for build output, nor are your own files in `target/doc` other than web pages.
+- **Partly cleaned items** stay in the Basket and say how many entries are left. They no longer count as done in the report either.
+- **The same protection from everywhere**: home folders, `AppData`, and `Documents` cannot be picked as a whole, wherever the scan began. Files of your own in a Rust `target/` also stay when a folder inside it is picked, and a running build is noticed from any depth. If a build lock cannot be checked, the folder stays.
 - **Seven-day custody** notices when a held file was replaced, even by an older or smaller one. Items held by 0.5.0 or earlier cannot be checked that way, so they wait for your decision instead of being deleted after seven days.
 - **Linux**: items on another drive are held on that drive.
 - **WSL2**: a disk is matched to its distribution by its full path, and its files are read from that distribution, never from the default one. Compacting no longer shuts down WSL as a whole.
-- **Moving to another drive**: an item that changed after the scan is not moved, and a file that changes after it was copied stays where it was.
-- **Saved scripts** leave folders with temporary files alone, because only the app can tell what is in use. The totals at the top count only what the script does.
+- **Moving to another drive**: an item that changed after the scan is not moved, and a file that changes after it was copied stays where it was. The original also stays if its copy is gone or was replaced.
+- **Saved scripts** leave folders with temporary files alone, and anything inside a folder named `Temp` or `tmp`, because only the app can tell what is in use. The totals at the top count only what the script does.
 - **Copied WSL commands** name the distribution they are for and no longer shut down WSL as a whole.
 - **Changing how far a `target/` is cleaned** no longer drops a part you had set to move to another drive.
 - **Tidy Up** is one list, sorted by how much can go, instead of seven categories. A row shows one number: what goes into the Basket. Rust `target/` folders say what happens after each choice, and changing it updates the Basket at once.

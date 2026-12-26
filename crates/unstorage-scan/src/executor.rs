@@ -286,6 +286,7 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 			source_path: src_str,
 			relative_path: rel_str,
 			is_dir,
+			needs_live_check: unstorage_core::needs_live_check(tree, cand.node),
 			action: cand.action.clone(),
 			projected_bytes: cand.reclaimable_bytes,
 			proposed_by_mcp: cand.proposed_by_mcp,
@@ -416,14 +417,15 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 				let distro = resolve_wsl_distro_for_vhdx(&vhdx_host_path)?;
 				match &item.action {
 					PlannedAction::MoveToTrash if mode == ExecutionMode::ExecuteDirectDelete => {
-						delete_wsl_guest_path_guarded(&distro, &guest_path, plan.scanned_at_unix_secs, false)?;
+						let (left, left_bytes) = delete_wsl_guest_path_guarded(&distro, &guest_path, plan.scanned_at_unix_secs)?;
+						let freed = item.projected_bytes.saturating_sub(left_bytes);
 						touched_wsl_distros.insert(distro.clone());
 						succeeded_count += 1;
-						direct_freed_bytes = direct_freed_bytes.saturating_add(item.projected_bytes);
+						direct_freed_bytes = direct_freed_bytes.saturating_add(freed);
 						outcomes.push(ItemOutcome::DeletedDirectly {
 							source_path: src_path.clone(),
-							freed_bytes: item.projected_bytes,
-							locked_skipped_count: 0,
+							freed_bytes: freed,
+							locked_skipped_count: left,
 							kept_count: 0,
 						});
 					}
@@ -973,6 +975,27 @@ fn match_wsl_distro(mappings: &[(String, String)], vhdx: &str) -> Result<Option<
 	}
 }
 
+/// Deletes what is on a list made before the last look at the dates, so anything that comes later stays. Prints how many
+/// entries there were, how many are left, and how many bytes those hold.
+#[cfg(any(windows, test))]
+const WSL_DELETE: &str = r#"LIST="$(mktemp -p /dev/shm 2>/dev/null || mktemp)"
+trap 'rm -f -- "$LIST" "$LIST.d"' EXIT
+find "$TARGET" -xdev ! -type d -print0 > "$LIST"
+find "$TARGET" -xdev -depth -type d -print0 > "$LIST.d"
+CHANGED="$(find "$TARGET" \( -newermt "@$CUTOFF" -o -newerct "@$CUTOFF" \) -print -quit)"
+if [ -n "$CHANGED" ]; then
+	echo "走査の後に変わったため残しました: $CHANGED" >&2
+	exit 4
+fi
+ALL="$(cat "$LIST" "$LIST.d" | tr -dc '\000' | wc -c)"
+xargs -0 -r rm -f -- < "$LIST" 2>/dev/null || true
+xargs -0 -r rmdir -- < "$LIST.d" 2>/dev/null || true
+if [ -e "$TARGET" ]; then
+	echo "$ALL $(find "$TARGET" -print0 | tr -dc '\000' | wc -c) $(du -s -B1 -- "$TARGET" | cut -f1)"
+else
+	echo "$ALL 0 0"
+fi"#;
+
 /// Shell prologue shared by every guest mutation. Reads `cutoff`, `allow|refuse` repositories, and the path from stdin and
 /// stops before touching anything when the target is a link, changed after `cutoff`, or contains a repository.
 #[cfg(any(windows, test))]
@@ -988,22 +1011,21 @@ if [ -n "$CHANGED" ]; then
 	echo "走査の後に変わったため残しました: $CHANGED" >&2
 	exit 4
 fi
-if command -v flock >/dev/null 2>&1; then
-	BUSY="$(
-		UP="$TARGET"
-		while [ "$UP" != / ]; do
-			UP="$(dirname -- "$UP")"
-			for LOCK in "$UP"/.cargo*-lock; do
-				[ ! -f "$LOCK" ] || flock -n -E 9 "$LOCK" true 2>/dev/null || [ $? -ne 9 ] || echo "$LOCK"
-			done
+# A lock that cannot be tried, for want of `flock` or of permission, may be held as well.
+BUSY="$(
+	UP="$TARGET"
+	while [ "$UP" != / ]; do
+		UP="$(dirname -- "$UP")"
+		for LOCK in "$UP"/.cargo-lock "$UP"/.cargo-build-lock "$UP"/.cargo-artifact-lock; do
+			[ ! -f "$LOCK" ] || flock -n "$LOCK" true 2>/dev/null || echo "$LOCK"
 		done
-		find "$TARGET" -type f -name '.cargo*lock' -exec sh -c \
-			'for f; do flock -n -E 9 "$f" true 2>/dev/null || [ $? -ne 9 ] || echo "$f"; done' sh {} +
-	)"
-	if [ -n "$BUSY" ]; then
-		echo "ビルド中のため残しました: $BUSY" >&2
-		exit 6
-	fi
+	done
+	find "$TARGET" -type f \( -name .cargo-lock -o -name .cargo-build-lock -o -name .cargo-artifact-lock \) -exec sh -c \
+		'for f; do flock -n "$f" true 2>/dev/null || echo "$f"; done' sh {} +
+)"
+if [ -n "$BUSY" ]; then
+	echo "ビルド中か、確かめられないため残しました: $BUSY" >&2
+	exit 6
 fi
 if [ "$REPOS" != allow ]; then
 	REPO="$(find "$TARGET" \( -name .git -o -name .hg -o -name .svn \) -print -quit)"
@@ -1021,7 +1043,7 @@ fn run_guarded_wsl_script(
 	cutoff_unix_secs: i64,
 	allow_repositories: bool,
 	action: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
 	use std::os::windows::process::CommandExt;
 	use std::process::{Command, Stdio};
 	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1048,23 +1070,29 @@ fn run_guarded_wsl_script(
 		let err = String::from_utf8_lossy(&out.stderr);
 		return Err(format!("WSL (`{distro}`) `{guest_path}`: {}", err.trim()));
 	}
-	Ok(())
+	Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn delete_wsl_guest_path_guarded(distro: &str, guest_path: &str, cutoff_unix_secs: i64, allow_repositories: bool) -> Result<(), String> {
+/// Returns how many entries stayed and how many bytes they hold.
+fn delete_wsl_guest_path_guarded(distro: &str, guest_path: &str, cutoff_unix_secs: i64) -> Result<(usize, u64), String> {
 	#[cfg(windows)]
 	{
-		run_guarded_wsl_script(
-			distro,
-			guest_path,
-			cutoff_unix_secs,
-			allow_repositories,
-			r#"rm -rf --one-file-system -- "$TARGET""#,
-		)
+		let told = run_guarded_wsl_script(distro, guest_path, cutoff_unix_secs, false, WSL_DELETE)?;
+		let mut numbers = told.split_whitespace().map(|n| n.parse::<u64>().ok());
+		let mut next = || numbers.next().flatten();
+		let (Some(all), Some(left), Some(bytes)) = (next(), next(), next()) else {
+			return Err(format!(
+				"WSL (`{distro}`) `{guest_path}`: どれだけ消えたか確かめられません。もう一度走査してください"
+			));
+		};
+		if left >= all {
+			return Err(format!("`{guest_path}` は消せませんでした（{left} 件）"));
+		}
+		Ok((usize::try_from(left).unwrap_or(usize::MAX), bytes))
 	}
 	#[cfg(not(windows))]
 	{
-		let _ = (distro, guest_path, cutoff_unix_secs, allow_repositories);
+		let _ = (distro, guest_path, cutoff_unix_secs);
 		Err("WSL2 execution requires a Windows host".to_owned())
 	}
 }
@@ -1101,7 +1129,7 @@ STAMP="$(date +%s)"
 NAME="${BASE}_${STAMP}_$$"
 printf '[Trash Info]\nPath=%s\nDeletionDate=%s\n' "$TARGET" "$(date +%Y-%m-%dT%H:%M:%S)" > "$TRASH/info/$NAME.trashinfo"
 mv -- "$TARGET" "$TRASH/files/$NAME""#;
-		run_guarded_wsl_script(distro, guest_path, cutoff_unix_secs, false, action)
+		run_guarded_wsl_script(distro, guest_path, cutoff_unix_secs, false, action).map(drop)
 	}
 	#[cfg(not(windows))]
 	{
@@ -1114,7 +1142,7 @@ mv -- "$TARGET" "$TRASH/files/$NAME""#;
 fn check_wsl_guest_path(distro: &str, guest_path: &str, cutoff_unix_secs: i64) -> Result<(), String> {
 	#[cfg(windows)]
 	{
-		run_guarded_wsl_script(distro, guest_path, cutoff_unix_secs, true, "true")
+		run_guarded_wsl_script(distro, guest_path, cutoff_unix_secs, true, "true").map(drop)
 	}
 	#[cfg(not(windows))]
 	{

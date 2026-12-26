@@ -237,7 +237,7 @@ pub fn check_whole(tree: &ArenaTree, node: NodeId) -> Result<(), &'static str> {
 		return Err("Refusing: this folder holds the system's or a user's own things as a whole.");
 	}
 	if let Some(temp) = temp_inside(&path).and_then(|t| tree.resolve_subpath(&t))
-		&& tree.mtime_unix_secs[temp.0 as usize] > tree.scanned_at_unix_secs - TEMP_IDLE_SECS
+		&& tree.mtime_unix_secs[temp.0 as usize] >= tree.scanned_at_unix_secs - TEMP_IDLE_SECS
 	{
 		return Err(TEMP_IN_USE);
 	}

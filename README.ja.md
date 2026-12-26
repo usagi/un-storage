@@ -39,7 +39,7 @@ cargo run --release -p unstorage-cli
 
 ### 7 日間預かる
 
-片付けた物は、同じドライブの中の預かり場所へ、写さずに移します。ワンクリックで元へ戻すことも、すぐに空けることもできます。7 日たった物は、次にアプリを開いた時に削除します。
+片付けた物は、同じドライブの中の預かり場所へ、写さずに移します。ワンクリックで元へ戻すことも、すぐに空けることもできます。7 日たった物は、次にアプリを開いた時に削除します。預かっている間に変わった物は、自分で決めるまで残します。
 
 ### 空きが少ない時は、今すぐ空ける
 
@@ -69,7 +69,7 @@ cargo run --release -p unstorage-cli
 | [`crates/unstorage-scan`](crates/unstorage-scan) | Windows / GNU/Linux 並列スキャナー、Safe Rust 製 MS-VHDX + `ext4` 透過解析器、Steam マニフェスト非破壊診断 |
 | [`crates/unstorage-mcp`](crates/unstorage-mcp) | 読み取り専用＋バスケット提案限定のローカル MCP (`stdio`, JSON-RPC 2.0) サーバー |
 | [`crates/unstorage-gui`](crates/unstorage-gui) | `UNUIT` ネイティブデスクトップ観測室（`--features observatory`） |
-| [`crates/unstorage-cli`](crates/unstorage-cli) | `unstorage` コマンドライン入口（`scan`, `vhdx`, `inspect`, `diff`, `export`, `suggest`, `mcp`） |
+| [`crates/unstorage-cli`](crates/unstorage-cli) | `unstorage` コマンドライン入口（`scan`, `volumes`, `vhdx`, `inspect`, `ecosystem`, `diff`, `export`, `suggest`, `plan`, `custody`, `mcp`） |
 
 ## ビルドと試験
 

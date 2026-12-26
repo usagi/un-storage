@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -58,24 +59,40 @@ impl fmt::Display for KeepReason {
 	}
 }
 
-/// Everything that was there when an item was inspected. Whatever comes or changes later is not part of what may go.
-#[derive(Debug, Default)]
-pub(crate) struct Seen {
-	/// Digests of the paths. A large folder holds millions, and only this run compares them.
-	entries: HashSet<u64>,
-	cutoff_unix_secs: i64,
-}
+/// Everything that was there when an item was inspected. Whatever comes, changes, or is swapped later is not part of
+/// what may go.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Seen(HashSet<u64>);
 
 impl Seen {
-	fn digest(path: &Path) -> u64 {
+	/// Tells one state of one entry from every other. A large folder holds millions, so only digests are kept, and only
+	/// for this run.
+	fn digest(path: &Path, meta: &fs::Metadata) -> u64 {
 		let mut hasher = DefaultHasher::new();
 		path.as_os_str().hash(&mut hasher);
+		let is_folder = meta.is_dir();
+		is_folder.hash(&mut hasher);
+		// Folders change whenever something in them goes, so their dates say nothing here.
+		if !is_folder {
+			meta.len().hash(&mut hasher);
+			meta.modified().ok().hash(&mut hasher);
+			meta.created().ok().hash(&mut hasher);
+		}
+		#[cfg(unix)]
+		std::os::unix::fs::MetadataExt::ino(meta).hash(&mut hasher);
 		hasher.finish()
 	}
 
-	/// Folders change whenever something in them goes, so their dates say nothing here.
+	pub(crate) fn note(&mut self, path: &Path, meta: &fs::Metadata) {
+		self.0.insert(Self::digest(path, meta));
+	}
+
 	fn covers(&self, path: &Path, meta: &fs::Metadata) -> bool {
-		self.entries.contains(&Self::digest(path)) && (meta.is_dir() || newest_unix_secs(meta) <= self.cutoff_unix_secs)
+		self.0.contains(&Self::digest(path, meta))
+	}
+
+	pub(crate) fn covers_all_of(&self, other: &Self) -> bool {
+		other.0.is_subset(&self.0)
 	}
 }
 
@@ -83,7 +100,7 @@ impl Seen {
 #[derive(Debug, Default)]
 struct Taking {
 	locks: Vec<File>,
-	entries: HashSet<u64>,
+	seen: Seen,
 }
 
 /// Entries of one item that passed inspection, and those that stay.
@@ -199,8 +216,7 @@ fn take_inside(path: &Path, cutoff_unix_secs: i64, plan: &mut Disposal) -> Resul
 	let mut taking = Taking::default();
 	let bytes = inspect_taking(path, cutoff_unix_secs, false, &mut taking)?;
 	plan.inner_locks.append(&mut taking.locks);
-	plan.seen.entries.extend(taking.entries);
-	plan.seen.cutoff_unix_secs = cutoff_unix_secs;
+	plan.seen.0.extend(taking.seen.0);
 	plan.bytes = plan.bytes.saturating_add(bytes);
 	plan.units.push(path.to_path_buf());
 	Ok(())
@@ -277,10 +293,13 @@ pub(crate) fn check_move(source: &Path, scanned_at_unix_secs: i64) -> Result<Vec
 
 const BUILD_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
-/// Takes one of Cargo's locks. `None` when it does not exist or the drive knows no locks.
+/// Takes one of Cargo's locks. `None` when it does not exist or the drive knows no locks. A lock that cannot be opened,
+/// for example one of another user, may be held, so the item stays.
 fn try_build_lock(lock: &Path) -> Result<Option<File>, KeepReason> {
-	let Ok(file) = File::options().read(true).write(true).open(lock) else {
-		return Ok(None);
+	let file = match File::options().read(true).write(true).open(lock) {
+		Ok(file) => file,
+		Err(_) if fs::symlink_metadata(lock).is_err_and(|e| e.kind() == ErrorKind::NotFound) => return Ok(None),
+		Err(_) => return Err(KeepReason::Unreadable(lock.to_path_buf())),
 	};
 	match file.try_lock() {
 		Ok(()) => Ok(Some(file)),
@@ -348,7 +367,7 @@ fn inspect_on(
 	taking: Option<&mut Taking>,
 ) -> Result<u64, KeepReason> {
 	let locks = taking.is_some().then(|| Mutex::new(Vec::new()));
-	let entries_seen = taking.is_some().then(|| Mutex::new(HashSet::from([Seen::digest(path)])));
+	let entries_seen = taking.is_some().then(|| Mutex::new(HashSet::from([Seen::digest(path, meta)])));
 	let check = |path: &Path, meta: &fs::Metadata| inspect_entry(path, meta, home, cutoff_unix_secs, allow_repositories, locks.as_ref());
 	let mut total = check(path, meta)?;
 	if meta.is_dir() {
@@ -358,18 +377,21 @@ fn inspect_on(
 			match work {
 				Work::Folder(folder) => list_folder(&folder, more).map_err(|_| KeepReason::Unreadable(folder)),
 				Work::Entries(entries) => {
-					if let Some(seen) = &entries_seen {
-						let digests: Vec<u64> = entries.iter().map(|e| Seen::digest(e)).collect();
-						lock(seen).extend(digests);
-					}
+					let mut digests = Vec::new();
 					for inner in entries {
 						let Ok(meta) = fs::symlink_metadata(&inner) else {
 							return Err(KeepReason::Unreadable(inner));
 						};
 						bytes.fetch_add(check(&inner, &meta)?, Relaxed);
+						if entries_seen.is_some() {
+							digests.push(Seen::digest(&inner, &meta));
+						}
 						if meta.is_dir() {
 							more.push(Work::Folder(inner));
 						}
+					}
+					if let Some(seen) = &entries_seen {
+						lock(seen).extend(digests);
 					}
 					Ok(())
 				}
@@ -387,7 +409,7 @@ fn inspect_on(
 	}
 	if let (Some(taking), Some(locks), Some(seen)) = (taking, locks, entries_seen) {
 		taking.locks = locks.into_inner().unwrap_or_else(PoisonError::into_inner);
-		taking.entries = seen.into_inner().unwrap_or_else(PoisonError::into_inner);
+		taking.seen = Seen(seen.into_inner().unwrap_or_else(PoisonError::into_inner));
 	}
 	Ok(total)
 }
@@ -417,7 +439,8 @@ fn inspect_entry(
 		let taken = try_build_lock(path)?;
 		lock(locks).extend(taken);
 	}
-	if newest_unix_secs(meta) > cutoff_unix_secs {
+	// Dates are compared by the second, so the second of the scan itself counts as later.
+	if newest_unix_secs(meta) >= cutoff_unix_secs {
 		return Err(KeepReason::ChangedSinceScan(path.to_path_buf()));
 	}
 	if meta.file_type().is_symlink() {
@@ -900,7 +923,7 @@ mod tests {
 		let item = fx.0.join("item");
 		fs::create_dir_all(item.join("a")).unwrap();
 		fs::create_dir_all(item.join("b")).unwrap();
-		for name in ["a/1", "a/2", "b/3"] {
+		for name in ["a/1", "a/2", "a/4", "b/3"] {
 			fs::write(item.join(name), "1234").unwrap();
 		}
 		let scanned = current_unix_secs() + 5;
@@ -914,8 +937,13 @@ mod tests {
 		fs::write(fx.0.join("mine.txt"), "mine").unwrap();
 		fs::rename(fx.0.join("mine.txt"), item.join("a").join("mine.txt")).unwrap();
 		fs::create_dir(item.join("new")).unwrap();
+		// Swapped for another file of the same name, just as old.
+		let swapped = item.join("a").join("4");
+		fs::write(fx.0.join("older"), "other").unwrap();
+		fs::rename(fx.0.join("older"), &swapped).unwrap();
 
-		assert_eq!(remove_unit(&item, Some(&plan.seen)), (8, 3));
+		assert_eq!(remove_unit(&item, Some(&plan.seen)), (8, 4));
+		assert_eq!(fs::read_to_string(&swapped).unwrap(), "other");
 		assert_eq!(fs::read_to_string(item.join("a").join("mine.txt")).unwrap(), "mine");
 		assert!(item.join("a").join("1").exists() && item.join("new").exists());
 		assert!(!item.join("a").join("2").exists() && !item.join("b").exists());

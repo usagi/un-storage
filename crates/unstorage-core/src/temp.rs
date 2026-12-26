@@ -41,10 +41,28 @@ pub fn temp_depth(path: &str) -> Option<usize> {
 }
 
 /// Whether only a look at the disk can tell what may go: temporary files, a folder around the system's folder for them,
-/// or any other folder of that name.
+/// or anything in, around, or at another folder of that name.
 #[must_use]
-pub fn needs_live_check(path: &str, is_dir: bool) -> bool {
-	temp_depth(path).is_some() || temp_inside(path).is_some() || is_dir && parts(path).last().is_some_and(|n| is_temp_name(n))
+pub fn needs_live_check(tree: &ArenaTree, node: NodeId) -> bool {
+	let path = tree.node_path(node);
+	let is_folder = |n: NodeId| tree.flags[n.0 as usize].contains(NodeFlags::IS_DIR);
+	let above = parts(&path);
+	if temp_depth(&path).is_some()
+		|| temp_inside(&path).is_some()
+		|| above.iter().rev().skip(usize::from(!is_folder(node))).any(|n| is_temp_name(n))
+	{
+		return true;
+	}
+	let mut open = vec![node];
+	while let Some(n) = open.pop() {
+		for child in tree.children_of(n).filter(|&c| is_folder(c)) {
+			if is_temp_name(tree.node_name(child)) {
+				return true;
+			}
+			open.push(child);
+		}
+	}
+	false
 }
 
 /// The usual names of folders for temporary files.
@@ -93,7 +111,7 @@ pub fn idle_temp_parts(tree: &ArenaTree, node: NodeId) -> Option<Vec<NodeId>> {
 	};
 	let is_idle = |n: NodeId| {
 		let touched = tree.mtime_unix_secs[n.0 as usize];
-		touched > 0 && touched <= cutoff
+		touched > 0 && touched < cutoff
 	};
 	let is_shelf = |n: NodeId, depth: usize| is_temp_shelf(depth, tree.children_of(n).map(|c| (tree.node_name(c), is_folder(c))));
 
@@ -151,10 +169,25 @@ mod tests {
 		assert_eq!(temp_depth("D:/work/Temp/x"), None);
 		assert_eq!(temp_depth("D:/work/tmp"), None);
 		assert_eq!(temp_depth("C:/Users/workspace_user/AppData/Local/Temporary"), None);
-		assert!(needs_live_check("D:/work/Temp", true) && needs_live_check("C:/Windows/Temp/x", false));
-		assert!(!needs_live_check("D:/work/tmp", false) && !needs_live_check("D:/work", true));
+	}
+
+	#[test]
+	fn scripts_leave_everything_near_temporary_files_alone() {
+		let mut t = ArenaTree::with_capacity(8);
+		t.root_path = "D:/work".into();
+		let root = t.add_node(NodeId::NONE, "work", 0, 0, OLD, NodeFlags::IS_DIR);
+		let app = t.add_node(root, "app", 0, 0, OLD, NodeFlags::IS_DIR);
+		let temp = t.add_node(app, "Temp", 0, 0, OLD, NodeFlags::IS_DIR);
+		let job = t.add_node(temp, "job", 0, 0, OLD, NodeFlags::IS_DIR);
+		let file = t.add_node(job, "a.bin", 1, 1, OLD, NodeFlags::default());
+		let other = t.add_node(root, "other", 0, 0, OLD, NodeFlags::IS_DIR);
+		let named = t.add_node(other, "tmp", 1, 1, OLD, NodeFlags::default());
+		assert!([root, app, temp, job, file].into_iter().all(|n| needs_live_check(&t, n)));
+		assert!(![other, named].into_iter().any(|n| needs_live_check(&t, n)));
+
 		let system = std::env::temp_dir();
-		assert!(needs_live_check(&system.parent().unwrap().to_string_lossy(), true));
+		t.root_path = system.parent().unwrap().to_string_lossy().into_owned();
+		assert!(needs_live_check(&t, root));
 	}
 
 	#[test]

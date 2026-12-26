@@ -75,7 +75,11 @@ Rust `target/` offers four choices, each wider than the one above. If you change
 - **Keep only the programs** — built programs and the libraries next to them stay, so your apps still start. Programs built in `examples` stay, too. Intermediates and debug symbols go, and the next build starts from scratch.
 - **All build output** — programs go, too. Used only when you pick it.
 
-Files you put in `target/` yourself stay whatever you choose. Only `deps`, `build`, `incremental`, and `.fingerprint` are Cargo's own workplaces: anything you put in there goes with them.
+Files you put in `target/` yourself stay whatever you choose. The exceptions are places and names that cannot be told from Cargo's own:
+
+- `deps`, `build`, `incremental`, and `.fingerprint` are Cargo's workplaces. Anything you put in there goes with them.
+- `doc` is where documentation is written. Anything in `static.files`, and any file of a web page (`html`, `js`, `css`, `json`, `woff2`, `svg`), goes even if you put it there.
+- A file named like something that was built, with only another extension (`app.pdb` next to `app.exe`), counts as made by Cargo.
 
 </details>
 
@@ -134,17 +138,18 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 - It starts with what costs least to lose: compiler intermediates and display caches of apps, gathered from all projects. If that is not enough, it offers output nobody used for 7 days.
 - The button opens a list of places and sizes. You can look at every place, and nothing is deleted until you confirm it there.
 - These items are **not held in custody and cannot be restored**. Holding them would keep them on the same drive and free nothing.
-- Anything being built, anything changed since the scan, and files you put into `target/` yourself stay. A cache known only by its name is not deleted here unless it lies in a folder for app data, such as `AppData`.
+- Anything being built, anything changed since the scan, and files you put into `target/` yourself stay. A cache known only by a common name is not deleted here unless it lies in a folder for app data, such as `AppData`. Those of Python tools (`__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`) may go wherever they are.
 
 </details>
 
 <details>
 <summary>Seven-Day Custody (Restore / Free Now)</summary>
 
-- Cleaned items are not deleted. They move into a `UNStorage-Custody` folder on the same drive, without being copied, so even large items take little time and nothing inside changes. On the system drive this is `%LOCALAPPDATA%\UNStorage\UNStorage-Custody`; on other drives it is a folder with your user name inside `UNStorage-Custody` at the drive root.
+- Cleaned items are not deleted. They move into a `UNStorage-Custody` folder on the same drive, without being copied, so even large items take little time and nothing inside changes. On the drive that holds `%LOCALAPPDATA%` (usually `C:`) this is `%LOCALAPPDATA%\UNStorage\UNStorage-Custody`; on other drives it is a folder with your user name inside `UNStorage-Custody` at the drive root.
 - **Restore** puts an item back. If something newer has the same name, nothing is replaced and the item stays in custody.
 - **Free Now** deletes an item permanently after a confirmation.
 - Free space does not grow while items are held. Items older than 7 days are deleted permanently the next time U.N. Storage opens, and the release is recorded in **History**.
+- Anything that arrives or changes while an item is being deleted stays, too.
 - Items that changed while they were held, items that cannot be shown to be unchanged (such as those held by 0.5.0 or earlier), and items that could not go back are not deleted after 7 days. They are marked **Kept**, and you decide whether to restore them or free the space.
 - Items inside WSL2 go to that distribution's own Trash.
 - `unstorage custody` lists held items; `unstorage custody restore <id>` moves one back.

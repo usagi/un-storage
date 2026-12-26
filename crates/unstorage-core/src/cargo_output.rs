@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use crate::place::parts;
 use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId};
 
 const MAX_CONTAINER_DEPTH: u8 = 6;
@@ -120,21 +121,27 @@ pub fn analyze_cargo_output(tree: &ArenaTree, root: NodeId) -> CargoOutput {
 /// Taking `node` as a whole would take them along.
 #[must_use]
 pub fn foreign_in_build(tree: &ArenaTree, node: NodeId) -> Vec<NodeId> {
-	let mut root = node;
-	while !matches!(
-		tree.evidence[root.0 as usize],
-		ClassificationEvidence::RustCargoTarget | ClassificationEvidence::CachedirTagBuildOutput
-	) {
-		root = tree.parent[root.0 as usize];
-		if !root.is_some() {
-			// The scan may have begun inside a build directory, for example at `target/<triple>`.
-			if !is_profile(tree, node) && !holds_profiles(tree, node) {
-				return Vec::new();
-			}
-			root = node;
+	// The scan may have begun inside a build directory, for example at `target/debug`. Nothing marks that one as a whole,
+	// so the outermost folder that looks like one counts.
+	let (mut root, mut at) = (None, node);
+	while at.is_some() {
+		let is_marked = matches!(
+			tree.evidence[at.0 as usize],
+			ClassificationEvidence::RustCargoTarget | ClassificationEvidence::CachedirTagBuildOutput
+		) || tree
+			.children_of(at)
+			.any(|c| tree.node_name(c) == ".rustc_info.json" && !is_dir(tree, c));
+		if is_marked || is_profile(tree, at) || holds_profiles(tree, at) {
+			root = Some(at);
+		}
+		if is_marked {
 			break;
 		}
+		at = tree.parent[at.0 as usize];
 	}
+	let Some(root) = root else {
+		return Vec::new();
+	};
 	let mut foreign = analyze_cargo_output(tree, root).foreign_nodes();
 	foreign.retain(|&n| tree.is_ancestor(node, n, false));
 	foreign
@@ -162,7 +169,13 @@ fn visit_container(tree: &ArenaTree, dir: NodeId, prefix: &str, depth: u8, out: 
 		} else if depth < MAX_CONTAINER_DEPTH && holds_profiles(tree, child) {
 			visit_container(tree, child, &format!("{label}/"), depth + 1, out);
 		} else if is_rustdoc(tree, child) {
-			out.owned.push(child);
+			for part in tree.children_of(child) {
+				let before = out.foreign.len();
+				placed_in_docs(tree, part, &mut out.foreign);
+				if out.foreign.len() == before {
+					out.owned.push(part);
+				}
+			}
 		} else {
 			out.foreign.push(child);
 		}
@@ -170,9 +183,9 @@ fn visit_container(tree: &ArenaTree, dir: NodeId, prefix: &str, depth: u8, out: 
 }
 
 fn inspect_profile(tree: &ArenaTree, dir: NodeId, label: String) -> CargoProfile {
-	let (mut owned, mut foreign) = split_artifacts(tree, dir);
+	let (mut owned, mut foreign) = split_artifacts(tree, dir, &[".fingerprint", "build", "deps", EXAMPLES, "incremental"]);
 	if let Some(at) = owned.iter().position(|&n| is_dir(tree, n) && tree.node_name(n) == EXAMPLES) {
-		let (built, placed) = split_artifacts(tree, owned[at]);
+		let (built, placed) = split_artifacts(tree, owned[at], &[]);
 		if !placed.is_empty() {
 			owned.swap_remove(at);
 			owned.extend(built);
@@ -187,13 +200,13 @@ fn inspect_profile(tree: &ArenaTree, dir: NodeId, label: String) -> CargoProfile
 	}
 }
 
-/// What Cargo put into a folder of artifacts, and what something else did.
-fn split_artifacts(tree: &ArenaTree, dir: NodeId) -> (Vec<NodeId>, Vec<NodeId>) {
+/// What Cargo put into a folder of artifacts, and what something else did. `folders` names those that Cargo makes there.
+fn split_artifacts(tree: &ArenaTree, dir: NodeId, folders: &[&str]) -> (Vec<NodeId>, Vec<NodeId>) {
 	// Cargo writes `<artifact>.d` next to every uplifted artifact, so a file without one was put there by something else.
 	let artifact_stems: HashSet<String> = tree
 		.children_of(dir)
 		.filter(|&c| !is_dir(tree, c))
-		.filter_map(|c| tree.node_name(c).strip_suffix(".d").map(normalized_stem))
+		.filter_map(|c| tree.node_name(c).strip_suffix(".d").map(normalized))
 		.collect();
 	let mut owned = Vec::new();
 	let mut foreign = Vec::new();
@@ -207,9 +220,9 @@ fn split_artifacts(tree: &ArenaTree, dir: NodeId) -> (Vec<NodeId>, Vec<NodeId>) 
 		}
 		let name = tree.node_name(child);
 		let is_owned = if is_dir(tree, child) {
-			matches!(name, ".fingerprint" | "build" | "deps" | EXAMPLES | "incremental")
+			folders.contains(&name)
 		} else {
-			is_cargo_marker(name) || (is_artifact_name(name) && artifact_stems.contains(&normalized_stem(name)))
+			is_cargo_marker(name) || artifact_stem(name).is_some_and(|stem| artifact_stems.contains(&normalized(stem)))
 		};
 		if is_owned {
 			owned.push(child);
@@ -248,15 +261,42 @@ fn is_profile(tree: &ArenaTree, dir: NodeId) -> bool {
 }
 
 fn holds_profiles(tree: &ArenaTree, dir: NodeId) -> bool {
-	let mut any = false;
+	let (mut any, mut has_manifest) = (false, false);
 	for child in tree.children_of(dir) {
 		if is_dir(tree, child) {
 			any |= is_profile(tree, child);
 		} else if tree.node_name(child) == "Cargo.toml" {
-			return false;
+			has_manifest = true;
 		}
 	}
-	any
+	// A project may keep profiles of its own next to its manifest. Inside `target`, a manifest is just one more file.
+	any && (!has_manifest || lies_in_target(tree, dir))
+}
+
+/// Judged by the real path, because the scan may have begun inside `target`.
+fn lies_in_target(tree: &ArenaTree, dir: NodeId) -> bool {
+	parts(&tree.node_path(dir)).iter().rev().skip(1).any(|p| *p == "target")
+}
+
+/// Adds what rustdoc did not write below `node`. It writes web pages with their scripts, styles, fonts, and icons.
+fn placed_in_docs(tree: &ArenaTree, node: NodeId, foreign: &mut Vec<NodeId>) {
+	let mut open = vec![node];
+	while let Some(n) = open.pop() {
+		let name = tree.node_name(n);
+		if is_unreadable_or_link(tree, n) {
+			foreign.push(n);
+		} else if is_dir(tree, n) {
+			// Its files carry a digest in their names and include the licenses of the fonts.
+			if name != "static.files" {
+				open.extend(tree.children_of(n));
+			}
+		} else if !holds_nothing(tree, n) {
+			let ending = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+			if !matches!(ending, "html" | "js" | "css" | "json" | "woff2" | "svg") {
+				foreign.push(n);
+			}
+		}
+	}
 }
 
 fn is_rustdoc(tree: &ArenaTree, dir: NodeId) -> bool {
@@ -279,13 +319,22 @@ fn is_cargo_marker(name: &str) -> bool {
 	)
 }
 
-fn is_artifact_name(name: &str) -> bool {
-	name.rsplit_once('.').is_none_or(|(_, ext)| {
-		matches!(
-			ext,
-			"d" | "exe" | "dll" | "pdb" | "lib" | "exp" | "rlib" | "rmeta" | "so" | "dylib" | "a" | "wasm" | "dwp"
-		)
-	})
+/// The name of the crate in the file name of an artifact. Anything left over, as in `app.backup.pdb`, stays part of it
+/// and so matches no crate. `None` for files that Cargo never makes.
+fn artifact_stem(name: &str) -> Option<&str> {
+	for ending in [".dll.lib", ".dll.exp", ".dll.a"] {
+		if let Some(stem) = name.strip_suffix(ending) {
+			return Some(stem);
+		}
+	}
+	let Some((stem, ext)) = name.rsplit_once('.') else {
+		return Some(name);
+	};
+	matches!(
+		ext,
+		"d" | "exe" | "dll" | "pdb" | "lib" | "exp" | "rlib" | "rmeta" | "so" | "dylib" | "a" | "wasm" | "dwp"
+	)
+	.then_some(stem)
 }
 
 /// Unix programs carry no extension.
@@ -296,8 +345,9 @@ fn is_program(name: &str) -> bool {
 			.is_none_or(|(_, ext)| matches!(ext, "exe" | "dll" | "so" | "dylib" | "wasm"))
 }
 
-fn normalized_stem(name: &str) -> String {
-	name.split('.').next().unwrap_or(name).replace('-', "_")
+/// Cargo writes `my-app.exe` next to `my_app.pdb`.
+fn normalized(stem: &str) -> String {
+	stem.replace('-', "_")
 }
 
 #[cfg(test)]
@@ -439,6 +489,85 @@ mod tests {
 		let mine = file(&mut t, root, "mine.txt");
 		finish(&mut t);
 		assert_eq!(foreign_in_build(&t, root), [mine]);
+	}
+
+	#[test]
+	fn own_files_that_look_like_build_output_are_told_apart() {
+		let mut t = ArenaTree::with_capacity(96);
+		let target = project(&mut t);
+		let debug = profile(&mut t, target, "debug");
+		for f in ["plugin.d", "plugin.dll", "plugin.dll.lib", "plugin.dll.exp"] {
+			file(&mut t, debug, f);
+		}
+		let saved = file(&mut t, debug, "my_app.backup.pdb");
+		let examples = dir(&mut t, debug, "examples");
+		for f in ["demo.d", "demo.exe"] {
+			file(&mut t, examples, f);
+		}
+		let saved_example = file(&mut t, examples, "demo.old.pdb");
+		let own_folder = dir(&mut t, examples, "build");
+		file(&mut t, own_folder, "notes.txt");
+		let doc = dir(&mut t, target, "doc");
+		file(&mut t, doc, "crates.js");
+		let fonts = dir(&mut t, doc, "static.files");
+		file(&mut t, fonts, "LICENSE-1a2b.md");
+		let krate = dir(&mut t, doc, "app");
+		file(&mut t, krate, "index.html");
+		let paper = file(&mut t, krate, "paper.pdf");
+		finish(&mut t);
+
+		let mine = [saved, saved_example, own_folder, paper];
+		let mut foreign = foreign_in_build(&t, target);
+		foreign.sort_unstable_by_key(|n| n.0);
+		assert_eq!(foreign, mine);
+		let plan = analyze_rust_target_trim(&t, target, NOW, 7);
+		for nodes in [&plan.intermediate_nodes, &plan.full_clean_nodes] {
+			for victim in mine {
+				assert!(!covered(&t, nodes, victim), "{} was offered", t.node_name(victim));
+			}
+		}
+		let pages = t.children_of(doc).find(|&n| t.node_name(n) == "crates.js").unwrap();
+		assert!(covered(&t, &plan.full_clean_nodes, pages));
+	}
+
+	#[test]
+	fn own_files_are_noticed_wherever_in_target_the_scan_began() {
+		for (path, name) in [
+			("C:/work/app/target/debug", "debug"),
+			("C:/work/app/target/x86_64-pc-windows-msvc", "x86_64-pc-windows-msvc"),
+		] {
+			let mut t = ArenaTree::with_capacity(64);
+			t.root_path = path.into();
+			t.scanned_at_unix_secs = NOW;
+			let above = t.add_node(NodeId::NONE, name, 0, 0, OLD, NodeFlags::IS_DIR);
+			let debug = if name == "debug" {
+				for (f, flags) in [(".cargo-build-lock", NodeFlags::default()), ("deps", NodeFlags::IS_DIR)] {
+					t.add_node(above, f, 0, 0, OLD, flags);
+				}
+				above
+			} else {
+				// A project unpacked into the build directory.
+				file(&mut t, above, "Cargo.toml");
+				profile(&mut t, above, "debug")
+			};
+			let examples = dir(&mut t, debug, "examples");
+			let mine = file(&mut t, examples, "mine.txt");
+			finish(&mut t);
+			assert_eq!(foreign_in_build(&t, examples), [mine], "{path}");
+			assert!(foreign_in_build(&t, above).contains(&mine), "{path}");
+		}
+
+		// `target` itself, with nothing but another platform's output in it.
+		let mut t = ArenaTree::with_capacity(64);
+		t.root_path = "C:/work/app/target".into();
+		t.scanned_at_unix_secs = NOW;
+		let target = t.add_node(NodeId::NONE, "target", 0, 0, OLD, NodeFlags::IS_DIR);
+		file(&mut t, target, ".rustc_info.json");
+		let triple = dir(&mut t, target, "x86_64-pc-windows-msvc");
+		profile(&mut t, triple, "debug");
+		let mine = file(&mut t, target, "mine.txt");
+		finish(&mut t);
+		assert_eq!(foreign_in_build(&t, target), [mine]);
 	}
 
 	#[test]

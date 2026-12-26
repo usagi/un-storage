@@ -39,7 +39,7 @@ Every scan leaves a small record of names and sizes. The next scan points at the
 
 ### Holds things for seven days
 
-Tidied items move into a holding folder on the same drive without being copied. Put them back with one click, or free the space right away. After seven days they are deleted the next time the app opens.
+Tidied items move into a holding folder on the same drive without being copied. Put them back with one click, or free the space right away. After seven days they are deleted the next time the app opens. Anything that changed while it was held stays until you decide.
 
 ### Makes room when a drive is nearly full
 
@@ -69,7 +69,7 @@ When little space is left, the app gathers what costs least to lose from the who
 | [`crates/unstorage-scan`](crates/unstorage-scan) | Parallel Windows / GNU/Linux metadata scanner, Safe Rust MS-VHDX + `ext4` inspector, and non-destructive Steam manifest advisor |
 | [`crates/unstorage-mcp`](crates/unstorage-mcp) | Scoped read-only & basket-staging Model Context Protocol (`stdio`, JSON-RPC 2.0) server |
 | [`crates/unstorage-gui`](crates/unstorage-gui) | Native desktop observatory built on `UNUIT` (`--features observatory`) |
-| [`crates/unstorage-cli`](crates/unstorage-cli) | `unstorage` CLI (`scan`, `vhdx`, `inspect`, `diff`, `export`, `suggest`, `mcp`) |
+| [`crates/unstorage-cli`](crates/unstorage-cli) | `unstorage` CLI (`scan`, `volumes`, `vhdx`, `inspect`, `ecosystem`, `diff`, `export`, `suggest`, `plan`, `custody`, `mcp`) |
 
 ## Build & Test
 
