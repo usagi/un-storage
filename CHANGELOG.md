@@ -19,7 +19,8 @@ All notable changes to **U.N. Storage** are documented in this file.
 - **WSL2**: a disk is matched to its distribution by its full path, and its files are read from that distribution, never from the default one. Compacting no longer shuts down WSL as a whole.
 - **Moving to another drive**: an item that changed after the scan is not moved, nor is one to which something was added before the copy began, and a file that changes after it was copied stays where it was. The original also stays if its copy is gone or was replaced, empty folders included.
 - **Saved scripts** look at the disk when they run and skip what changed after the scan. They do not notice another item with older dates in the same place, which the app does. They leave repositories and folders with temporary files alone, and anything inside a folder named `Temp` or `tmp`, because only the app can tell what is in use. The totals at the top count only what the script does.
-- **Inside WSL2**, builds wait until a cleanup is over, and what lies in `/tmp` or `/var/tmp` stays if it was used in the last seven days. If the Trash of WSL is on another file system, the item stays and the reason is shown.
+- **Inside WSL2**, builds wait until a cleanup is over, and what lies in `/tmp` stays if it was used in the last seven days. If the Trash of WSL is on another file system, the item stays and the reason is shown.
+- **Moving out of WSL2** no longer leaves empty folders behind.
 - **Copied WSL commands** name the distribution they are for and no longer shut down WSL as a whole.
 - **Changing how far a `target/` is cleaned** no longer drops a part you had set to move to another drive.
 - **Tidy Up** is one list, sorted by how much can go, instead of seven categories. A row shows one number: what goes into the Basket. Rust `target/` folders say what happens after each choice, and changing it updates the Basket at once.

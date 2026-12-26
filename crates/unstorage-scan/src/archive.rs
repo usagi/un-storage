@@ -183,10 +183,13 @@ fn state(path: &Path, meta: &fs::Metadata) -> Result<State, String> {
 	} else {
 		Some((meta.len(), meta.modified().map_err(|e| e.to_string())?))
 	};
+	let number = number(path, meta);
+	// The share of WSL2 gives a folder a new creation date whenever something in it goes. Its number tells enough.
+	let is_known = file.is_none() && number.is_some();
 	Ok(State {
 		file,
-		created: meta.created().ok(),
-		number: number(path, meta),
+		created: if is_known { None } else { meta.created().ok() },
+		number,
 	})
 }
 

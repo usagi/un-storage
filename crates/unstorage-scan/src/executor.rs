@@ -861,12 +861,11 @@ pub fn validate_wsl_guest_delete_path(guest_path: &str) -> Result<(), String> {
 }
 
 /// The folder inside WSL2 that has to be idle for seven days before `guest_path` may go. `None` when nothing around it
-/// is meant for temporary files. A folder in `/tmp` or `/var/tmp` stays in one piece, whichever part of it was picked.
+/// is meant for temporary files. A folder in `/tmp` stays in one piece, whichever part of it was picked.
 fn wsl_temp_around(guest_path: &str) -> Option<String> {
 	let segs: Vec<&str> = guest_path.split('/').filter(|s| !s.is_empty()).collect();
 	match segs[..] {
 		["tmp", first, ..] => Some(format!("/tmp/{first}")),
-		["var", "tmp", first, ..] => Some(format!("/var/tmp/{first}")),
 		[.., last] if is_temp_name(last) => Some(guest_path.to_owned()),
 		_ => None,
 	}
@@ -1063,9 +1062,9 @@ esac"#;
 
 /// Refuses a target that changed or holds a repository. Runs under the locks, right before the change itself.
 #[cfg(any(windows, test))]
-const WSL_CHECK: &str = r#"unchanged() {
-	# The second of the scan itself counts as later.
-	SINCE="@$((CUTOFF - 1)).999999999"
+const WSL_CHECK: &str = r#"# The second of the scan itself counts as later.
+SINCE="@$((CUTOFF - 1)).999999999"
+unchanged() {
 	CHANGED="$(find "$AROUND" \( -newermt "$SINCE" -o -newerct "$SINCE" \) -print -quit)"
 	if [ -n "$CHANGED" ]; then
 		echo "$WHY: $CHANGED" >&2
@@ -1082,43 +1081,45 @@ if [ "$REPOS" != allow ]; then
 fi
 "#;
 
-/// Notes every entry before the last look at the dates and compares each with that note right before it goes. Whatever
-/// comes, changes, or is swapped later stays. Prints how many entries went, how many are there now, and their bytes.
+/// Looks at every entry once more right before it goes. Whatever comes, changes, or is swapped after the check gets a new
+/// status date, which nobody can set back, and stays. Prints how many entries went, how many are there now, and their
+/// bytes.
 #[cfg(any(windows, test))]
 const WSL_DELETE: &str = r#"W="$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d)"
-export W
 trap 'rm -rf -- "$W"' EXIT
-# A file with several names changes its status date whenever one of them goes, so that date counts for the others only.
-ONE='%i,%s,%T@,%C@ %p\0'
-MANY='%i,%s,%T@ %p\0'
-FOLDER='%i %p\0'
-find "$TARGET" -xdev ! -type d -links 1 ! -name .cargo-lock ! -name .cargo-build-lock ! -name .cargo-artifact-lock -printf "$ONE" > "$W/one"
-find "$TARGET" -xdev ! -type d -links +1 ! -name .cargo-lock ! -name .cargo-build-lock ! -name .cargo-artifact-lock -printf "$MANY" > "$W/many"
-find "$TARGET" -xdev ! -type d \( -name .cargo-lock -o -name .cargo-build-lock -o -name .cargo-artifact-lock \) -printf "$MANY" > "$W/locks"
+# When one name of a file goes, the status date of its other names changes, and so does that of a folder when something
+# in it goes. Those are known by their numbers instead.
+find "$TARGET" -xdev ! -type d -links +1 -printf '%i %p\0' > "$W/many"
 # In reverse order, whatever lies in a folder comes before it.
-find "$TARGET" -xdev -type d -printf "$FOLDER" | sort -z -r -k 2 > "$W/folders"
+find "$TARGET" -xdev -type d -printf '%i %p\0' | sort -z -r -k 2 > "$W/folders"
 unchanged
 cat > "$W/batch" <<'BATCH'
-FORMAT="$1"
-TAKE="$2"
-shift 2
-printf '%s\0' "$@" | sort -z > "$W/was"
-printf '%s\0' "$@" | sed -z 's/^[^ ]* //' | xargs -0 sh -c 'find "$@" -maxdepth 0 -printf "$0"' "$FORMAT" 2>/dev/null |
-	sort -z | comm -z -12 "$W/was" - | sed -z 's/^[^ ]* //' | sort -z -r | xargs -0 -r $TAKE -- 2>/dev/null
+WHICH="$1"
+shift
+NUMBERS=-false
+for E; do
+	NUMBERS="$NUMBERS -o -inum ${E%% *}"
+	shift
+	set -- "$@" "${E#* }"
+done
+exec find "$@" -maxdepth 0 \( $NUMBERS \) $WHICH -delete -printf .
 BATCH
 take() {
-	xargs -0 -r -n 256 sh "$W/batch" "$1" "$2" < "$3" || true
+	xargs -0 -r -n 128 sh "$W/batch" "$1" < "$2" || true
 }
-take "$ONE" 'rm -f' "$W/one"
-take "$MANY" 'rm -f' "$W/many"
-# Without its lock, a folder is open to the next build, so locks go last, and only when nothing else stayed.
-OTHERS="$(find "$TARGET" -xdev ! -type d ! -name .cargo-lock ! -name .cargo-build-lock ! -name .cargo-artifact-lock -print -quit)"
-if [ -z "$OTHERS" ]; then
-	take "$MANY" 'rm -f' "$W/locks"
-fi
-take "$FOLDER" rmdir "$W/folders"
-GONE="$(sed -z 's/^[^ ]* //' "$W/one" "$W/many" "$W/locks" "$W/folders" |
-	xargs -0 -r sh -c 'for F; do [ -e "$F" ] || [ -L "$F" ] || printf .; done' sh | wc -c)"
+others() {
+	find "$TARGET" -xdev ! -type d ! -name .cargo-lock ! -name .cargo-build-lock ! -name .cargo-artifact-lock "$@"
+}
+{
+	others -links 1 ! -newermt "$SINCE" ! -newerct "$SINCE" -delete -printf . || true
+	take "! -type d ! -newermt $SINCE" "$W/many"
+	# Without its lock, a folder is open to the next build, so locks go last, and only when nothing else stayed.
+	if [ -z "$(others -print -quit)" ]; then
+		find "$TARGET" -xdev ! -type d ! -newermt "$SINCE" ! -newerct "$SINCE" -delete -printf . || true
+	fi
+	take "-type d -empty" "$W/folders"
+} > "$W/gone" 2>/dev/null
+GONE="$(wc -c < "$W/gone")"
 if [ -e "$TARGET" ]; then
 	echo "$GONE $(find "$TARGET" -xdev -printf . | wc -c) $(du -s -x -B1 -- "$TARGET" | cut -f1)"
 else
@@ -1978,7 +1979,6 @@ mod tests {
 	fn temporary_files_inside_wsl_need_seven_idle_days() {
 		assert_eq!(wsl_temp_around("/tmp/job/out/a.o").as_deref(), Some("/tmp/job"));
 		assert_eq!(wsl_temp_around("/home/me/app/tmp").as_deref(), Some("/home/me/app/tmp"));
-		assert_eq!(wsl_temp_around("/var/tmp/job/a.o").as_deref(), Some("/var/tmp/job"));
 		assert_eq!(wsl_temp_around("/home/me/app/target"), None);
 	}
 
