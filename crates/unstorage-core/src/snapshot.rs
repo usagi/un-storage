@@ -346,6 +346,7 @@ fn decode_unsnap_payload(
 		logical_bytes,
 		allocated_bytes,
 		mtime_unix_secs,
+		stamp: vec![0; node_count],
 		descendant_count: vec![0; node_count],
 		flags,
 		category,

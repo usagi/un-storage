@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::disposal::Seen;
 use crate::executor::is_symlink_or_reparse;
 
 /// Enough to tell one entry from another that took its place.
@@ -24,7 +25,7 @@ struct Copied {
 	source: PathBuf,
 	destination: PathBuf,
 	before: State,
-	/// What the finished copy looked like. `None` for a copy that broke off and left nothing.
+	/// What the finished copy looked like. `None` when it is gone, or when what is there now was not made here.
 	arrived: Option<State>,
 }
 
@@ -45,12 +46,24 @@ pub(crate) struct VerifiedCopy {
 	copied: Vec<Copied>,
 }
 
+/// What became of an original after its copy was finished.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Moved {
+	/// Lengths of the files that went.
+	pub bytes: u64,
+	/// Entries that had to stay.
+	pub left_count: usize,
+}
+
 /// Copies `source` to `destination`, which must not exist, and checks that the original did not change meanwhile.
+/// Anything there that `checked` does not cover ends the copy: nobody has agreed to move it.
 /// After a failure the original is untouched and the unfinished copy is gone.
-pub(crate) fn copy_and_verify(source: &Path, destination: &Path) -> Result<VerifiedCopy, String> {
+pub(crate) fn copy_and_verify(source: &Path, destination: &Path, checked: &Seen) -> Result<VerifiedCopy, String> {
 	let mut copy = VerifiedCopy::default();
 	let device = device(&stat(source)?);
-	let done = copy.add(source, destination, device).and_then(|()| copy.ensure_unchanged(source));
+	let done = copy
+		.add(source, destination, device, checked)
+		.and_then(|()| copy.ensure_unchanged(source));
 	match done {
 		Ok(()) => Ok(copy),
 		Err(e) => {
@@ -64,10 +77,13 @@ pub(crate) fn copy_and_verify(source: &Path, destination: &Path) -> Result<Verif
 }
 
 impl VerifiedCopy {
-	fn add(&mut self, source: &Path, destination: &Path, device: Option<u64>) -> Result<(), String> {
+	fn add(&mut self, source: &Path, destination: &Path, device: Option<u64>, checked: &Seen) -> Result<(), String> {
 		let meta = stat(source)?;
 		if is_symlink_or_reparse(&meta) || self::device(&meta) != device {
 			return Err(format!("リンクや別のドライブが中にあるため、写せません（{}）", source.display()));
+		}
+		if !checked.covers(source, &meta) {
+			return Err(format!("確かめた後に増えたか、変わりました（{}）", source.display()));
 		}
 		// Names that differ only in case are one name on most Windows drives. Never write over the first one.
 		if fs::symlink_metadata(destination).is_ok() {
@@ -82,7 +98,7 @@ impl VerifiedCopy {
 			let done = inside.map_err(problem).and_then(|entries| {
 				entries
 					.iter()
-					.try_for_each(|e| self.add(&e.path(), &destination.join(e.file_name()), device))
+					.try_for_each(|e| self.add(&e.path(), &destination.join(e.file_name()), device, checked))
 			});
 			self.copied.push(Copied {
 				source: source.to_path_buf(),
@@ -93,13 +109,10 @@ impl VerifiedCopy {
 			return done;
 		}
 		let before = state(source, &meta)?;
+		// The number tells later whether what lies there is the file made here, or one that somebody else put there.
+		let made = make_empty(destination).map_err(problem)?;
 		let done = fs::copy(source, destination);
-		// Windows takes a broken copy away by itself. Whatever is there after that is not ours.
-		let arrived = if done.is_err() && cfg!(windows) {
-			None
-		} else {
-			look(destination).ok()
-		};
+		let arrived = look(destination).ok().filter(|now| now.number == made);
 		let is_complete = arrived.as_ref().and_then(|a| a.file).is_some_and(|(len, _)| len == meta.len());
 		self.copied.push(Copied {
 			source: source.to_path_buf(),
@@ -134,18 +147,18 @@ impl VerifiedCopy {
 		self.copied.len()
 	}
 
-	/// Removes the original, item by item and only what is still the same on both sides. Returns how many had to stay
-	/// and how many bytes those hold.
-	pub(crate) fn remove_original(&self) -> (usize, u64) {
-		let mut left = (0, 0);
+	/// Removes the original, item by item and only what is still the same on both sides.
+	pub(crate) fn remove_original(&self) -> Moved {
+		let mut moved = Moved::default();
 		for c in &self.copied {
 			let is_same = look(&c.source).is_ok_and(|now| now == c.before) && c.is_in_place();
 			if !is_same || remove(&c.source, c.is_file()).is_err() {
-				left.0 += 1;
-				left.1 += c.before.file.map_or(0, |(len, _)| len);
+				moved.left_count += 1;
+			} else {
+				moved.bytes += c.before.file.map_or(0, |(len, _)| len);
 			}
 		}
-		left
+		moved
 	}
 }
 
@@ -177,15 +190,24 @@ fn state(path: &Path, meta: &fs::Metadata) -> Result<State, String> {
 	})
 }
 
+/// Makes a new file, never opening one that is there already, and returns its number.
+fn make_empty(path: &Path) -> std::io::Result<Option<u64>> {
+	let file = fs::File::options().write(true).create_new(true).open(path)?;
+	#[cfg(windows)]
+	return Ok(winapi_util::file::information(&file).ok().map(|i| i.file_index()));
+	#[cfg(unix)]
+	return Ok(Some(std::os::unix::fs::MetadataExt::ino(&file.metadata()?)));
+}
+
 #[cfg(unix)]
 #[allow(clippy::unnecessary_wraps)]
-fn number(_: &Path, meta: &fs::Metadata) -> Option<u64> {
+pub(crate) fn number(_: &Path, meta: &fs::Metadata) -> Option<u64> {
 	Some(std::os::unix::fs::MetadataExt::ino(meta))
 }
 
 /// `None` on drives that number nothing.
 #[cfg(windows)]
-fn number(path: &Path, _: &fs::Metadata) -> Option<u64> {
+pub(crate) fn number(path: &Path, _: &fs::Metadata) -> Option<u64> {
 	identity(path).map(|(number, _)| number)
 }
 
@@ -241,25 +263,25 @@ mod tests {
 		fs::create_dir_all(&from).unwrap();
 		fs::write(from.join("a.txt"), "a").unwrap();
 		fs::write(from.join("b.txt"), "b").unwrap();
-		let copy = copy_and_verify(&from, &to).unwrap();
+		let copy = copy_and_verify(&from, &to, &Seen::look(&from).unwrap()).unwrap();
 		fs::write(from.join("b.txt"), "newer").unwrap();
-		assert_eq!(copy.remove_original(), (2, 1));
+		assert_eq!(copy.remove_original().left_count, 2);
 		assert!(!from.join("a.txt").exists());
 		assert_eq!(fs::read_to_string(from.join("b.txt")).unwrap(), "newer");
 
 		// The copy is gone or was replaced before its original went: the original stays.
 		let to = base.join("again");
 		fs::write(from.join("c.txt"), "c").unwrap();
-		let copy = copy_and_verify(&from, &to).unwrap();
+		let copy = copy_and_verify(&from, &to, &Seen::look(&from).unwrap()).unwrap();
 		fs::remove_file(to.join("b.txt")).unwrap();
 		fs::write(to.join("c.txt"), "somebody else's").unwrap();
-		assert_eq!(copy.remove_original(), (3, 6));
+		assert_eq!(copy.remove_original().left_count, 3);
 		assert!(from.join("b.txt").exists() && from.join("c.txt").exists());
 
 		// Not even the same size and date make another file the copy, and an empty folder counts, too.
 		let to = base.join("third");
 		fs::create_dir(from.join("empty")).unwrap();
-		let copy = copy_and_verify(&from, &to).unwrap();
+		let copy = copy_and_verify(&from, &to, &Seen::look(&from).unwrap()).unwrap();
 		let date = fs::metadata(to.join("c.txt")).unwrap().modified().unwrap();
 		fs::rename(to.join("c.txt"), base.join("moved.txt")).unwrap();
 		std::thread::sleep(std::time::Duration::from_millis(20));
@@ -272,7 +294,7 @@ mod tests {
 			.unwrap();
 		fs::rename(base.join("other.txt"), to.join("c.txt")).unwrap();
 		fs::remove_dir(to.join("empty")).unwrap();
-		assert_eq!(copy.remove_original(), (3, 1));
+		assert_eq!(copy.remove_original().left_count, 3);
 		assert!(from.join("c.txt").exists() && from.join("empty").exists() && !from.join("b.txt").exists());
 		fs::remove_dir_all(&base).unwrap();
 	}
@@ -305,7 +327,13 @@ mod tests {
 		let mut rights = fs::metadata(&locked).unwrap().permissions();
 		rights.set_readonly(true);
 		fs::set_permissions(&locked, rights).unwrap();
-		assert_eq!(copy_and_verify(&src, &dst).unwrap().remove_original(), (0, 0));
+		assert_eq!(
+			copy_and_verify(&src, &dst, &Seen::look(&src).unwrap())
+				.unwrap()
+				.remove_original()
+				.left_count,
+			0
+		);
 		assert!(!src.exists());
 		assert_eq!(fs::read(dst.join("sub").join("b.txt")).unwrap(), b"bb");
 		let mut rights = fs::metadata(dst.join("sub").join("b.txt")).unwrap().permissions();
@@ -318,7 +346,8 @@ mod tests {
 		let f = Folder::new("changed");
 		let src = f.0.join("src");
 		let mut copy = VerifiedCopy::default();
-		copy.add(&src, &f.0.join("dst"), device(&stat(&src).unwrap())).unwrap();
+		copy.add(&src, &f.0.join("dst"), device(&stat(&src).unwrap()), &Seen::look(&src).unwrap())
+			.unwrap();
 		copy.ensure_unchanged(&src).unwrap();
 		// Same length, new content.
 		fs::write(src.join("a.txt"), "z").unwrap();
@@ -336,10 +365,20 @@ mod tests {
 	fn what_appears_after_the_check_is_not_removed() {
 		let f = Folder::new("late");
 		let src = f.0.join("src");
-		let copy = copy_and_verify(&src, &f.0.join("dst")).unwrap();
+		let copy = copy_and_verify(&src, &f.0.join("dst"), &Seen::look(&src).unwrap()).unwrap();
 		fs::write(src.join("late.txt"), "new").unwrap();
-		assert_eq!(copy.remove_original(), (1, 0));
+		assert_eq!(copy.remove_original().left_count, 1);
 		assert_eq!(fs::read(src.join("late.txt")).unwrap(), b"new");
+	}
+
+	#[test]
+	fn what_came_after_the_check_ends_the_move() {
+		let f = Folder::new("came");
+		let (src, dst) = (f.0.join("src"), f.0.join("dst"));
+		let checked = Seen::look(&src).unwrap();
+		fs::write(src.join("late.txt"), "new").unwrap();
+		assert!(copy_and_verify(&src, &dst, &checked).is_err());
+		assert!(!dst.exists() && src.join("late.txt").exists() && src.join("a.txt").exists());
 	}
 
 	#[cfg(windows)]
@@ -359,7 +398,7 @@ mod tests {
 		if !set.status.success() || fs::read_dir(&src).unwrap().count() != 2 {
 			return; // The drive of the temporary folder cannot tell such names apart.
 		}
-		assert!(copy_and_verify(&src, &f.0.join("dst")).is_err());
+		assert!(copy_and_verify(&src, &f.0.join("dst"), &Seen::look(&src).unwrap()).is_err());
 		assert!(!f.0.join("dst").exists());
 		assert_eq!(fs::read_dir(&src).unwrap().count(), 2);
 	}

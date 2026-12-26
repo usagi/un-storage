@@ -191,10 +191,14 @@ fn visit_container(tree: &ArenaTree, dir: NodeId, prefix: &str, depth: u8, out: 
 
 fn inspect_profile(tree: &ArenaTree, dir: NodeId, label: String) -> CargoProfile {
 	let (mut owned, mut foreign) = split_artifacts(tree, dir, &[".fingerprint", "build", "deps", EXAMPLES, "incremental"]);
-	if let Some(at) = owned.iter().position(|&n| is_dir(tree, n) && tree.node_name(n) == EXAMPLES) {
-		let (built, placed) = split_artifacts(tree, owned[at], &[]);
+	// An empty file of somebody else counts as well, so this does not ask for the size of the folder.
+	let examples = tree
+		.children_of(dir)
+		.find(|&n| is_dir(tree, n) && !is_unreadable_or_link(tree, n) && tree.node_name(n) == EXAMPLES);
+	if let Some(examples) = examples {
+		let (built, placed) = split_artifacts(tree, examples, &[]);
 		if !placed.is_empty() {
-			owned.swap_remove(at);
+			owned.retain(|&n| n != examples);
 			owned.extend(built);
 			foreign.extend(placed);
 		}
@@ -408,6 +412,19 @@ mod tests {
 		let target = dir(t, root, "target");
 		file(t, target, ".rustc_info.json");
 		target
+	}
+
+	#[test]
+	fn an_empty_file_alone_in_examples_stays() {
+		let mut t = ArenaTree::with_capacity(32);
+		let target = project(&mut t);
+		let debug = profile(&mut t, target, "debug");
+		let examples = dir(&mut t, debug, EXAMPLES);
+		let mine = t.add_node(examples, "remember-me", 0, 0, OLD, NodeFlags::default());
+		finish(&mut t);
+		for picked in [target, debug, examples] {
+			assert_eq!(foreign_in_build(&t, picked), [mine]);
+		}
 	}
 
 	fn finish(t: &mut ArenaTree) {

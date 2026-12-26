@@ -1444,4 +1444,9 @@ fn a_report_names_every_amount_and_calls_nothing_done_that_is_not() {
 	let nothing = run(0, 0, 0, 0).headline(0, 2);
 	assert_eq!(nothing, i18n::fmt(Msg::ReportFailedFmt, &[("fail", "2")]));
 	assert_eq!(run(0, 1 << 30, 0, 2 << 30).parts().len(), 2);
+	assert_eq!(run(0, 0, 0, 2 << 30).short(), format!("→ {}", size(2 << 30)));
+	assert_eq!(run(3 << 30, 0, 0, 2 << 30).short(), format!("+{}", size(3 << 30)));
+
+	let refused = release_notice(&ReleaseReport::default(), &["cannot be read".to_owned()]);
+	assert!(refused.contains("cannot be read") && !refused.contains(&size(0)), "{refused}");
 }

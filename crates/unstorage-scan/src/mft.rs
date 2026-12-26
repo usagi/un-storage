@@ -422,6 +422,7 @@ struct Entry {
 	/// Clusters occupied by all streams together. Small files live inside their record and occupy none.
 	allocated: u64,
 	mtime: i64,
+	stamp: u32,
 	attributes: u32,
 	tag: u32,
 	sequence: u16,
@@ -483,6 +484,7 @@ impl Piece {
 				ATTR_STANDARD => {
 					let value = attribute.value()?;
 					entry.mtime = unix_secs(u64_at(value, 8)?);
+					entry.stamp = crate::scanned::stamp(u64_at(value, 8)?, u64_at(value, 0)?);
 					entry.attributes = u32_at(value, 32)? & !FILE_HAS_EXTENDED_ATTRIBUTES;
 				}
 				ATTR_NAME => {
@@ -589,6 +591,7 @@ impl Collected {
 			entry.size = entry.size.max(new.size);
 			entry.allocated = entry.allocated.saturating_add(new.allocated);
 			entry.mtime = entry.mtime.max(new.mtime);
+			entry.stamp = entry.stamp.max(new.stamp);
 			entry.attributes |= new.attributes;
 			entry.tag |= new.tag;
 			entry.sequence |= new.sequence;
@@ -768,10 +771,12 @@ pub(crate) fn scan(
 	root_path.clone_into(&mut tree.root_path);
 	tree.scanned_at_unix_secs = scanned_at_unix_secs;
 	tree.measured_sizes = true;
-	let mut add = |parent, symbol: SymbolId, logical, allocated, mtime, flags| {
-		tree.add_symbol(parent, symbol, kinds[symbol.0 as usize], logical, allocated, mtime, flags)
+	let mut add = |parent, symbol: SymbolId, logical, allocated, (mtime, stamp), flags| {
+		let id = tree.add_symbol(parent, symbol, kinds[symbol.0 as usize], logical, allocated, mtime, flags);
+		tree.stamp[id.0 as usize] = stamp;
+		id
 	};
-	let root = add(NodeId::NONE, root_name, 0, 0, entries[ROOT as usize].mtime, NodeFlags::IS_DIR);
+	let root = add(NodeId::NONE, root_name, 0, 0, (entries[ROOT as usize].mtime, 0), NodeFlags::IS_DIR);
 	let mut opened = vec![false; entries.len()];
 	opened[ROOT as usize] = true;
 	let mut found = vec![(ROOT, root)];
@@ -786,12 +791,12 @@ pub(crate) fn scan(
 			let is_dir = entry.state & IS_DIR != 0;
 			let is_link = entry.attributes & FILE_REPARSE != 0;
 			if is_link && entry.tag & TAG_NAME_SURROGATE != 0 {
-				add(node, name, 0, 0, 0, NodeFlags::IS_SYMLINK_OR_JUNCTION);
+				add(node, name, 0, 0, (0, 0), NodeFlags::IS_SYMLINK_OR_JUNCTION);
 			} else if is_dir && is_link {
 				let flags = NodeFlags::IS_DIR.union(NodeFlags::IS_SYMLINK_OR_JUNCTION);
-				add(node, name, 0, 0, entry.mtime, flags);
+				add(node, name, 0, 0, (entry.mtime, 0), flags);
 			} else if is_dir {
-				let child = add(node, name, 0, 0, entry.mtime, NodeFlags::IS_DIR);
+				let child = add(node, name, 0, 0, (entry.mtime, 0), NodeFlags::IS_DIR);
 				if !std::mem::replace(&mut opened[file as usize], true) {
 					found.push((file, child));
 				}
@@ -800,11 +805,12 @@ pub(crate) fn scan(
 				let (logical, _, flags) = windows_file_metrics(entry.size, attributes);
 				// Folders are visited level by level, so the name closest to the root stands for the file. Copies deeper
 				// down, such as build output linked into its cache, free nothing by themselves.
-				if std::mem::replace(&mut opened[file as usize], true) {
-					add(node, name, logical, 0, entry.mtime, flags.union(NodeFlags::IS_HARDLINK_DEDUPED));
+				let (allocated, flags) = if std::mem::replace(&mut opened[file as usize], true) {
+					(0, flags.union(NodeFlags::IS_HARDLINK_DEDUPED))
 				} else {
-					add(node, name, logical, entry.allocated, entry.mtime, flags);
-				}
+					(entry.allocated, flags)
+				};
+				add(node, name, logical, allocated, (entry.mtime, entry.stamp), flags);
 			}
 		}
 	}

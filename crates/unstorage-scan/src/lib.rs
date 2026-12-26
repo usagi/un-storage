@@ -47,8 +47,8 @@ pub use custody::{CUSTODY_DAYS, CustodyEntry, CustodyStore, HoldReport, ReleaseR
 pub use executor::{
 	ExecutionMode, ExecutionSummary, ItemOutcome, PreflightOptions, RemovalReport, VhdxCompactOutcome, compact_vhdx_file,
 	delete_path_directly_guarded, empty_system_recycle_bin, execute_cleanup_plan, execute_cleanup_plan_deferred_trim,
-	measure_recycle_bin_bytes, move_path_to_archive, move_path_to_system_trash, parse_wsl_virtual_target, preflight_cleanup_basket,
-	resolve_vhdx_host_path, resolve_wsl_distro_for_vhdx, trim_wsl_distro, validate_wsl_guest_delete_path,
+	measure_recycle_bin_bytes, move_path_to_system_trash, parse_wsl_virtual_target, preflight_cleanup_basket, resolve_vhdx_host_path,
+	resolve_wsl_distro_for_vhdx, trim_wsl_distro, validate_wsl_guest_delete_path,
 };
 pub use ext4::{Ext4Error, Ext4SuperblockInfo};
 pub use old_builds::find_old_builds;
@@ -442,6 +442,7 @@ fn assemble_report_from_batches(
 				entry.mtime_unix_secs,
 				flags,
 			);
+			tree.stamp[node_id.0 as usize] = entry.stamp;
 			if let Some(child_ticket) = entry.child_dir_ticket {
 				ticket_to_node[child_ticket as usize] = node_id;
 			}
@@ -480,8 +481,23 @@ struct RawScannedEntry {
 	logical_bytes: u64,
 	allocated_bytes: u64,
 	mtime_unix_secs: i64,
+	stamp: u32,
 	flags: NodeFlags,
 	child_dir_ticket: Option<u32>,
+}
+
+impl RawScannedEntry {
+	const fn without_size(name_end: usize, mtime_unix_secs: i64, flags: NodeFlags) -> Self {
+		Self {
+			name_end,
+			logical_bytes: 0,
+			allocated_bytes: 0,
+			mtime_unix_secs,
+			stamp: 0,
+			flags,
+			child_dir_ticket: None,
+		}
+	}
 }
 
 #[derive(Debug)]
@@ -663,25 +679,11 @@ fn inspect_dir_entry(
 ) -> RawScannedEntry {
 	let _ = (root_dev, options);
 	let Ok(ft) = entry.file_type() else {
-		return RawScannedEntry {
-			name_end,
-			logical_bytes: 0,
-			allocated_bytes: 0,
-			mtime_unix_secs: 0,
-			flags: NodeFlags::ACCESS_DENIED,
-			child_dir_ticket: None,
-		};
+		return RawScannedEntry::without_size(name_end, 0, NodeFlags::ACCESS_DENIED);
 	};
 
 	if ft.is_symlink() {
-		return RawScannedEntry {
-			name_end,
-			logical_bytes: 0,
-			allocated_bytes: 0,
-			mtime_unix_secs: 0,
-			flags: NodeFlags::IS_SYMLINK_OR_JUNCTION,
-			child_dir_ticket: None,
-		};
+		return RawScannedEntry::without_size(name_end, 0, NodeFlags::IS_SYMLINK_OR_JUNCTION);
 	}
 
 	let Ok(meta) = entry.metadata() else {
@@ -690,26 +692,12 @@ fn inspect_dir_entry(
 		} else {
 			NodeFlags::ACCESS_DENIED
 		};
-		return RawScannedEntry {
-			name_end,
-			logical_bytes: 0,
-			allocated_bytes: 0,
-			mtime_unix_secs: 0,
-			flags: denied_flags,
-			child_dir_ticket: None,
-		};
+		return RawScannedEntry::without_size(name_end, 0, denied_flags);
 	};
 
 	let mtime = extract_mtime_secs(&meta);
 	if is_reparse_or_symlink(&meta) && ft.is_dir() {
-		return RawScannedEntry {
-			name_end,
-			logical_bytes: 0,
-			allocated_bytes: 0,
-			mtime_unix_secs: mtime,
-			flags: NodeFlags::IS_DIR.union(NodeFlags::IS_SYMLINK_OR_JUNCTION),
-			child_dir_ticket: None,
-		};
+		return RawScannedEntry::without_size(name_end, mtime, NodeFlags::IS_DIR.union(NodeFlags::IS_SYMLINK_OR_JUNCTION));
 	}
 
 	if ft.is_dir() {
@@ -717,14 +705,7 @@ fn inspect_dir_entry(
 		if options.one_file_system {
 			use std::os::unix::fs::MetadataExt;
 			if meta.dev() != root_dev {
-				return RawScannedEntry {
-					name_end,
-					logical_bytes: 0,
-					allocated_bytes: 0,
-					mtime_unix_secs: mtime,
-					flags: NodeFlags::IS_DIR.union(NodeFlags::IS_VIRTUAL_FS_MOUNT),
-					child_dir_ticket: None,
-				};
+				return RawScannedEntry::without_size(name_end, mtime, NodeFlags::IS_DIR.union(NodeFlags::IS_VIRTUAL_FS_MOUNT));
 			}
 		}
 
@@ -736,6 +717,7 @@ fn inspect_dir_entry(
 			logical_bytes: 0,
 			allocated_bytes: 0,
 			mtime_unix_secs: mtime,
+			stamp: 0,
 			flags: NodeFlags::IS_DIR,
 			child_dir_ticket: Some(child_ticket),
 		};
@@ -761,6 +743,7 @@ fn inspect_dir_entry(
 		logical_bytes: logical,
 		allocated_bytes: allocated,
 		mtime_unix_secs: mtime,
+		stamp: scanned::stamp_of(&meta),
 		flags,
 		child_dir_ticket: None,
 	}

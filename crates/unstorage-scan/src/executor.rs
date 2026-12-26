@@ -19,9 +19,9 @@ use unstorage_core::{
 	plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath},
 };
 
-use crate::archive::copy_and_verify;
+use crate::archive::{Moved, copy_and_verify};
 use crate::custody::CustodyStore;
-use crate::disposal::{Part, check_move, plan_disposal, remove_unit};
+use crate::disposal::{Part, Seen, check_move, plan_disposal, remove_unit};
 use crate::scanned::Scanned;
 use crate::volumes::{query_volume_identity, query_volume_space};
 
@@ -455,10 +455,12 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 						let clean_rel = guest_path.trim_start_matches('/').replace('/', std::path::MAIN_SEPARATOR_STR);
 						let unc_src = PathBuf::from(format!(r"\\wsl.localhost\{distro}\{clean_rel}"));
 						let dst_path = Path::new(destination_root).join("WSL2").join(&distro).join(&clean_rel);
+						// Noted before the last look at the dates, so whatever comes later is on neither side.
+						let checked = Seen::look(&unc_src).ok_or_else(|| format!("`{guest_path}` の中に読めない物があるため残しました"))?;
 						let builds_wait = hold_wsl_guest_path(&distro, &guest_path, plan.scanned_at_unix_secs)?;
-						let (left_count, left_bytes) = move_wsl_unc_to_archive(&unc_src, &dst_path, &guest_path)?;
+						let moved = move_wsl_unc_to_archive(&unc_src, &dst_path, &guest_path, &checked)?;
 						drop(builds_wait);
-						let bytes = item.projected_bytes.saturating_sub(left_bytes);
+						let (left_count, bytes) = (moved.left_count, moved.bytes.min(item.projected_bytes));
 						succeeded_count += 1;
 						archive_moved_bytes = archive_moved_bytes.saturating_add(bytes);
 						outcomes.push(ItemOutcome::MovedToArchive {
@@ -574,10 +576,12 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 				let dst_path = Path::new(destination_root).join(&item.relative_path);
 				let moved = refuse_protected_path(&src_path)
 					.and_then(|()| check_move(&src_path, &scanned))
-					.and_then(|_building_waits| move_path_to_archive(&src_path, &dst_path));
+					.and_then(|(_building_waits, checked)| move_path_to_archive(&src_path, &dst_path, &checked));
 				match moved {
-					Ok((left_count, left_bytes)) => {
-						let bytes = item.projected_bytes.saturating_sub(left_bytes);
+					Ok(moved) => {
+						// Renaming within a drive frees nothing there and moves everything at once.
+						let bytes = moved.map_or(item.projected_bytes, |m| m.bytes.min(item.projected_bytes));
+						let left_count = moved.map_or(0, |m| m.left_count);
 						succeeded_count += 1;
 						archive_moved_bytes = archive_moved_bytes.saturating_add(bytes);
 						outcomes.push(ItemOutcome::MovedToArchive {
@@ -773,7 +777,7 @@ pub fn empty_system_recycle_bin(drive_or_root: &Path) -> Result<u64, String> {
 			if dir.is_dir() {
 				for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
 					// What cannot be read completely stays.
-					if let Some(seen) = crate::disposal::Seen::look(&entry.path()) {
+					if let Some(seen) = Seen::look(&entry.path()) {
 						let _ = remove_unit(&entry.path(), &seen);
 					}
 				}
@@ -857,11 +861,12 @@ pub fn validate_wsl_guest_delete_path(guest_path: &str) -> Result<(), String> {
 }
 
 /// The folder inside WSL2 that has to be idle for seven days before `guest_path` may go. `None` when nothing around it
-/// is meant for temporary files. A folder in `/tmp` stays in one piece, whichever part of it was picked.
+/// is meant for temporary files. A folder in `/tmp` or `/var/tmp` stays in one piece, whichever part of it was picked.
 fn wsl_temp_around(guest_path: &str) -> Option<String> {
 	let segs: Vec<&str> = guest_path.split('/').filter(|s| !s.is_empty()).collect();
 	match segs[..] {
 		["tmp", first, ..] => Some(format!("/tmp/{first}")),
+		["var", "tmp", first, ..] => Some(format!("/var/tmp/{first}")),
 		[.., last] if is_temp_name(last) => Some(guest_path.to_owned()),
 		_ => None,
 	}
@@ -1059,7 +1064,9 @@ esac"#;
 /// Refuses a target that changed or holds a repository. Runs under the locks, right before the change itself.
 #[cfg(any(windows, test))]
 const WSL_CHECK: &str = r#"unchanged() {
-	CHANGED="$(find "$AROUND" \( -newermt "@$CUTOFF" -o -newerct "@$CUTOFF" \) -print -quit)"
+	# The second of the scan itself counts as later.
+	SINCE="@$((CUTOFF - 1)).999999999"
+	CHANGED="$(find "$AROUND" \( -newermt "$SINCE" -o -newerct "$SINCE" \) -print -quit)"
 	if [ -n "$CHANGED" ]; then
 		echo "$WHY: $CHANGED" >&2
 		exit 4
@@ -1084,21 +1091,33 @@ trap 'rm -rf -- "$W"' EXIT
 # A file with several names changes its status date whenever one of them goes, so that date counts for the others only.
 ONE='%i,%s,%T@,%C@ %p\0'
 MANY='%i,%s,%T@ %p\0'
-find "$TARGET" -xdev ! -type d -links 1 -printf "$ONE" > "$W/one"
-find "$TARGET" -xdev ! -type d -links +1 -printf "$MANY" > "$W/many"
-find "$TARGET" -xdev -depth -type d -print0 > "$W/folders"
+FOLDER='%i %p\0'
+find "$TARGET" -xdev ! -type d -links 1 ! -name .cargo-lock ! -name .cargo-build-lock ! -name .cargo-artifact-lock -printf "$ONE" > "$W/one"
+find "$TARGET" -xdev ! -type d -links +1 ! -name .cargo-lock ! -name .cargo-build-lock ! -name .cargo-artifact-lock -printf "$MANY" > "$W/many"
+find "$TARGET" -xdev ! -type d \( -name .cargo-lock -o -name .cargo-build-lock -o -name .cargo-artifact-lock \) -printf "$MANY" > "$W/locks"
+# In reverse order, whatever lies in a folder comes before it.
+find "$TARGET" -xdev -type d -printf "$FOLDER" | sort -z -r -k 2 > "$W/folders"
 unchanged
 cat > "$W/batch" <<'BATCH'
 FORMAT="$1"
-shift
+TAKE="$2"
+shift 2
 printf '%s\0' "$@" | sort -z > "$W/was"
 printf '%s\0' "$@" | sed -z 's/^[^ ]* //' | xargs -0 sh -c 'find "$@" -maxdepth 0 -printf "$0"' "$FORMAT" 2>/dev/null |
-	sort -z | comm -z -12 "$W/was" - | sed -z 's/^[^ ]* //' | xargs -0 -r rm -f -- 2>/dev/null
+	sort -z | comm -z -12 "$W/was" - | sed -z 's/^[^ ]* //' | sort -z -r | xargs -0 -r $TAKE -- 2>/dev/null
 BATCH
-xargs -0 -r -n 256 sh "$W/batch" "$ONE" < "$W/one" || true
-xargs -0 -r -n 256 sh "$W/batch" "$MANY" < "$W/many" || true
-xargs -0 -r rmdir -- < "$W/folders" 2>/dev/null || true
-GONE="$({ sed -z 's/^[^ ]* //' "$W/one" "$W/many"; cat "$W/folders"; } |
+take() {
+	xargs -0 -r -n 256 sh "$W/batch" "$1" "$2" < "$3" || true
+}
+take "$ONE" 'rm -f' "$W/one"
+take "$MANY" 'rm -f' "$W/many"
+# Without its lock, a folder is open to the next build, so locks go last, and only when nothing else stayed.
+OTHERS="$(find "$TARGET" -xdev ! -type d ! -name .cargo-lock ! -name .cargo-build-lock ! -name .cargo-artifact-lock -print -quit)"
+if [ -z "$OTHERS" ]; then
+	take "$MANY" 'rm -f' "$W/locks"
+fi
+take "$FOLDER" rmdir "$W/folders"
+GONE="$(sed -z 's/^[^ ]* //' "$W/one" "$W/many" "$W/locks" "$W/folders" |
 	xargs -0 -r sh -c 'for F; do [ -e "$F" ] || [ -L "$F" ] || printf .; done' sh | wc -c)"
 if [ -e "$TARGET" ]; then
 	echo "$GONE $(find "$TARGET" -xdev -printf . | wc -c) $(du -s -x -B1 -- "$TARGET" | cut -f1)"
@@ -1205,18 +1224,25 @@ pub fn trim_wsl_distro(distro: &str) {
 	}
 }
 
-fn trash_wsl_guest_path_guarded(distro: &str, guest_path: &str, scanned_at_unix_secs: i64) -> Result<(), String> {
-	#[cfg(windows)]
-	{
-		let action = r#"DOT_LOCAL=".local"
+#[cfg(any(windows, test))]
+const WSL_TRASH: &str = r#"DOT_LOCAL=".local"
 TRASH="${XDG_DATA_HOME:-$HOME/$DOT_LOCAL/share}/Trash"
 mkdir -p "$TRASH/files" "$TRASH/info"
+# From one file system to another, `mv` copies and deletes without looking again.
+if [ "$(stat -c %d -- "$TARGET")" != "$(stat -c %d -- "$TRASH/files")" ]; then
+	echo "WSL のごみ箱が別のファイルシステムにあるため残しました。完全な削除か、別のドライブへの移動を選んでください" >&2
+	exit 7
+fi
 BASE="$(basename -- "$TARGET")"
 STAMP="$(date +%s)"
 NAME="${BASE}_${STAMP}_$$"
 printf '[Trash Info]\nPath=%s\nDeletionDate=%s\n' "$TARGET" "$(date +%Y-%m-%dT%H:%M:%S)" > "$TRASH/info/$NAME.trashinfo"
 mv -- "$TARGET" "$TRASH/files/$NAME""#;
-		let child = start_guarded_wsl_script(distro, guest_path, scanned_at_unix_secs, false, action)?;
+
+fn trash_wsl_guest_path_guarded(distro: &str, guest_path: &str, scanned_at_unix_secs: i64) -> Result<(), String> {
+	#[cfg(windows)]
+	{
+		let child = start_guarded_wsl_script(distro, guest_path, scanned_at_unix_secs, false, WSL_TRASH)?;
 		finish_wsl_script(child, distro, guest_path).map(drop)
 	}
 	#[cfg(not(windows))]
@@ -1262,7 +1288,7 @@ fn hold_wsl_guest_path(distro: &str, guest_path: &str, scanned_at_unix_secs: i64
 	}
 }
 
-fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, guest_path: &str) -> Result<(usize, u64), String> {
+fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, guest_path: &str, checked: &Seen) -> Result<Moved, String> {
 	validate_wsl_guest_delete_path(guest_path)?;
 	if fs::symlink_metadata(dst_path).is_ok() {
 		return Err(format!("destination `{}` already exists", dst_path.display()));
@@ -1270,7 +1296,7 @@ fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, guest_path: &str) ->
 	if let Some(parent) = dst_path.parent() {
 		fs::create_dir_all(parent).map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
 	}
-	move_by_copy(unc_src, dst_path)
+	move_by_copy(unc_src, dst_path, checked)
 }
 
 /// Outcome of compacting (shrinking) a `.vhdx` virtual disk file on the Windows host.
@@ -1715,11 +1741,11 @@ pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_s
 
 /// Moves `source` to `destination` preserving structure, refusing to overwrite existing targets,
 /// and verifying full byte copy before source removal when crossing filesystem boundaries.
-/// Returns how many originals stayed because they were in use or changed after the copy, and how many bytes they hold.
+/// Returns what became of the originals, or `None` when a rename took all of them along.
 ///
 /// # Errors
 /// Returns an error if `destination` already exists or if copying/renaming fails (leaving `source` intact).
-pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<(usize, u64), String> {
+pub(crate) fn move_path_to_archive(source: &Path, destination: &Path, checked: &Seen) -> Result<Option<Moved>, String> {
 	if fs::symlink_metadata(destination).is_ok() {
 		return Err(format!(
 			"archive destination `{}` already exists; refusing overwrite",
@@ -1736,22 +1762,22 @@ pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<(usize,
 
 	// Fast path: atomic same-filesystem rename
 	if fs::rename(source, destination).is_ok() {
-		return Ok((0, 0));
+		return Ok(None);
 	}
 
-	move_by_copy(source, destination)
+	move_by_copy(source, destination, checked).map(Some)
 }
 
-fn move_by_copy(source: &Path, destination: &Path) -> Result<(usize, u64), String> {
-	let copy = copy_and_verify(source, destination)?;
-	let left = copy.remove_original();
-	if left.0 == copy.len() {
+fn move_by_copy(source: &Path, destination: &Path, checked: &Seen) -> Result<Moved, String> {
+	let copy = copy_and_verify(source, destination, checked)?;
+	let moved = copy.remove_original();
+	if moved.left_count == copy.len() {
 		return Err(format!(
 			"`{}` へ写しましたが、使用中か、写した後に変わったため、元はすべて残っています",
 			destination.display()
 		));
 	}
-	Ok(left)
+	Ok(moved)
 }
 
 fn percent_encode_trash_path(raw: &str) -> String {
@@ -1952,6 +1978,7 @@ mod tests {
 	fn temporary_files_inside_wsl_need_seven_idle_days() {
 		assert_eq!(wsl_temp_around("/tmp/job/out/a.o").as_deref(), Some("/tmp/job"));
 		assert_eq!(wsl_temp_around("/home/me/app/tmp").as_deref(), Some("/home/me/app/tmp"));
+		assert_eq!(wsl_temp_around("/var/tmp/job/a.o").as_deref(), Some("/var/tmp/job"));
 		assert_eq!(wsl_temp_around("/home/me/app/target"), None);
 	}
 

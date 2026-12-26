@@ -348,6 +348,7 @@ messages! {
 	NoticeHeldRestoredFmt => ("notice.cus_back", "Restored: %{path}", "元の場所へ戻しました: %{path}"),
 	NoticeHeldReleasedFmt => ("notice.cus_free", "Freed %{size}.", "%{size} 空けました。"),
 	NoticeHeldPartFmt => ("notice.cus_part", "Freed %{size}. %{left} file(s) in use stay in custody.", "%{size} 空けました。使用中の %{left} 件は預かったままです。"),
+	NoticeHeldRefusedFmt => ("notice.cus_refused", "%{n} item(s) not deleted: %{why}", "消さなかった物 %{n} 件: %{why}"),
 	HorizonDay => ("horizon.day", "At this pace, the drive is full today or tomorrow.", "この調子だと、今日か明日のうちにいっぱいになります。"),
 	HorizonDays => ("horizon.days", "At this pace, the drive is full in a few days.", "この調子だと、数日でいっぱいになります。"),
 	HorizonWeek => ("horizon.week", "At this pace, the drive is full in about a week.", "この調子だと、1 週間ほどでいっぱいになります。"),

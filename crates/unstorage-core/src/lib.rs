@@ -622,6 +622,9 @@ pub struct ArenaTree {
 	pub logical_bytes: Vec<u64>,
 	pub allocated_bytes: Vec<u64>,
 	pub mtime_unix_secs: Vec<i64>,
+	/// Digest of what tells a file from another of the same name, size, and second. `0` when the scan did not note it;
+	/// snapshots do not keep it.
+	pub stamp: Vec<u32>,
 	pub descendant_count: Vec<u32>,
 	pub flags: Vec<NodeFlags>,
 	pub category: Vec<ReclaimCategory>,
@@ -645,6 +648,7 @@ impl ArenaTree {
 			logical_bytes: Vec::with_capacity(cap),
 			allocated_bytes: Vec::with_capacity(cap),
 			mtime_unix_secs: Vec::with_capacity(cap),
+			stamp: Vec::with_capacity(cap),
 			descendant_count: Vec::with_capacity(cap),
 			flags: Vec::with_capacity(cap),
 			category: Vec::with_capacity(cap),
@@ -747,6 +751,7 @@ impl ArenaTree {
 		self.logical_bytes.push(logical_bytes);
 		self.allocated_bytes.push(allocated_bytes);
 		self.mtime_unix_secs.push(mtime_unix_secs);
+		self.stamp.push(0);
 		self.descendant_count.push(0);
 		self.flags.push(flags);
 		self.category.push(cat);

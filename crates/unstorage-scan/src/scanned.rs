@@ -25,6 +25,8 @@ enum Kind {
 	File {
 		len: u64,
 		modified_unix_secs: i64,
+		/// `0` when the scan noted none.
+		stamp: u32,
 	},
 	/// Noted next to every [`Kind::File`].
 	AnyFile,
@@ -57,6 +59,7 @@ impl Scanned {
 				Kind::File {
 					len: tree.logical_bytes[i],
 					modified_unix_secs: tree.mtime_unix_secs[i].max(0),
+					stamp: tree.stamp[i],
 				}
 			};
 			entries.insert(digest(&path, kind));
@@ -78,8 +81,9 @@ impl Scanned {
 		self.root == path
 	}
 
-	/// Whether `path` is still what the scan saw there.
-	pub(crate) fn holds(&self, path: &Path, meta: &fs::Metadata) -> bool {
+	/// Whether `path` is still what the scan saw there. `inside_checked` says that the dates of the folder it lies in are
+	/// checked, too.
+	pub(crate) fn holds(&self, path: &Path, meta: &fs::Metadata, inside_checked: bool) -> bool {
 		let Ok(below) = path.strip_prefix(&self.root) else {
 			return false;
 		};
@@ -88,13 +92,23 @@ impl Scanned {
 			name.push('/');
 			name.push_str(&part.as_os_str().to_string_lossy());
 		}
-		let kind = kind_of(meta);
-		if self.entries.contains(&digest(&name, kind)) {
-			return true;
-		}
 		let is_known_as = |kind| self.entries.contains(&digest(&name, kind));
-		matches!(kind, Kind::File { .. })
-			&& (is_known_as(Kind::OpenedImage) || !name.is_empty() && is_known_as(Kind::AnyFile) && has_other_names(path))
+		let kind = kind_of(meta);
+		let Kind::File {
+			len, modified_unix_secs, ..
+		} = kind
+		else {
+			return is_known_as(kind);
+		};
+		let without_stamp = Kind::File {
+			len,
+			modified_unix_secs,
+			stamp: 0,
+		};
+		is_known_as(kind)
+			|| is_known_as(without_stamp)
+			|| is_known_as(Kind::OpenedImage)
+			|| inside_checked && is_known_as(Kind::AnyFile) && has_other_names(path)
 	}
 
 	/// The item as it is on the disk, as if a scan at `at_unix_secs` had seen it.
@@ -139,6 +153,30 @@ fn has_other_names(path: &Path) -> bool {
 	}
 }
 
+/// Boils the exact dates of a file down to what a scan of millions of files can keep. Never `0`.
+pub(crate) const fn stamp(modified: u64, origin: u64) -> u32 {
+	const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+	let mixed = (modified.wrapping_mul(MIX) ^ origin).wrapping_mul(MIX);
+	let [a, b, c, d, ..] = mixed.to_be_bytes();
+	let stamp = u32::from_be_bytes([a, b, c, d]);
+	if stamp == 0 { 1 } else { stamp }
+}
+
+/// From when the file was changed and created, which directory listings and the file table both give.
+#[cfg(windows)]
+pub(crate) fn stamp_of(meta: &fs::Metadata) -> u32 {
+	use std::os::windows::fs::MetadataExt;
+	stamp(meta.last_write_time(), meta.creation_time())
+}
+
+/// From when the file was changed, and its number.
+#[cfg(unix)]
+pub(crate) fn stamp_of(meta: &fs::Metadata) -> u32 {
+	use std::os::unix::fs::MetadataExt;
+	let nanos = meta.mtime().wrapping_mul(1_000_000_000).wrapping_add(meta.mtime_nsec());
+	stamp(nanos.cast_unsigned(), meta.ino())
+}
+
 fn kind_of(meta: &fs::Metadata) -> Kind {
 	if meta.file_type().is_symlink() {
 		return Kind::Link;
@@ -150,6 +188,7 @@ fn kind_of(meta: &fs::Metadata) -> Kind {
 	Kind::File {
 		len: meta.len(),
 		modified_unix_secs: modified.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0)),
+		stamp: stamp_of(meta),
 	}
 }
 
@@ -170,12 +209,18 @@ mod tests {
 		fs::hard_link(item.join("deps").join("app.exe"), item.join("app.exe")).unwrap();
 		fs::write(item.join("deps").join("app.exe"), "longer").unwrap();
 		let scanned = Scanned::of(&scan_directory_portable(&item).unwrap(), NodeId(0));
-		let holds = |path: &Path| scanned.holds(path, &fs::symlink_metadata(path).unwrap());
+		let holds = |path: &Path| scanned.holds(path, &fs::symlink_metadata(path).unwrap(), path != item);
 		assert!(scanned.is_of(&item));
 		for name in ["", "deps", "deps/app.exe", "app.exe", "notes.txt"] {
 			assert!(holds(&item.join(name)), "{name}");
 		}
-		fs::write(item.join("notes.txt"), "mine, changed").unwrap();
+		// Same name, size, and second of the change, yet another file.
+		let notes = item.join("notes.txt");
+		let date = fs::metadata(&notes).unwrap().modified().unwrap();
+		let second = UNIX_EPOCH + std::time::Duration::from_secs(date.duration_since(UNIX_EPOCH).unwrap().as_secs());
+		fs::File::options().write(true).open(&notes).unwrap().set_modified(second).unwrap();
+		assert!(!holds(&notes));
+		fs::write(&notes, "mine, changed").unwrap();
 		fs::write(item.join("new.txt"), "new").unwrap();
 		assert!(!holds(&item.join("notes.txt")) && !holds(&item.join("new.txt")) && !holds(&base));
 		let _ = fs::remove_dir_all(&base);

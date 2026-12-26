@@ -1061,7 +1061,7 @@ impl State {
 
 			let (status_lbl, status_col) = if entry.failed_count == 0 {
 				(i18n::msg(Msg::HistStatusOk), p.mint)
-			} else if entry.ok_count > 0 {
+			} else if entry.ok_count > 0 || !RunAmounts::from(entry).parts().is_empty() {
 				(i18n::msg(Msg::HistStatusPartial), p.accent)
 			} else {
 				(i18n::msg(Msg::HistStatusFail), p.rose)
@@ -1094,11 +1094,7 @@ impl State {
 				96.,
 				12.,
 				p.mint,
-				match entry {
-					e if e.freed_bytes > 0 => format!("+{}", size(e.freed_bytes)),
-					e if e.held_bytes > 0 => i18n::fmt(Msg::HistHeldFmt, &[("size", &size(e.held_bytes))]),
-					e => format!("+{}", size(e.archive_bytes)),
-				},
+				RunAmounts::from(entry).short(),
 				1.,
 			);
 		}

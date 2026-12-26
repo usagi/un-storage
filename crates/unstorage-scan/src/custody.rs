@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 use unstorage_core::CUSTODY_DIR_NAME;
 
+use crate::archive::number;
 use crate::disposal::{Part, Seen, current_unix_secs, inspect, plan_disposal, remove_unit};
 use crate::executor::{is_symlink_or_reparse, refuse_protected_path};
 use crate::scanned::Scanned;
@@ -32,9 +33,23 @@ pub struct CustodyEntry {
 	pub kept: bool,
 	/// Original path of each payload slot, by slot number.
 	units: Vec<PathBuf>,
-	/// Digest of names, sizes, and dates in the payload. Without one, nothing shows that the item is still the same,
+	/// See [`Held::seal`]. Without one, nothing shows that the item is still the same,
 	/// so it never goes by itself: held by an earlier version, or cut off while it was being held.
 	seal: Option<u64>,
+}
+
+/// One look at everything held.
+struct Held {
+	/// Digest of names, sizes, dates, and numbers of the files.
+	seal: u64,
+	/// Every entry the digest was made from.
+	seen: Seen,
+	is_as_checked: bool,
+}
+
+/// Whether nothing is there. A path that cannot be read is something.
+fn is_gone(path: &Path) -> bool {
+	fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 impl CustodyEntry {
@@ -71,45 +86,16 @@ impl CustodyEntry {
 	/// Everything held, if all of it is as it was. `None` once anything changed, or when that cannot be told.
 	fn unchanged(&self) -> Option<Seen> {
 		let seal = self.seal?;
-		self.look().filter(|(hash, _)| *hash == seal).map(|(_, seen)| seen)
+		self.look(None).filter(|now| now.seal == seal).map(|now| now.seen)
 	}
 
-	/// Whether everything held is what `seen` noted at the original places.
-	fn is_as_checked(&self, seen: &Seen) -> bool {
-		self.present().iter().all(|(i, stored, _)| {
-			let mut open = vec![stored.clone()];
-			while let Some(path) = open.pop() {
-				let (Ok(meta), Ok(below)) = (fs::symlink_metadata(&path), path.strip_prefix(stored)) else {
-					return false;
-				};
-				let origin = &self.units[*i];
-				let origin = if below.as_os_str().is_empty() {
-					origin.clone()
-				} else {
-					origin.join(below)
-				};
-				if !seen.covers(&origin, &meta) {
-					return false;
-				}
-				if meta.is_dir() && !is_symlink_or_reparse(&meta) {
-					let Ok(inside) = fs::read_dir(&path).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) else {
-						return false;
-					};
-					open.extend(inside.iter().map(fs::DirEntry::path));
-				}
-			}
-			true
-		})
-	}
-
-	/// Names, sizes, and dates of everything held. `None` when a part cannot be read.
-	fn digest(&self) -> Option<u64> {
-		self.look().map(|(hash, _)| hash)
-	}
-
-	/// The digest together with every entry it was made from.
-	fn look(&self) -> Option<(u64, Seen)> {
-		let mut seen = Seen::default();
+	/// Everything held as it is now. `None` when a part cannot be read. `checked` is what was noted at the original places.
+	fn look(&self, checked: Option<&Seen>) -> Option<Held> {
+		let mut held = Held {
+			seal: 0,
+			seen: Seen::default(),
+			is_as_checked: true,
+		};
 		// FNV-1a: the value is kept on disk, so it must stay the same in every version.
 		let mut hash = 0xcbf2_9ce4_8422_2325_u64;
 		let mut add = |bytes: &[u8]| {
@@ -117,17 +103,23 @@ impl CustodyEntry {
 				hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
 			}
 		};
-		for i in 0..self.units.len() {
-			let mut open = vec![self.stored(i)?];
+		for (i, unit) in self.units.iter().enumerate() {
+			let stored = self.stored(i)?;
+			// A slot that went back or never came is empty. Anything else has to be readable.
+			if is_gone(&stored) {
+				continue;
+			}
+			let mut open = vec![stored.clone()];
 			while let Some(path) = open.pop() {
-				let Ok(meta) = fs::symlink_metadata(&path) else {
-					// A slot that went back or never came is empty. Anything else has to be readable.
-					if path == self.stored(i)? {
-						continue;
-					}
-					return None;
+				let meta = fs::symlink_metadata(&path).ok()?;
+				held.seen.note(&path, &meta);
+				let below = path.strip_prefix(&stored).ok()?;
+				let origin = if below.as_os_str().is_empty() {
+					unit.clone()
+				} else {
+					unit.join(below)
 				};
-				seen.note(&path, &meta);
+				held.is_as_checked &= checked.is_none_or(|seen| seen.covers(&origin, &meta));
 				add(path.strip_prefix(&self.dir).ok()?.as_os_str().as_encoded_bytes());
 				if meta.is_dir() && !is_symlink_or_reparse(&meta) {
 					let mut inside: Vec<PathBuf> = fs::read_dir(&path)
@@ -139,17 +131,17 @@ impl CustodyEntry {
 					open.extend(inside);
 				} else {
 					// Dates of folders change when a part in use is released later, so only files carry one.
-					let modified = meta
-						.modified()
-						.ok()?
-						.duration_since(std::time::UNIX_EPOCH)
-						.map_or(0, |d| d.as_nanos());
+					let nanos = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
 					add(&meta.len().to_le_bytes());
-					add(&modified.to_le_bytes());
+					add(&nanos(meta.modified().ok()?).to_le_bytes());
+					add(&meta.created().map_or(0, nanos).to_le_bytes());
+					// Another file may have all of the above in common. On drives without numbers, that has to do.
+					add(&number(&path, &meta).unwrap_or(0).to_le_bytes());
 				}
 			}
 		}
-		Some((hash, seen))
+		held.seal = hash;
+		Some(held)
 	}
 
 	fn keep(&mut self) {
@@ -167,7 +159,7 @@ impl CustodyEntry {
 			.enumerate()
 			.filter_map(|(i, original)| {
 				let stored = self.stored(i)?;
-				fs::symlink_metadata(&stored).is_ok().then_some((i, stored, original.as_path()))
+				(!is_gone(&stored)).then_some((i, stored, original.as_path()))
 			})
 			.collect()
 	}
@@ -279,9 +271,11 @@ impl CustodyStore {
 				.map(|(_, stored, _)| inspect(stored, i64::MAX, true).unwrap_or(0))
 				.sum();
 		}
-		// Something may have come between the check and the move. Then time alone never deletes this item.
-		entry.kept = !entry.is_as_checked(&plan.seen);
-		entry.seal = entry.digest();
+		// Something may have come between the check and the move. Then time alone never deletes this item. One look answers
+		// both questions, so nothing can come in between.
+		let now = entry.look(Some(&plan.seen));
+		entry.kept = now.as_ref().is_none_or(|now| !now.is_as_checked);
+		entry.seal = now.map(|now| now.seal);
 		// The first record already names every origin. Should this fail, the item stays until the user decides.
 		let _ = write_record(&entry);
 		Ok(HoldReport {
@@ -355,10 +349,10 @@ impl CustodyStore {
 	/// # Errors
 	/// Returns a reason when the entry does not belong to this store, or when it cannot be read completely.
 	pub fn release(&self, entry: &CustodyEntry) -> Result<ReleaseReport, String> {
-		let (_, seen) = entry
-			.look()
+		let now = entry
+			.look(None)
 			.ok_or_else(|| format!("`{}` の中に読めない物があるため、消していません", entry.original.display()))?;
-		self.release_seen(entry, &seen)
+		self.release_seen(entry, &now.seen)
 	}
 
 	/// Only what was `seen` goes; anything that came since then stays.
@@ -377,9 +371,9 @@ impl CustodyStore {
 		} else {
 			let mut rest = entry.clone();
 			// Parts in use are tried again next time. Something that came or changed meanwhile waits for the user.
-			let now = rest.look();
-			rest.kept |= now.as_ref().is_none_or(|(_, now)| !seen.covers_all_of(now));
-			rest.seal = now.map(|(hash, _)| hash);
+			let now = rest.look(None);
+			rest.kept |= now.as_ref().is_none_or(|now| !seen.covers_all_of(&now.seen));
+			rest.seal = now.map(|now| now.seal);
 			let _ = write_record(&rest);
 		}
 		Ok(report)
@@ -690,7 +684,7 @@ mod tests {
 		let seen = entry.unchanged().unwrap();
 		let late = entry.present()[0].1.join("deep").join("late.txt");
 		fs::write(&late, "mine").unwrap();
-		assert!(!seen.covers_all_of(&entry.look().unwrap().1));
+		assert!(!seen.covers_all_of(&entry.look(None).unwrap().seen));
 		let report = fx.store.release_seen(&entry, &seen).unwrap();
 		assert!(report.in_use_count > 0 && report.released.is_empty());
 		assert_eq!(fs::read_to_string(&late).unwrap(), "mine");
@@ -703,9 +697,25 @@ mod tests {
 		let cache = fx.cache();
 		let plan = plan_disposal(&cache, &Scanned::on_disk(&cache, i64::MAX), Part::Whole).unwrap();
 		let entry = fx.hold();
-		assert!(!entry.kept && entry.is_as_checked(&plan.seen));
+		assert!(!entry.kept && entry.look(Some(&plan.seen)).unwrap().is_as_checked);
 		fs::write(entry.present()[0].1.join("late.txt"), "mine").unwrap();
-		assert!(!entry.is_as_checked(&plan.seen));
+		assert!(!entry.look(Some(&plan.seen)).unwrap().is_as_checked);
+	}
+
+	#[test]
+	fn another_file_of_the_same_size_and_date_never_goes_by_time() {
+		let fx = Fixture::new("twin");
+		let entry = fx.hold();
+		let file = entry.present()[0].1.join("deep").join("a.bin");
+		let meta = fs::metadata(&file).unwrap();
+		let other = file.with_file_name("other.bin");
+		fs::write(&other, vec![b'Z'; usize::try_from(meta.len()).unwrap()]).unwrap();
+		let opened = fs::File::options().write(true).open(&other).unwrap();
+		opened.set_modified(meta.modified().unwrap()).unwrap();
+		drop(opened);
+		fs::rename(&other, &file).unwrap();
+		assert_eq!(fx.store.release_due(i64::MAX).released, Vec::<PathBuf>::new());
+		assert!(file.exists() && fx.store.entries()[0].kept);
 	}
 
 	#[test]

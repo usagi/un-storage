@@ -256,6 +256,8 @@ enum Output {
 	HeldRestored(PathBuf),
 	HeldReleased {
 		report: ReleaseReport,
+		/// Why entries were not touched at all, one reason each.
+		refused: Vec<String>,
 		free_before: Option<u64>,
 		new_volume_free: Option<u64>,
 	},
@@ -530,6 +532,19 @@ impl RunAmounts {
 		.collect()
 	}
 
+	/// The one amount for a narrow row. Only free space gets a plus.
+	fn short(&self) -> String {
+		if self.freed > 0 {
+			format!("+{}", size(self.freed))
+		} else if self.held > 0 {
+			i18n::fmt(Msg::HistHeldFmt, &[("size", &size(self.held))])
+		} else if self.archived.max(self.wsl_trash) > 0 {
+			format!("→ {}", size(self.archived.max(self.wsl_trash)))
+		} else {
+			size(0)
+		}
+	}
+
 	fn headline(&self, ok: usize, kept: usize) -> String {
 		let mut parts = self.parts();
 		if ok == 0 && parts.is_empty() {
@@ -546,6 +561,29 @@ impl RunAmounts {
 		}
 		parts.join("  ·  ")
 	}
+}
+
+/// What releasing held items did, with the reason for what it did not touch.
+fn release_notice(report: &ReleaseReport, refused: &[String]) -> String {
+	let mut told = Vec::new();
+	if report.freed_bytes > 0 || report.in_use_count > 0 || refused.is_empty() {
+		let msg = if report.in_use_count == 0 {
+			Msg::NoticeHeldReleasedFmt
+		} else {
+			Msg::NoticeHeldPartFmt
+		};
+		told.push(i18n::fmt(
+			msg,
+			&[("size", &size(report.freed_bytes)), ("left", &report.in_use_count.to_string())],
+		));
+	}
+	if let Some(why) = refused.first() {
+		told.push(i18n::fmt(
+			Msg::NoticeHeldRefusedFmt,
+			&[("n", &refused.len().to_string()), ("why", why)],
+		));
+	}
+	told.join(" ")
 }
 
 impl From<&ExecutionReportData> for RunAmounts {
@@ -757,6 +795,7 @@ impl State {
 			let store = CustodyStore::for_user().ok_or("no custody folder")?;
 			let free_before = query_volume_space(&probe).map(|(_, free)| free);
 			let mut report = ReleaseReport::default();
+			let mut refused = Vec::new();
 			for (i, entry) in entries.iter().enumerate() {
 				if m.scan.cancelled.load(Relaxed) {
 					break;
@@ -768,12 +807,13 @@ impl State {
 						report.in_use_count += one.in_use_count;
 						report.released.extend(one.released);
 					}
-					Err(_) => report.in_use_count += 1,
+					Err(why) => refused.push(why),
 				}
 				m.done.store(i + 1, Relaxed);
 			}
 			Ok(Output::HeldReleased {
 				report,
+				refused,
 				free_before,
 				new_volume_free: query_volume_space(&probe).map(|(_, free)| free),
 			})
@@ -781,7 +821,7 @@ impl State {
 	}
 
 	/// Appends a release to the history so that every permanent deletion can be traced.
-	fn log_release(&mut self, report: &ReleaseReport, free_before: Option<u64>, free_after: Option<u64>) {
+	fn log_release(&mut self, report: &ReleaseReport, refused: &[String], free_before: Option<u64>, free_after: Option<u64>) {
 		let items: Vec<ExecutedItemLog> = report
 			.released
 			.iter()
@@ -799,8 +839,9 @@ impl State {
 			timestamp_unix: ts,
 			root_path: i18n::msg(Msg::HdrCustody).to_owned(),
 			ok_count: report.released.len(),
-			failed_count: report.in_use_count,
+			failed_count: report.in_use_count + refused.len(),
 			freed_bytes: report.freed_bytes,
+			first_error: refused.first().cloned(),
 			free_before,
 			free_after,
 			sample_paths: items.iter().take(12).map(|i| i.path.clone()).collect(),
@@ -1275,7 +1316,7 @@ impl State {
 			return;
 		}
 		if let Ok(Output::CustodyDue(report)) = &out {
-			self.log_release(report, None, None);
+			self.log_release(report, &[], None, None);
 			self.refresh_custody();
 			if self.notice.is_empty() {
 				self.notice = i18n::fmt(
@@ -1324,24 +1365,18 @@ impl State {
 			}
 			Ok(Output::HeldReleased {
 				report,
+				refused,
 				free_before,
 				new_volume_free,
 			}) => {
-				self.log_release(&report, free_before, new_volume_free);
+				self.log_release(&report, &refused, free_before, new_volume_free);
 				self.refresh_custody();
 				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
 				if let Some(free) = new_volume_free {
 					self.live_free_bytes_override = Some(free);
 					self.note_free_space();
 				}
-				self.notice = i18n::fmt(
-					if report.in_use_count == 0 {
-						Msg::NoticeHeldReleasedFmt
-					} else {
-						Msg::NoticeHeldPartFmt
-					},
-					&[("size", &size(report.freed_bytes)), ("left", &report.in_use_count.to_string())],
-				);
+				self.notice = release_notice(&report, &refused);
 			}
 			Ok(Output::Saved(msg)) => {
 				self.phase = AppPhase::Ready;

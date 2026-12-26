@@ -93,7 +93,6 @@ impl Seen {
 	}
 
 	/// Notes everything at `path` as it is now. `None` when a part cannot be read.
-	#[cfg(any(test, not(windows)))]
 	pub(crate) fn look(path: &Path) -> Option<Self> {
 		let mut seen = Self::default();
 		let mut open = vec![path.to_path_buf()];
@@ -307,8 +306,9 @@ fn keep_whole_folders_together(target: &Path, depth: usize, cutoff_unix_secs: i6
 	Ok(())
 }
 
-/// Makes sure that `source` may leave for another drive as a whole. The returned locks keep builds waiting meanwhile.
-pub(crate) fn check_move(source: &Path, scanned: &Scanned) -> Result<Vec<File>, String> {
+/// Makes sure that `source` may leave for another drive as a whole, and tells what is part of it. The returned locks keep
+/// builds waiting meanwhile.
+pub(crate) fn check_move(source: &Path, scanned: &Scanned) -> Result<(Vec<File>, Seen), String> {
 	if scanned.at_unix_secs <= 0 {
 		return Err(NO_SCAN_TIME.to_owned());
 	}
@@ -326,8 +326,9 @@ pub(crate) fn check_move(source: &Path, scanned: &Scanned) -> Result<Vec<File>, 
 		allow_repositories: true,
 		scanned: Some(scanned),
 	};
-	inspect_taking(source, rule, &mut Taking::default()).map_err(|r| r.to_string())?;
-	Ok(around)
+	let mut taking = Taking::default();
+	inspect_taking(source, rule, &mut taking).map_err(|r| r.to_string())?;
+	Ok((around, taking.seen))
 }
 
 const BUILD_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
@@ -347,6 +348,10 @@ fn try_build_lock(lock: &Path) -> Result<Option<File>, KeepReason> {
 		Err(TryLockError::Error(e)) if knows_no_locks(&e) => Ok(None),
 		Err(TryLockError::Error(_)) => Err(KeepReason::Unreadable(lock.to_path_buf())),
 	}
+}
+
+fn is_build_lock(path: &Path) -> bool {
+	path.file_name().is_some_and(|n| BUILD_LOCKS.iter().any(|lock| n == *lock))
 }
 
 fn knows_no_locks(e: &std::io::Error) -> bool {
@@ -412,7 +417,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn inspect_on(path: &Path, meta: &fs::Metadata, home: Option<u64>, rule: Rule, taking: Option<&mut Taking>) -> Result<u64, KeepReason> {
 	let locks = taking.is_some().then(|| Mutex::new(Vec::new()));
 	let entries_seen = taking.is_some().then(|| Mutex::new(HashSet::from([Seen::digest(path, meta)])));
-	let check = |path: &Path, meta: &fs::Metadata| inspect_entry(path, meta, home, rule, locks.as_ref());
+	let check = |inner: &Path, meta: &fs::Metadata| inspect_entry(inner, meta, home, rule, locks.as_ref(), inner != path);
 	let mut total = check(path, meta)?;
 	if meta.is_dir() {
 		let bytes = AtomicU64::new(0);
@@ -465,6 +470,7 @@ fn inspect_entry(
 	home: Option<u64>,
 	rule: Rule,
 	locks: Option<&Mutex<Vec<File>>>,
+	inside_checked: bool,
 ) -> Result<u64, KeepReason> {
 	if device(meta) != home {
 		return Err(KeepReason::OtherFileSystem(path.to_path_buf()));
@@ -477,7 +483,7 @@ fn inspect_entry(
 	}
 	if let Some(locks) = locks
 		&& meta.is_file()
-		&& path.file_name().is_some_and(|n| BUILD_LOCKS.iter().any(|lock| n == *lock))
+		&& is_build_lock(path)
 	{
 		let taken = try_build_lock(path)?;
 		lock(locks).extend(taken);
@@ -490,7 +496,7 @@ fn inspect_entry(
 		return Err(KeepReason::SpecialEntry(path.to_path_buf()));
 	}
 	// Something moved here keeps its old dates, so those alone do not tell it from what was there.
-	if rule.scanned.is_some_and(|s| !s.holds(path, meta)) {
+	if rule.scanned.is_some_and(|s| !s.holds(path, meta, inside_checked)) {
 		return Err(KeepReason::ChangedSinceScan(path.to_path_buf()));
 	}
 	if meta.file_type().is_symlink() {
@@ -518,6 +524,8 @@ pub(crate) fn remove_unit(path: &Path, seen: &Seen) -> (u64, usize) {
 	// Every folder comes after the one it lies in.
 	let folders = Mutex::new(vec![path.to_path_buf()]);
 	let not_empty = Mutex::new(HashSet::new());
+	// Without its lock, a folder is open to the next build, so locks go last.
+	let build_locks = Mutex::new(Vec::new());
 	let stays = |path: &Path| {
 		left.fetch_add(1, Relaxed);
 		lock(&not_empty).extend(path.parent().map(Path::to_path_buf));
@@ -538,6 +546,7 @@ pub(crate) fn remove_unit(path: &Path, seen: &Seen) -> (u64, usize) {
 							lock(&folders).push(inner.clone());
 							more.push(Work::Folder(inner));
 						}
+						Ok(meta) if meta.is_file() && is_build_lock(&inner) => lock(&build_locks).push((inner, meta)),
 						Ok(meta) => match remove_entry(&inner, &meta, home) {
 							Some(bytes) => {
 								freed.fetch_add(bytes, Relaxed);
@@ -551,6 +560,17 @@ pub(crate) fn remove_unit(path: &Path, seen: &Seen) -> (u64, usize) {
 		}
 		true
 	});
+	let is_all_gone = left.load(Relaxed) == 0;
+	for (inner, meta) in build_locks.into_inner().unwrap_or_else(PoisonError::into_inner) {
+		match is_all_gone.then(|| remove_entry(&inner, &meta, home)) {
+			Some(Some(bytes)) => {
+				freed.fetch_add(bytes, Relaxed);
+			}
+			Some(None) => stays(&inner),
+			// It goes on marking the folder of what stayed.
+			None => lock(&not_empty).extend(inner.parent().map(Path::to_path_buf)),
+		}
+	}
 	for folder in folders.into_inner().unwrap_or_else(PoisonError::into_inner).iter().rev() {
 		if lock(&not_empty).contains(folder) {
 			lock(&not_empty).extend(folder.parent().map(Path::to_path_buf));

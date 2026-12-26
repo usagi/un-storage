@@ -98,20 +98,33 @@ impl ValidatedPlanItem {
 	}
 }
 
-/// A script may run long after the scan, so it looks for later changes and for temporary files itself.
-const PS_GUARD: &str = r#"function Test-Unchanged([string]$path) {
+/// A script may run long after the scan, so it looks for later changes and for temporary files itself, and like the app
+/// for repositories, links, and files of a cloud service. Only the app can tell another item with older dates apart.
+const PS_GUARD: &str = r#"# Another file or folder with older dates in the place of a scanned one is not noticed here. The app notices it.
+function Test-Unchanged([string]$path, [switch]$Move) {
 	$since = [DateTimeOffset]::FromUnixTimeSeconds($scanned).UtcDateTime
-	$all = @(Get-Item -LiteralPath $path -Force) + @(Get-ChildItem -LiteralPath $path -Recurse -Force)
-	$found = $all | Where-Object {
-		$_.LastWriteTimeUtc -ge $since -or $_.CreationTimeUtc -ge $since -or ($_.PSIsContainer -and $_.Name -in 'temp', 'tmp')
-	} | Select-Object -First 1
-	if ($found) { Write-Warning "Kept, because it changed after the scan or holds temporary files: $($found.FullName)" }
+	$item = Get-Item -LiteralPath $path -Force
+	$isLink = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+	$all = @($item) + @(if (-not $isLink) { Get-ChildItem -LiteralPath $path -Recurse -Force })
+	$found = if ($isLink) { $item } else { $all | Where-Object {
+		$_.LastWriteTimeUtc -ge $since -or $_.CreationTimeUtc -ge $since -or
+		($_.PSIsContainer -and $_.Name -in 'temp', 'tmp') -or
+		(-not $Move -and $_.Name -in '.git', '.hg', '.svn') -or
+		(($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ($Move -or -not $_.LinkType))
+	} | Select-Object -First 1 }
+	if ($found) { Write-Warning "Kept, because it changed after the scan or holds something the script leaves alone: $($found.FullName)" }
 	return -not $found
 }"#;
 
-const SH_GUARD: &str = r#"unchanged() {
-	FOUND="$(find "$1" \( -newermt "@$SCANNED" -o -newerct "@$SCANNED" -o -type d \( -iname temp -o -iname tmp \) \) -print -quit)" || return 1
-	[ -z "$FOUND" ] || { echo "Kept, because it changed after the scan or holds temporary files: $FOUND" >&2; return 1; }
+const SH_GUARD: &str = r#"# Another file or folder with older dates in the place of a scanned one is not noticed here. The app notices it.
+unchanged() {
+	[ ! -L "$1" ] || { echo "Kept, because it is a link now: $1" >&2; return 1; }
+	SINCE="@$((SCANNED - 1)).999999999"
+	FOUND="$(find "$1" \( -newermt "$SINCE" -o -newerct "$SINCE" -o -type d \( -iname temp -o -iname tmp \) \) -print -quit)" || return 1
+	if [ -z "$FOUND" ] && [ "${2:-}" != move ]; then
+		FOUND="$(find "$1" \( -name .git -o -name .hg -o -name .svn \) -print -quit)" || return 1
+	fi
+	[ -z "$FOUND" ] || { echo "Kept, because it changed after the scan or holds something the script leaves alone: $FOUND" >&2; return 1; }
 }"#;
 
 /// Complete preflight-checked execution plan derived from a [`crate::CleanupBasket`].
@@ -218,7 +231,7 @@ impl ValidatedCleanupPlan {
 					if dry_run_only {
 						let _ = writeln!(out, "Write-Host '[DRY-RUN ArchiveMove] ' {escaped_src} ' -> ' {escaped_dst}");
 					} else {
-						let _ = writeln!(out, "if (Test-Unchanged {escaped_src}) {{");
+						let _ = writeln!(out, "if (Test-Unchanged {escaped_src} -Move) {{");
 						let _ = writeln!(out, "$dstParent = Split-Path -Parent {escaped_dst}");
 						let _ = writeln!(
 							out,
@@ -300,7 +313,7 @@ impl ValidatedCleanupPlan {
 					} else {
 						let _ = writeln!(
 							out,
-							"if unchanged {quoted_src}; then mkdir -p -- \"$(dirname -- {quoted_dst})\"; mv -n -- {quoted_src} {quoted_dst}; fi"
+							"if unchanged {quoted_src} move; then mkdir -p -- \"$(dirname -- {quoted_dst})\"; mv -n -- {quoted_src} {quoted_dst}; fi"
 						);
 					}
 				}

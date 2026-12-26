@@ -42,7 +42,7 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 
 A folder that holds nothing but folders is judged one by one, down to three levels below `Temp`. A folder with files in it stays whole if anything in it was used lately, and no part of it can be picked.
 
-The same goes for `/tmp` inside WSL2. If anything in one of the folders directly in `/tmp` was used in the last seven days, that folder and every part of it are refused before the cleanup starts.
+The same goes for `/tmp` and `/var/tmp` inside WSL2. If anything in one of the folders directly in them was used in the last seven days, that folder and every part of it are refused before the cleanup starts.
 
 </details>
 
