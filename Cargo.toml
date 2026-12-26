@@ -27,8 +27,8 @@ unstorage-mcp = { path = "crates/unstorage-mcp" }
 unstorage-gui = { path = "crates/unstorage-gui" }
 un-packagemanager = "2.2.0"
 unuit = { version = "2.0", default-features = false, features = ["layout", "input"] }
-unuit-canvas = { version = "2.3.2", default-features = false, features = ["system-fonts", "expressive"] }
-unuit-ui = { version = "3.0.1", default-features = false, features = ["i18n-toml", "routing"] }
+unuit-canvas = { version = "3.0.0", default-features = false, features = ["system-fonts", "expressive"] }
+unuit-ui = { version = "4.0.0", default-features = false, features = ["i18n-toml", "routing"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -2,6 +2,10 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [Unreleased]
+
+- **Text drawing**: moved to maintained font libraries (UNUIT 4.0). The look stays the same.
+
 ## [0.4.0] - 2026-12-26
 
 - **Exact sizes**: fast scans of NTFS drives count what compressed files really occupy and count files with several names once.
