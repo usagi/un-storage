@@ -33,6 +33,7 @@ pub mod ext4;
 mod fast;
 #[cfg(any(windows, test))]
 mod mft;
+mod old_builds;
 pub mod steam;
 pub mod vhdx;
 mod vhdx_log;
@@ -47,6 +48,7 @@ pub use executor::{
 	resolve_vhdx_host_path, resolve_wsl_distro_for_vhdx, trim_wsl_distro, validate_wsl_guest_delete_path,
 };
 pub use ext4::{Ext4Error, Ext4SuperblockInfo};
+pub use old_builds::find_old_builds;
 pub use steam::{SteamGameAdvice, SteamPlayState, discover_steam_games, parse_appmanifest_acf};
 pub use vhdx::{VhdxError, VhdxGeometry, VhdxImage};
 pub use volumes::{

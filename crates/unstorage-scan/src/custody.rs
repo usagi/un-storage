@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 use unstorage_core::CUSTODY_DIR_NAME;
 
-use crate::disposal::{current_unix_secs, inspect, plan_disposal, remove_unit};
+use crate::disposal::{Part, current_unix_secs, inspect, plan_disposal, remove_unit};
 use crate::executor::{is_symlink_or_reparse, refuse_protected_path};
 
 pub const CUSTODY_DAYS: i64 = 7;
@@ -123,8 +123,12 @@ impl CustodyStore {
 	/// Returns a reason while leaving everything in place when the path is protected, anything inside changed after the
 	/// scan, or the volume offers no place to hold it.
 	pub fn hold(&self, target: &Path, scanned_at_unix_secs: i64) -> Result<HoldReport, String> {
+		self.hold_part(target, scanned_at_unix_secs, Part::Whole)
+	}
+
+	pub(crate) fn hold_part(&self, target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<HoldReport, String> {
 		refuse_protected_path(target)?;
-		let plan = plan_disposal(target, scanned_at_unix_secs)?;
+		let plan = plan_disposal(target, scanned_at_unix_secs, part)?;
 		let root = self.root_for(target)?;
 		if root.starts_with(target) {
 			return Err(format!("`{}` には預かり場所が入っているため、動かしていません", target.display()));
@@ -553,5 +557,19 @@ mod tests {
 		assert!(file.exists() && fx.store.entries().is_empty());
 		drop(held_open);
 		assert_eq!(fx.hold().bytes, 5);
+	}
+
+	#[test]
+	fn old_builds_are_held_together_and_go_back_to_their_places() {
+		use crate::old_builds::tests::Profile;
+		let p = Profile::new("custody");
+		let used = p.add("app", 1, 0, &[]);
+		let old = [p.add("app", 2, 9, &[]), p.add("lib", 3, 9, &[])];
+		let store = CustodyStore::at(p.0.join("home"));
+		let held = store.hold_part(&p.build(), current_unix_secs() + 5, Part::OldBuilds).unwrap();
+		assert_eq!(held.entry.units.len(), 2);
+		assert!(used.exists() && old.iter().all(|o| !o.exists()));
+		store.restore(&held.entry).unwrap();
+		assert!(old.iter().all(|o| o.join("out/lib.rlib").exists()));
 	}
 }

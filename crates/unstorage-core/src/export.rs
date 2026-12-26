@@ -311,6 +311,7 @@ fn write_markdown_basket_section<W: Write>(writer: &mut W, tree: &ArenaTree, b: 
 				PlannedAction::MoveToTrash => "Trash",
 				PlannedAction::MoveToArchive { .. } => "Archive Move",
 				PlannedAction::CompactVhdxSlack => "Compact VHDX",
+				PlannedAction::RemoveOldBuilds => "Old Build Versions",
 			};
 			let prov = if item.proposed_by_mcp { "MCP Proposal (Adopted)" } else { "User" };
 			writeln!(

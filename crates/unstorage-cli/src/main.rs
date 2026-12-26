@@ -776,6 +776,7 @@ fn cmd_plan(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 			PlannedAction::MoveToTrash => "Trash / Recycle Bin".to_owned(),
 			PlannedAction::MoveToArchive { destination_root } => format!("Archive -> {destination_root} (rel `{}`)", item.relative_path),
 			PlannedAction::CompactVhdxSlack => "Compact VHDX Slack".to_owned(),
+			PlannedAction::RemoveOldBuilds => "Remove old build versions".to_owned(),
 		};
 		println!(
 			"  [{status}] {:>10}  {:<36}  {}",

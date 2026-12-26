@@ -4,6 +4,7 @@ All notable changes to **U.N. Storage** are documented in this file.
 
 ## [Unreleased]
 
+- **Rust builds**: a new gentlest level removes only versions of crates that no recent build uses, so the next build stays fast. For this the app reads the notes Cargo keeps in `target/`.
 - **Forecast**: opening a drive says roughly when it will be full at the current pace, and names the place that grew most. Nothing runs in the background.
 - **What Grew**: folders with many grown parts name the ones that stand out. Opening a record that was just thinned out no longer fails.
 - **Basket**: the largest items come first, and the report no longer calls removed bytes free space. The measured free space is shown next to it.

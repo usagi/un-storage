@@ -883,7 +883,7 @@ fn walk_discovery(
 				}
 			}
 			let mut action = format!(
-				"3段階から選択: 最小 (増分のみ) {}  →  標準 (実行ファイルは残す) {}  →  最大 (全体) {}",
+				"選べる範囲: 増分キャッシュ {}  →  実行ファイルは残す {}  →  全体 {}",
 				format_bytes(plan.incremental_only_bytes),
 				format_bytes(plan.intermediate_bytes),
 				format_bytes(plan.full_clean_bytes),

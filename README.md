@@ -30,7 +30,7 @@ Every scan leaves a small record of names and sizes. The next scan points at the
 ### Offers only what can be made again
 
 - Build output, package folders, and app caches are offered with the reason they were recognized. Files that a build tool did not demonstrably create stay, even inside `target/`.
-- For Rust, the intermediates in `target/` can go while the built programs stay.
+- For Rust, versions in `target/` that no recent build uses can go while the next build stays fast. You can also keep nothing but the built programs.
 - Folders with a repository inside, and anything that changed after the scan, are kept whole. Running builds are left alone.
 
 | Tidy Up | In Custody |
@@ -55,7 +55,7 @@ When little space is left, the app gathers what costs least to lose from the who
 
 ## Good to Know
 
-- **File contents are never read.** Only names, sizes, and dates are. The one exception is a `.vhdx` file, whose file system structures are read to list what is inside.
+- **File contents are never read.** Only names, sizes, and dates are. There are two exceptions: the file system structures of a `.vhdx` file, to list what is inside, and the notes Cargo keeps in a Rust `target/`, to tell old versions apart.
 - **Hard links and compressed files** count what they really occupy when a whole NTFS drive is read the fast way. Scans that open folders one by one count them at their full size on Windows.
 - **Themes**: Annular Eclipse, Lunar Eclipse, and Midnight Sun, or follow the system. Japanese and English.
 

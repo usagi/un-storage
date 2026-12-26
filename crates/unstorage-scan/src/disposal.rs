@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use unstorage_core::CUSTODY_DIR_NAME;
 
 use crate::executor::is_symlink_or_reparse;
+use crate::old_builds::find_old_builds;
 
 const TEMP_MIN_IDLE_SECS: i64 = 7 * 86_400;
 
@@ -50,14 +51,48 @@ pub(crate) struct Disposal {
 	pub build_locks: Vec<File>,
 }
 
+/// Which part of an item goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+	Whole,
+	/// Versions in a Cargo `build` folder that no recent build uses.
+	OldBuilds,
+}
+
+fn plan_old_builds(target: &Path, scanned_at_unix_secs: i64) -> Result<Disposal, String> {
+	let mut plan = Disposal {
+		build_locks: hold_build_locks(target).map_err(|r| r.to_string())?,
+		..Disposal::default()
+	};
+	for folder in find_old_builds(target)? {
+		match inspect(&folder, scanned_at_unix_secs, false) {
+			Ok(bytes) => {
+				plan.bytes = plan.bytes.saturating_add(bytes);
+				plan.units.push(folder);
+			}
+			Err(reason) => plan.kept.push(reason),
+		}
+	}
+	if plan.units.is_empty() {
+		return Err(plan
+			.kept
+			.first()
+			.map_or_else(|| "古い版はもうありません".to_owned(), ToString::to_string));
+	}
+	Ok(plan)
+}
+
 /// Inspects `target` and returns what may be removed. Shared cache containers are judged child by child and stay themselves.
-pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64) -> Result<Disposal, String> {
+pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<Disposal, String> {
 	if scanned_at_unix_secs <= 0 {
 		return Err("走査した時刻が分からないため、何も動かしていません。もう一度走査してください".to_owned());
 	}
 	let meta = fs::symlink_metadata(target).map_err(|e| format!("cannot stat `{}`: {e}", target.display()))?;
 	if is_symlink_or_reparse(&meta) {
 		return Err(format!("refusing cleanup on symlink or junction `{}`", target.display()));
+	}
+	if part == Part::OldBuilds {
+		return plan_old_builds(target, scanned_at_unix_secs);
 	}
 	let name = target
 		.file_name()
@@ -349,18 +384,22 @@ mod tests {
 
 		lock.lock().unwrap();
 		for item in [&caches, &debug, &fx.0.join("target")] {
-			assert!(plan_disposal(item, later).unwrap_err().contains("ビルド中"), "{}", item.display());
+			assert!(
+				plan_disposal(item, later, Part::Whole).unwrap_err().contains("ビルド中"),
+				"{}",
+				item.display()
+			);
 		}
 		lock.unlock().unwrap();
 
 		// A build started during the removal waits for it.
-		let plan = plan_disposal(&caches, later).unwrap();
+		let plan = plan_disposal(&caches, later, Part::Whole).unwrap();
 		assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
 		assert_eq!(remove_unit(&plan.units[0]), (5, 0));
 		drop(plan);
 		lock.try_lock().unwrap();
 		lock.unlock().unwrap();
-		assert!(plan_disposal(&fx.0.join("target"), later).is_ok());
+		assert!(plan_disposal(&fx.0.join("target"), later, Part::Whole).is_ok());
 	}
 
 	#[test]
@@ -370,12 +409,12 @@ mod tests {
 		fs::create_dir_all(item.join("tool").join(".git")).unwrap();
 		fs::write(item.join("tool").join("source.txt"), "mine").unwrap();
 		let now = current_unix_secs();
-		assert!(plan_disposal(&item, now + 5).unwrap_err().contains(".git"));
+		assert!(plan_disposal(&item, now + 5, Part::Whole).unwrap_err().contains(".git"));
 		fs::remove_dir(item.join("tool").join(".git")).unwrap();
-		assert!(plan_disposal(&item, now - 3600).is_err());
-		assert!(plan_disposal(&item, 0).is_err());
+		assert!(plan_disposal(&item, now - 3600, Part::Whole).is_err());
+		assert!(plan_disposal(&item, 0, Part::Whole).is_err());
 		assert!(item.join("tool").join("source.txt").exists());
-		let plan = plan_disposal(&item, now + 5).unwrap();
+		let plan = plan_disposal(&item, now + 5, Part::Whole).unwrap();
 		assert_eq!((plan.units.len(), plan.bytes), (1, 4));
 	}
 
@@ -385,7 +424,7 @@ mod tests {
 		let temp = fx.0.join("Temp");
 		fs::create_dir_all(temp.join("running-app")).unwrap();
 		fs::write(temp.join("running-app").join("state"), "live").unwrap();
-		assert!(plan_disposal(&temp, current_unix_secs() + 5).is_err());
+		assert!(plan_disposal(&temp, current_unix_secs() + 5, Part::Whole).is_err());
 		assert!(temp.join("running-app").join("state").exists());
 	}
 
@@ -405,7 +444,7 @@ mod tests {
 			.output()
 			.unwrap();
 		assert!(made.status.success());
-		let plan = plan_disposal(&item, current_unix_secs() + 5).unwrap();
+		let plan = plan_disposal(&item, current_unix_secs() + 5, Part::Whole).unwrap();
 		assert_eq!(remove_unit(&plan.units[0]), (0, 0));
 		assert!(!item.exists());
 		assert_eq!(fs::read_to_string(precious.join("keep.txt")).unwrap(), "keep");
@@ -423,5 +462,30 @@ mod tests {
 			}
 		);
 		assert_eq!(parse_bin_limits("ERROR"), BinLimits::default());
+	}
+
+	#[test]
+	fn old_builds_go_one_by_one_and_never_during_a_build() {
+		use crate::old_builds::tests::Profile;
+		let p = Profile::new("dispose");
+		p.add("app", 1, 0, &[]);
+		let old = p.add("app", 2, 9, &[]);
+		let changed = p.add("lib", 3, 9, &[]);
+		let later = current_unix_secs() + 5;
+		fs::write(changed.join("note.txt"), "mine").unwrap();
+		File::options()
+			.write(true)
+			.open(changed.join("note.txt"))
+			.unwrap()
+			.set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+			.unwrap();
+		let plan = plan_disposal(&p.build(), later, Part::OldBuilds).unwrap();
+		assert_eq!(plan.units, [old]);
+		assert!(matches!(&plan.kept[..], [KeepReason::ChangedSinceScan(_)]));
+		drop(plan);
+
+		let lock = File::options().write(true).open(p.build().with_file_name(".cargo-lock")).unwrap();
+		lock.lock().unwrap();
+		assert!(plan_disposal(&p.build(), later, Part::OldBuilds).unwrap_err().contains("ビルド中"));
 	}
 }

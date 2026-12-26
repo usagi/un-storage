@@ -43,14 +43,15 @@ use std::{
 };
 use unstorage_core::{
 	ArenaTree, ClassificationEvidence, CleanupBasket, DiscoveryInsight, ExportFilter, FreeSpace, Horizon, InsightKind, NodeFlags as Flags,
-	NodeId as Id, PlannedAction, ReclaimCategory, RustTargetTrimPlan, StagedCandidate, TrustTier, analyze_rust_target_trim,
-	export_markdown_report, forecast, format_bytes as size, split_virtual_guest_path,
+	NodeId as Id, PlannedAction, ReclaimCategory, RustTargetTrimPlan, StagedCandidate, TrustTier, analyze_cargo_output,
+	analyze_rust_target_trim, export_markdown_report, forecast, format_bytes as size, split_virtual_guest_path,
 };
 use unstorage_scan::{
 	CustodyEntry, CustodyStore, ExecutionMode, FileTableUse, ItemOutcome, PreflightOptions, ReleaseReport, ScanOptions, ScanProgress,
 	SteamGameAdvice, compact_vhdx_file, discover_steam_games, empty_system_recycle_bin, execute_cleanup_plan_deferred_trim,
-	expand_vhdx_node_in_tree, measure_recycle_bin_bytes, parse_wsl_virtual_target, preflight_cleanup_basket, query_volume_space,
-	resolve_vhdx_host_path, resolve_wsl_distro_for_vhdx, scan_with_progress, trim_wsl_distro, validate_wsl_guest_delete_path,
+	expand_vhdx_node_in_tree, find_old_builds, measure_recycle_bin_bytes, parse_wsl_virtual_target, preflight_cleanup_basket,
+	query_volume_space, resolve_vhdx_host_path, resolve_wsl_distro_for_vhdx, scan_with_progress, trim_wsl_distro,
+	validate_wsl_guest_delete_path,
 };
 use unuit::{Bounds, area};
 use unuit_canvas::{Canvas, Fonts, Mode, Surface};
@@ -234,6 +235,8 @@ enum Output {
 	Refreshed(Arc<Meter>, Result<Arc<Data>, String>),
 	/// What grew most, worked out beside the open view. Arrives outside any job.
 	Cause(Arc<Meter>, Option<Cause>),
+	/// Old versions below one `target/` of the given tree. Arrives outside any job.
+	OldBuilds(Arc<Data>, Id, OldBuilds),
 	ExpandedVhdx(Arc<Data>, Id),
 	Compared(Arc<Data>),
 	Rows(Vec<Id>, String, usize, bool),
@@ -284,6 +287,19 @@ struct Job {
 	began: Instant,
 	m: Arc<Meter>,
 	label: String,
+}
+
+/// Versions no recent build uses, for each `build` folder of one `target/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OldBuilds {
+	/// Folder, bytes, and number of versions.
+	folders: Vec<(Id, u64, usize)>,
+}
+
+impl OldBuilds {
+	fn bytes(&self) -> u64 {
+		self.folders.iter().map(|f| f.1).sum()
+	}
 }
 
 /// The place that grew most since an earlier record.
@@ -406,6 +422,8 @@ pub(super) struct State {
 	cause: Option<Cause>,
 	/// The search for `cause` in the open tree, running or done.
 	cause_search: Option<Arc<Meter>>,
+	/// By `target/`; `None` while the search is running.
+	old_builds: HashMap<Id, Option<OldBuilds>>,
 	cached_plan: Option<unstorage_core::plan::ValidatedCleanupPlan>,
 	last_exec_errors: HashMap<Id, String>,
 	archive_dest: Option<PathBuf>,
@@ -502,6 +520,7 @@ impl Default for State {
 			horizon: None,
 			cause: None,
 			cause_search: None,
+			old_builds: HashMap::new(),
 			cached_plan: None,
 			last_exec_errors: HashMap::new(),
 			archive_dest: None,
@@ -869,10 +888,23 @@ impl State {
 			)
 	}
 
-	/// Chosen cleanup level of a `target/`: 0 incremental caches, 1 all but the programs, 2 everything.
-	/// Programs are given up only when the user picks that level.
+	/// Bytes of old versions below `target`, once they are known.
+	pub(super) fn old_build_bytes(&self, target: Id) -> Option<u64> {
+		self.old_builds.get(&target)?.as_ref().map(OldBuilds::bytes)
+	}
+
+	/// Chosen cleanup level of a `target/`: 0 old versions, 1 incremental caches as well, 2 all but the programs,
+	/// 3 everything. Programs are given up only when the user picks that level.
 	pub(super) fn rust_scope(&self, target: Id, plan: &RustTargetTrimPlan) -> usize {
-		let default = usize::from(plan.is_idle() || plan.incremental_only_bytes == 0);
+		let default = if plan.is_idle() {
+			2
+		} else if self.old_build_bytes(target).is_some_and(|b| b > 0) {
+			0
+		} else if plan.incremental_only_bytes > 0 {
+			1
+		} else {
+			2
+		};
 		self.insight_scope_choice.get(&target).copied().unwrap_or(default)
 	}
 
@@ -1261,6 +1293,12 @@ impl State {
 			}
 			return;
 		}
+		if let Ok(Output::OldBuilds(data, target, found)) = out {
+			if self.data.as_ref().is_some_and(|d| Arc::ptr_eq(d, &data)) {
+				self.old_builds.insert(target, Some(found));
+			}
+			return;
+		}
 		if let Ok(Output::Refreshed(meter, result)) = out {
 			self.finish_refresh(&meter, result);
 			return;
@@ -1276,7 +1314,7 @@ impl State {
 		self.hover = None;
 		self.dragging_split = false;
 		match out {
-			Ok(Output::ActivateWindow | Output::CustodyDue(_) | Output::Refreshed(..) | Output::Cause(..)) => {}
+			Ok(Output::ActivateWindow | Output::CustodyDue(_) | Output::Refreshed(..) | Output::Cause(..) | Output::OldBuilds(..)) => {}
 			Ok(Output::HeldRestored(original)) => {
 				self.refresh_custody();
 				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
@@ -1474,7 +1512,19 @@ impl State {
 				executed_items,
 			}) => {
 				for n in completed_nodes {
-					self.cleaned_nodes.insert(n);
+					let old_builds_only = self
+						.basket
+						.items()
+						.iter()
+						.any(|i| i.node == n && i.action == PlannedAction::RemoveOldBuilds);
+					if old_builds_only {
+						// The folder itself stays, with everything recent builds use.
+						for found in self.old_builds.values_mut().flatten() {
+							found.folders.retain(|f| f.0 != n);
+						}
+					} else {
+						self.cleaned_nodes.insert(n);
+					}
 					self.basket.unstage(n);
 					self.last_exec_errors.remove(&n);
 				}
@@ -1693,6 +1743,7 @@ impl State {
 		self.live_recycle_bytes = measure_recycle_bin_bytes(Path::new(&data.t.root_path));
 		self.horizon = None;
 		self.cause = None;
+		self.old_builds.clear();
 		if let Some(old) = self.cause_search.take() {
 			old.scan.cancelled.store(true, Relaxed);
 		}
@@ -2164,6 +2215,28 @@ impl State {
 			self.show_fresh(bus);
 		}
 		self.seek_cause(bus);
+		self.seek_old_builds(bus);
+	}
+
+	/// Looks for old versions below the `target/` on show. Reading Cargo's notes takes a moment, so it happens beside.
+	fn seek_old_builds(&mut self, bus: &EventLoopProxy<Answer>) {
+		let Some(d) = self.data.clone().filter(|_| self.active_tab == WorkspaceTab::Suggestions) else {
+			return;
+		};
+		let target = self
+			.selected_insight
+			.and_then(|i| d.insights.get(i))
+			.filter(|i| i.kind == InsightKind::RustTargetSurgical)
+			.and_then(|i| i.node);
+		let Some(target) = target.filter(|n| !d.t.is_virtual_guest_node(*n) && !self.old_builds.contains_key(n)) else {
+			return;
+		};
+		self.old_builds.insert(target, None);
+		let tx = bus.clone();
+		std::thread::spawn(move || {
+			let found = old_builds_below(&d, target);
+			let _ = tx.send_event(Ok(Output::OldBuilds(d, target, found)));
+		});
 	}
 
 	/// Names what fills the drive once there is something to warn about. The view never waits for it.
@@ -2638,7 +2711,7 @@ impl State {
 				self.insight_detail_scroll = 0;
 			}
 			PickInsightScope(target, choice) => {
-				self.insight_scope_choice.insert(target, choice.min(2));
+				self.insight_scope_choice.insert(target, choice.min(3));
 			}
 			ApplyInsightScope(target) => {
 				if let Some(d) = self.data.clone() {
@@ -2649,12 +2722,30 @@ impl State {
 					};
 					let plan = analyze_rust_target_trim(&d.t, target, now, 7);
 					let choice = self.rust_scope(target, &plan);
-					let (nodes, total_bytes, reason) = match choice {
-						0 => (plan.incremental_nodes, plan.incremental_only_bytes, plan.incremental_only_impact),
-						1 => (plan.intermediate_nodes, plan.intermediate_bytes, plan.intermediate_impact),
+					let old = match self.old_builds.get(&target) {
+						Some(Some(found)) if choice <= 1 => found.clone(),
+						_ => OldBuilds::default(),
+					};
+					let (nodes, bytes, reason) = match choice {
+						0 => (Vec::new(), 0, ""),
+						1 => (plan.incremental_nodes, plan.incremental_only_bytes, plan.incremental_only_impact),
+						2 => (plan.intermediate_nodes, plan.intermediate_bytes, plan.intermediate_impact),
 						_ => (plan.full_clean_nodes, plan.full_clean_bytes, plan.full_clean_impact),
 					};
+					let total_bytes = bytes.saturating_add(old.bytes());
 					self.unstage_overlapping(&d, target);
+					for (node, bytes, versions) in old.folders {
+						let _ = self.basket.stage(
+							&d.t,
+							StagedCandidate {
+								node,
+								action: PlannedAction::RemoveOldBuilds,
+								reclaimable_bytes: bytes,
+								reason: i18n::fmt(Msg::OldBuildsReasonFmt, &[("n", &disc::grouped(versions))]),
+								proposed_by_mcp: false,
+							},
+						);
+					}
 					for n in nodes {
 						let _ = self.basket.stage(
 							&d.t,
@@ -3649,6 +3740,33 @@ fn scan_target(p: &Path, m: &Meter, file_table: FileTableUse, exclude_dot_dirs: 
 		std::thread::spawn(move || store.keep(&t));
 	}
 	Ok(Arc::new(data))
+}
+
+fn old_builds_below(d: &Data, target: Id) -> OldBuilds {
+	let mut out = OldBuilds::default();
+	for profile in analyze_cargo_output(&d.t, target).profiles {
+		let Some(build) = d.t.children_of(profile.node).find(|&n| d.t.node_name(n) == "build") else {
+			continue;
+		};
+		// Folders of an older Cargo, or notes nobody can read: there is simply nothing to offer.
+		let Ok(old) = find_old_builds(Path::new(&d.path(build))) else {
+			continue;
+		};
+		let names: HashSet<(&str, &str)> = old
+			.iter()
+			.filter_map(|p| Some((p.parent()?.file_name()?.to_str()?, p.file_name()?.to_str()?)))
+			.collect();
+		let sizes: Vec<u64> =
+			d.t.children_of(build)
+				.flat_map(|package| d.t.children_of(package).map(move |version| (package, version)))
+				.filter(|&(package, version)| names.contains(&(d.t.node_name(package), d.t.node_name(version))))
+				.map(|(_, version)| d.t.allocated_bytes[version.0 as usize])
+				.collect();
+		if !sizes.is_empty() {
+			out.folders.push((build, sizes.iter().sum(), sizes.len()));
+		}
+	}
+	out
 }
 
 /// The newest record from at least half a day before `now`, so that one task does not stand for the trend; otherwise

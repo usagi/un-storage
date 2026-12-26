@@ -9,8 +9,12 @@ use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId, ReclaimCategor
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlannedAction {
 	MoveToTrash,
-	MoveToArchive { destination_root: String },
+	MoveToArchive {
+		destination_root: String,
+	},
 	CompactVhdxSlack,
+	/// Removes the versions in a Cargo `build` folder that no recent build uses. Which ones is decided when it runs.
+	RemoveOldBuilds,
 }
 
 /// Item staged in the Cleanup Basket (human-approved before any execution).
@@ -172,7 +176,7 @@ impl CleanupBasket {
 			}
 
 			match &item.action {
-				PlannedAction::MoveToTrash => {
+				PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds => {
 					out.trash_pending_empty_bytes = out.trash_pending_empty_bytes.saturating_add(item.reclaimable_bytes);
 				}
 				PlannedAction::MoveToArchive { .. } => {
@@ -220,6 +224,9 @@ pub fn check_external_proposal(tree: &ArenaTree, node: NodeId, action: &PlannedA
 			} else {
 				Err("Refusing: only a virtual disk image can be compacted.")
 			};
+		}
+		PlannedAction::RemoveOldBuilds => {
+			return Err("Old build versions are chosen in the app; propose the caches themselves.");
 		}
 		PlannedAction::MoveToArchive { .. } => {
 			return Err("Refusing: moving user files is the user's own decision and cannot be proposed.");

@@ -23,7 +23,7 @@ U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scope
 ## FAQ
 
 **Q1. Can source code, settings, `.git`, or dot-folders be removed automatically?**  
-No. U.N. Storage never reads user file contents and always protects OS roots, `.git`, `.svn`, `.hg`, `.target`, and shared `.cargo/registry` storage. In addition, dot-folder exclusion from auto-suggestions is ON by default (toggleable in **Settings**; hard protections for `.target` and `.cargo/registry` always remain active). Inside `target/`, anything Cargo did not demonstrably create (exports, images, logs) is kept. Items that changed after the scan or contain a `.git` directory are kept whole. Items are held for 7 days by default, so you can restore them from **In Custody**.
+No. U.N. Storage never reads the contents of your files (the only exceptions are the structure of `.vhdx` disks and the notes Cargo keeps in a Rust `target/`) and always protects OS roots, `.git`, `.svn`, `.hg`, `.target`, and shared `.cargo/registry` storage. In addition, dot-folder exclusion from auto-suggestions is ON by default (toggleable in **Settings**; hard protections for `.target` and `.cargo/registry` always remain active). Inside `target/`, anything Cargo did not demonstrably create (exports, images, logs) is kept. Items that changed after the scan or contain a `.git` directory are kept whole. Items are held for 7 days by default, so you can restore them from **In Custody**.
 
 **Q2. Why didn't Windows free space grow immediately after cleaning files inside WSL2 `.vhdx`?**  
 Dynamic `.vhdx` images do not shrink automatically when guest files are deleted. Turn on **Also shrink the WSL2 virtual disk (.vhdx) afterwards** in **3. Basket** (it stops that distribution), or run **Compact VHDX Now** on the unreclaimed slack item to execute `fstrim` and optimize the disk image.
@@ -44,11 +44,12 @@ Suggestions are separated into three explicit trust tiers:
 - **Human Review Tray (never auto-staged)**: `Downloads` installers, archives with extracted sibling folders, scattered document bundles, `Documents` game captures, and oversized `AppData` save warnings.
 - **External Tool Handoff**: `Windows.old` / Windows Update caches, `rustup` toolchains, `conda` environments, shared `.cargo/registry` caches, `Steam` `appmanifest_*.acf` references, and WSL2 `.vhdx` unreclaimed slack.
 
-Rust `target/` offers three levels.
+Rust `target/` offers four levels.
 
-- **Level 1: incremental only** — the next build is a little slower, once.
-- **Level 2: keep programs** — built programs and the libraries next to them stay, so your apps still start. Intermediates, debug symbols, and `examples` go, and the next build starts from scratch.
-- **Level 3: all build output** — programs go, too. Used only when you pick it.
+- **Level 1: old versions only** — removes versions of crates left behind whenever a dependency or a build setting changed. Whatever was built within a day of the last build stays, together with everything it was built from, so the next build stays about as fast. If something needed goes after all, Cargo builds just that crate again. To tell them apart, the app reads only the notes Cargo keeps in its `build` folder. If they cannot be read, or an older Cargo made the folder, this level is not available.
+- **Level 2: + incremental caches** — the next build is a little slower, once.
+- **Level 3: keep programs** — built programs and the libraries next to them stay, so your apps still start. Intermediates, debug symbols, and `examples` go, and the next build starts from scratch.
+- **Level 4: all build output** — programs go, too. Used only when you pick it.
 
 Other files you put in `target/` stay at every level.
 

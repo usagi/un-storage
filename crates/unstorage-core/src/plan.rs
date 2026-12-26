@@ -179,6 +179,9 @@ impl ValidatedCleanupPlan {
 						let _ = writeln!(out, "Move-Item -LiteralPath {escaped_src} -Destination {escaped_dst}");
 					}
 				}
+				PlannedAction::RemoveOldBuilds => {
+					let _ = writeln!(out, "# [IN THE APP ONLY] old build versions in {}", item.source_path);
+				}
 				PlannedAction::CompactVhdxSlack => {
 					let _ = writeln!(
 						out,
@@ -251,6 +254,9 @@ impl ValidatedCleanupPlan {
 						let _ = writeln!(out, "mkdir -p -- \"$(dirname -- {quoted_dst})\"");
 						let _ = writeln!(out, "mv -n -- {quoted_src} {quoted_dst}");
 					}
+				}
+				PlannedAction::RemoveOldBuilds => {
+					let _ = writeln!(out, "# [IN THE APP ONLY] old build versions in {}", item.source_path);
 				}
 				PlannedAction::CompactVhdxSlack => {
 					let _ = writeln!(out, "# Virtual disk compaction applies on Windows host: {quoted_src}");

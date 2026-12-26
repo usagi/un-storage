@@ -743,6 +743,7 @@ impl McpServer {
 				let (action_tag, archive_dest) = match &item.action {
 					PlannedAction::MoveToTrash => ("move_to_trash", None),
 					PlannedAction::CompactVhdxSlack => ("compact_vhdx_slack", None),
+					PlannedAction::RemoveOldBuilds => ("remove_old_builds", None),
 					PlannedAction::MoveToArchive { destination_root } => ("move_to_archive", Some(destination_root.as_str())),
 				};
 				all_pending.push(json!({

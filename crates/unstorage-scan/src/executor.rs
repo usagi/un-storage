@@ -20,7 +20,7 @@ use unstorage_core::{
 };
 
 use crate::custody::CustodyStore;
-use crate::disposal::{current_unix_secs, inspect, plan_disposal, remove_unit};
+use crate::disposal::{Part, current_unix_secs, inspect, plan_disposal, remove_unit};
 use crate::volumes::{query_volume_identity, query_volume_space};
 
 /// Controls live disk preflight validation strictness.
@@ -322,7 +322,7 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 			blocked_count += 1;
 		} else {
 			match &item.action {
-				PlannedAction::MoveToTrash => exec_trash = exec_trash.saturating_add(item.projected_bytes),
+				PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds => exec_trash = exec_trash.saturating_add(item.projected_bytes),
 				PlannedAction::MoveToArchive { .. } | PlannedAction::CompactVhdxSlack => {
 					exec_immediate = exec_immediate.saturating_add(item.projected_bytes);
 				}
@@ -443,6 +443,7 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 							bytes: item.projected_bytes,
 						});
 					}
+					PlannedAction::RemoveOldBuilds => return Err("WSL の中の古い版は、まだ見分けられません".to_owned()),
 					PlannedAction::CompactVhdxSlack => {
 						skipped_blocked_count += 1;
 						outcomes.push(ItemOutcome::ManualVhdxCompactionRequired {
@@ -463,9 +464,14 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 			continue;
 		}
 
+		let part = if matches!(item.action, PlannedAction::RemoveOldBuilds) {
+			Part::OldBuilds
+		} else {
+			Part::Whole
+		};
 		match &item.action {
-			PlannedAction::MoveToTrash if mode == ExecutionMode::ExecuteDirectDelete => {
-				match delete_path_directly_guarded(&src_path, plan.scanned_at_unix_secs) {
+			PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds if mode == ExecutionMode::ExecuteDirectDelete => {
+				match delete_part(&src_path, plan.scanned_at_unix_secs, part) {
 					Ok(done) => {
 						succeeded_count += 1;
 						// A compressed file or one of several names of a file frees less than its length.
@@ -487,10 +493,10 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 					}
 				}
 			}
-			PlannedAction::MoveToTrash if mode == ExecutionMode::HoldInCustody => {
+			PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds if mode == ExecutionMode::HoldInCustody => {
 				let held = CustodyStore::for_user()
 					.ok_or_else(|| "預かり場所を決められないため、動かしていません".to_owned())
-					.and_then(|store| store.hold(&src_path, plan.scanned_at_unix_secs));
+					.and_then(|store| store.hold_part(&src_path, plan.scanned_at_unix_secs, part));
 				match held {
 					Ok(done) => {
 						succeeded_count += 1;
@@ -511,7 +517,7 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 					}
 				}
 			}
-			PlannedAction::MoveToTrash => match move_path_to_system_trash(&src_path, plan.scanned_at_unix_secs) {
+			PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds => match trash_part(&src_path, plan.scanned_at_unix_secs, part) {
 				Ok(done) => {
 					succeeded_count += 1;
 					trash_moved_bytes = trash_moved_bytes.saturating_add(done.bytes);
@@ -1295,8 +1301,12 @@ pub struct RemovalReport {
 /// # Errors
 /// Returns an error if `target` violates any safety guard, is a reparse point, or cannot be deleted.
 pub fn delete_path_directly_guarded(target: &Path, scanned_at_unix_secs: i64) -> Result<RemovalReport, String> {
+	delete_part(target, scanned_at_unix_secs, Part::Whole)
+}
+
+fn delete_part(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<RemovalReport, String> {
 	refuse_protected_path(target)?;
-	let plan = plan_disposal(target, scanned_at_unix_secs)?;
+	let plan = plan_disposal(target, scanned_at_unix_secs, part)?;
 	let mut report = RemovalReport {
 		kept_count: plan.kept.len(),
 		..RemovalReport::default()
@@ -1432,7 +1442,11 @@ fn sweep_dir_contents_non_following(dir: &Path) -> Result<(u64, usize), String> 
 /// Returns a descriptive error string while leaving `target` untouched if anything inside changed after the scan, the
 /// Recycle Bin cannot hold it, or the move fails.
 pub fn move_path_to_system_trash(target: &Path, scanned_at_unix_secs: i64) -> Result<RemovalReport, String> {
-	let plan = plan_disposal(target, scanned_at_unix_secs)?;
+	trash_part(target, scanned_at_unix_secs, Part::Whole)
+}
+
+fn trash_part(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<RemovalReport, String> {
+	let plan = plan_disposal(target, scanned_at_unix_secs, part)?;
 	let mut report = RemovalReport {
 		bytes: plan.bytes,
 		kept_count: plan.kept.len(),

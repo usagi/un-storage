@@ -878,17 +878,19 @@ impl State {
 		if ins.kind == InsightKind::RustTargetSurgical
 			&& let Some(nid) = nid_opt
 			&& self.capabilities(&d, nid).can_pick_rust_scope
-			&& inline_avail_h >= 120.
+			&& inline_avail_h >= 147.
 		{
 			text(c, dx, cy + 2., dw, 11., p.accent, i18n::msg(Msg::DetailRustLevelsHeading), 0.);
 			cy += 20.;
 			let plan = analyze_rust_target_trim(&d.t, nid, now, 7);
 			let choice = self.rust_scope(nid, &plan);
 
-			let s1 = plan.incremental_only_bytes;
+			let old = self.old_build_bytes(nid);
+			let s0 = old.unwrap_or(0);
+			let s1 = plan.incremental_only_bytes.saturating_add(s0);
 			let s2 = plan.intermediate_bytes.max(s1);
 			let s3 = plan.full_clean_bytes.max(s2);
-			let segs = [s1, s2.saturating_sub(s1), s3.saturating_sub(s2)];
+			let segs = [s0, s1.saturating_sub(s0), s2.saturating_sub(s1), s3.saturating_sub(s2)];
 			let grid = PixelGrid::new(c.geometry().2);
 			let raw_bar = area(dx, cy, dw, 16.);
 			let bar = grid.map_or(raw_bar, |g| g.snap(raw_bar));
@@ -961,6 +963,7 @@ impl State {
 			cy += 22.;
 
 			let lvls = [
+				(i18n::msg(Msg::P1LvlOldTitle), s0, s0 > 0),
 				(i18n::msg(Msg::P1Lvl1Title), s1, s1 > 0),
 				(i18n::msg(Msg::P1Lvl2Title), s2, s2 > 0),
 				(i18n::msg(Msg::P1Lvl3Title), s3, true),
@@ -998,14 +1001,19 @@ impl State {
 					72.,
 					11.5,
 					if active { p.accent } else { p.dim },
-					size(cb),
+					if li == 0 && old.is_none() {
+						i18n::msg(Msg::OldBuildsSearching).to_owned()
+					} else {
+						size(cb)
+					},
 					1.,
 				);
 				cy += 27.;
 			}
 			let picked_b = match choice {
-				0 => s1,
-				1 => s2,
+				0 => s0,
+				1 => s1,
+				2 => s2,
 				_ => s3,
 			};
 			let kept_b = s3.saturating_sub(picked_b);
@@ -1659,6 +1667,10 @@ impl State {
 						(format!("[{} → {destination_root}]", i18n::msg(Msg::TagArchiveMove)), p.blue)
 					}
 					PlannedAction::CompactVhdxSlack => (format!("[{}]", i18n::msg(Msg::TagVhdxShrink)), p.mint),
+					PlannedAction::RemoveOldBuilds => {
+						let how = if direct_delete { Msg::TagDirectDel } else { Msg::TagHold };
+						(format!("[{} · {}]", i18n::msg(Msg::TagOldBuilds), i18n::msg(how)), p.mint)
+					}
 					PlannedAction::MoveToTrash if direct_delete => (format!("[{}]", i18n::msg(Msg::TagDirectDel)), p.mint),
 					PlannedAction::MoveToTrash if parse_wsl_virtual_target(&item.source_path, &plan.root_path).is_some() => {
 						(format!("[{}]", i18n::msg(Msg::TagWslTrash)), p.accent)
