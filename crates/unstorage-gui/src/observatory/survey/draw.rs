@@ -614,14 +614,24 @@ fn draw_brand_icon(c: &mut Canvas<'_>, r: Bounds, theme: usize, tier: u8, p: Pal
 
 /// Width of the background scan's part of the status strip.
 const REFRESH_W: f32 = 420.;
+const HURRY_W: f32 = 176.;
 
 impl State {
+	fn refresh_width(&self) -> f32 {
+		REFRESH_W + if self.can_hurry() { HURRY_W + 6. } else { 0. }
+	}
+
 	/// The scan running beside the open view, or its result waiting to be shown.
 	fn draw_refresh_status(&mut self, c: &mut Canvas<'_>, w: f32, y: f32, p: Palette) {
-		let r = area(w - REFRESH_W - 12., y, REFRESH_W, 24.);
+		let width = self.refresh_width();
+		let r = area(w - width - 12., y, width, 24.);
 		let (line, act, label, color) = if let Some(job) = &self.refresh {
 			let scan = &job.m.scan;
-			let line = if scan.stage() == unstorage_scan::ScanStage::WaitingForApproval {
+			let waiting = [Some(job), self.hurry.as_ref()]
+				.into_iter()
+				.flatten()
+				.any(|j| j.m.scan.stage() == unstorage_scan::ScanStage::WaitingForApproval);
+			let line = if waiting {
 				i18n::msg(Msg::ScanWaitingApproval).to_owned()
 			} else if job.m.phase.load(Relaxed) == 0 && !scan.assembling.load(Relaxed) {
 				let n = super::disc::grouped(scan.entries.load(Relaxed));
@@ -636,7 +646,13 @@ impl State {
 			return;
 		};
 		let button = if matches!(act, Action::ShowFresh) { 150. } else { 64. };
-		text(c, r.x, y + 2., r.w - button - 12., 12., color, line, 1.);
+		let mut line_w = r.w - button - 12.;
+		if self.can_hurry() {
+			line_w -= HURRY_W + 6.;
+			let at = area(r.right() - button - HURRY_W - 6., y, HURRY_W, 24.);
+			draw_quiet_button(self, c, at, Action::HurryRefresh, i18n::msg(Msg::RefreshHurry), false, p);
+		}
+		text(c, r.x, y + 2., line_w, 12., color, line, 1.);
 		draw_quiet_button(self, c, area(r.right() - button, y, button, 24.), act, i18n::msg(label), false, p);
 	}
 
@@ -921,7 +937,7 @@ impl State {
 			status_y + 2.,
 			w - 36.
 				- if self.refresh.is_some() || self.fresh.is_some() {
-					REFRESH_W
+					self.refresh_width()
 				} else {
 					0.
 				},

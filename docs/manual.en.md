@@ -68,6 +68,7 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 - The app opens with the last record right away and scans again in the background. You can look around, search, and fill the Basket meanwhile. The new result takes over without losing your place or the Basket. Only carrying out a cleanup waits until the scan ends.
 - When you choose a whole NTFS drive to scan, Windows asks for administrator approval. With it, the app reads the drive's file table (the list of file names and sizes) in one go instead of opening every folder. It only reads and never writes.
 - Declining is fine: the scan then opens folders one by one and takes longer. The automatic scan at startup never asks.
+- To finish that automatic scan sooner, click **Approve to Finish Fast** at the bottom of the window. The scan goes on while Windows asks, so declining loses nothing.
 - To stop being asked, clear **Read NTFS drives quickly** under **Settings**. On the command line, use `unstorage scan C:\ --fast`.
 
 </details>

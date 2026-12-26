@@ -143,6 +143,7 @@ enum Action {
 	Unpm,
 	Cancel,
 	StopRefresh,
+	HurryRefresh,
 	ShowFresh,
 	Up,
 	Copy,
@@ -229,7 +230,7 @@ enum Output {
 	ActivateWindow,
 	Tree(Arc<Data>),
 	/// A scan that ran beside the open view. Arrives outside any job.
-	Refreshed(Result<Arc<Data>, String>),
+	Refreshed(Arc<Meter>, Result<Arc<Data>, String>),
 	ExpandedVhdx(Arc<Data>, Id),
 	Compared(Arc<Data>),
 	Rows(Vec<Id>, String, usize, bool),
@@ -336,6 +337,8 @@ pub(super) struct State {
 	job: Option<Job>,
 	/// Scan running beside the open view, which stays usable.
 	refresh: Option<Job>,
+	/// Approved fast scan of the same drive. Takes the place of `refresh` once it starts reading.
+	hurry: Option<Job>,
 	/// Its result, waiting until nothing in progress would be interrupted.
 	fresh: Option<(Arc<Data>, f32)>,
 	/// Scan again as soon as the record being loaded is shown.
@@ -428,6 +431,7 @@ impl Default for State {
 			notice: i18n::diagnostic_note().unwrap_or_default(),
 			job: None,
 			refresh: None,
+			hurry: None,
 			fresh: None,
 			refresh_next: None,
 			hits: vec![],
@@ -1228,12 +1232,8 @@ impl State {
 			}
 			return;
 		}
-		if let Ok(Output::Refreshed(result)) = out {
-			let secs = self.refresh.take().map_or(0., |j| j.began.elapsed().as_secs_f32());
-			match result {
-				Ok(data) => self.fresh = Some((data, secs)),
-				Err(e) => self.notice = e,
-			}
+		if let Ok(Output::Refreshed(meter, result)) = out {
+			self.finish_refresh(&meter, result);
 			return;
 		}
 		let job = self.job.take();
@@ -1247,7 +1247,7 @@ impl State {
 		self.hover = None;
 		self.dragging_split = false;
 		match out {
-			Ok(Output::ActivateWindow | Output::CustodyDue(_) | Output::Refreshed(_)) => {}
+			Ok(Output::ActivateWindow | Output::CustodyDue(_) | Output::Refreshed(..)) => {}
 			Ok(Output::HeldRestored(original)) => {
 				self.refresh_custody();
 				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
@@ -1993,22 +1993,88 @@ impl State {
 		self.modal = ModalKind::None;
 		self.editing = None;
 		self.input.blur();
+		self.refresh = Some(self.scan_beside(p, file_table, bus));
+	}
+
+	fn scan_beside(&self, p: PathBuf, file_table: FileTableUse, bus: &EventLoopProxy<Answer>) -> Job {
 		let m = Arc::new(Meter::default());
-		self.refresh = Some(Job {
+		let job = Job {
 			began: Instant::now(),
 			m: m.clone(),
 			label: p.display().to_string(),
-		});
+		};
 		let (exclude_dot_dirs, keep_record) = (self.exclude_dot_dirs, self.keep_records);
 		let tx = bus.clone();
 		std::thread::spawn(move || {
 			let result = scan_target(&p, &m, file_table, exclude_dot_dirs, keep_record);
-			let _ = tx.send_event(Ok(Output::Refreshed(result)));
+			let _ = tx.send_event(Ok(Output::Refreshed(m, result)));
 		});
+		job
+	}
+
+	/// The background scan opens folders one by one and could read the drive's file table instead.
+	pub(super) fn can_hurry(&self) -> bool {
+		self.fast_drive_scan
+			&& self.hurry.is_none()
+			&& self.refresh.as_ref().is_some_and(|j| {
+				let scan = &j.m.scan;
+				unstorage_scan::may_have_file_table(&j.label)
+					&& scan.stage() == unstorage_scan::ScanStage::WalkingDirectories
+					&& !scan.assembling.load(Relaxed)
+					&& !scan.cancelled.load(Relaxed)
+			})
+	}
+
+	/// Once approved, the fast scan takes over. Until then the slower one goes on, so declining costs nothing.
+	fn hand_over_refresh(&mut self) {
+		let reading = |j: &Job| j.m.scan.stage() == unstorage_scan::ScanStage::ReadingFileTable;
+		if self.hurry.as_ref().is_some_and(reading) {
+			self.stop_refresh();
+			self.refresh = self.hurry.take();
+		}
+	}
+
+	fn stop_refresh(&self) {
+		if let Some(j) = &self.refresh {
+			j.m.scan.cancelled.store(true, Relaxed);
+		}
+	}
+
+	fn finish_refresh(&mut self, meter: &Arc<Meter>, result: Result<Arc<Data>, String>) {
+		let is = |job: &Option<Job>| job.as_ref().is_some_and(|j| Arc::ptr_eq(&j.m, meter));
+		let cancelled = meter.scan.cancelled.load(Relaxed);
+		if is(&self.hurry) {
+			let job = self.hurry.take();
+			if result.is_err() {
+				if !cancelled {
+					self.notice = i18n::msg(Msg::RefreshNotHurried).into();
+				}
+				return;
+			}
+			self.stop_refresh();
+			self.refresh = job;
+		} else if !is(&self.refresh) {
+			// A scan another one replaced.
+			return;
+		}
+		let secs = self.refresh.take().map_or(0., |j| j.began.elapsed().as_secs_f32());
+		if let Some(waiting) = self.hurry.take() {
+			waiting.m.scan.cancelled.store(true, Relaxed);
+		}
+		match result {
+			Ok(data) => self.fresh = Some((data, secs)),
+			Err(_) if !cancelled && meter.scan.stage() == unstorage_scan::ScanStage::ReadingFileTable => {
+				// The slower scan was given up for this one.
+				self.notice = i18n::msg(Msg::RefreshNotHurried).into();
+				self.refresh_next = Some(FileTableUse::Never);
+			}
+			Err(e) => self.notice = e,
+		}
 	}
 
 	/// Moves on with background scans whenever nothing the user is doing would be interrupted.
 	fn settle(&mut self, bus: &EventLoopProxy<Answer>) {
+		self.hand_over_refresh();
 		if self.job.is_some() {
 			return;
 		}
@@ -2290,12 +2356,13 @@ impl State {
 			BulkSelectCategory, Cancel, ClearBasket, Close, CloseContextMenu, CloseOverlay, Compare, CompareRecord, ConfirmCompactVhdx,
 			ConfirmEmptyRecycleBin, ConfirmExecClean, ConfirmRelease, ConfirmRelief, Copy, CopyHiberfilOffCmd, CopyVhdxCompactCmd,
 			CopyWslInspectCmd, DirectDeleteSingle, DiscGrowth, DiscList, DiscOpen, DiscPick, DiscReview, DiscUp, DismissMcp, DismissReport,
-			DragSplit, EditArchiveDest, ExportMarkdown, ExportScript, Find, Fold, Go, InsightsTab, JumpToNode, Lang, LaunchQuick,
-			LaunchVolume, Load, Locate, Missing, Open, OpenHistoryDetailLog, OpenSteam, OpenWindowsStorageSettings, PickInsightScope,
-			Reset, RestoreHeld, RevealHeld, RevealNodeOs, RevealOs, Row, Save, Scan, SelectHistory, SelectInsight, SetDeleteDefault,
-			SetDeleteMethod, SetTheme, SetVisualTier, ShowBasket, ShowCustody, ShowDisk, ShowFresh, ShowHistory, ShowInsights,
-			ShowLocations, ShowSettings, Sort, StageArchive, StageArchiveInsight, StopRefresh, Submit, Tile, Toggle, ToggleAutoShrinkVhdx,
-			ToggleCheck, ToggleCheckInsight, ToggleExcludeDotDirs, ToggleFastDriveScan, ToggleKeepRecords, Track, Unpm, Unstage, Up, View,
+			DragSplit, EditArchiveDest, ExportMarkdown, ExportScript, Find, Fold, Go, HurryRefresh, InsightsTab, JumpToNode, Lang,
+			LaunchQuick, LaunchVolume, Load, Locate, Missing, Open, OpenHistoryDetailLog, OpenSteam, OpenWindowsStorageSettings,
+			PickInsightScope, Reset, RestoreHeld, RevealHeld, RevealNodeOs, RevealOs, Row, Save, Scan, SelectHistory, SelectInsight,
+			SetDeleteDefault, SetDeleteMethod, SetTheme, SetVisualTier, ShowBasket, ShowCustody, ShowDisk, ShowFresh, ShowHistory,
+			ShowInsights, ShowLocations, ShowSettings, Sort, StageArchive, StageArchiveInsight, StopRefresh, Submit, Tile, Toggle,
+			ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight, ToggleExcludeDotDirs, ToggleFastDriveScan, ToggleKeepRecords, Track,
+			Unpm, Unstage, Up, View,
 		};
 		self.notice.clear();
 		if self.job.is_some() && !matches!(a, Cancel | StopRefresh | SetTheme(_) | SetVisualTier(_) | Lang) {
@@ -2645,8 +2712,16 @@ impl State {
 			}
 			Submit => self.submit(bus),
 			StopRefresh => {
-				if let Some(j) = &self.refresh {
+				self.stop_refresh();
+				if let Some(j) = &self.hurry {
 					j.m.scan.cancelled.store(true, Relaxed);
+				}
+			}
+			HurryRefresh => {
+				if self.can_hurry()
+					&& let Some(root) = self.refresh.as_ref().map(|j| PathBuf::from(&j.label))
+				{
+					self.hurry = Some(self.scan_beside(root, FileTableUse::Require, bus));
 				}
 			}
 			ShowFresh => self.show_fresh(bus),

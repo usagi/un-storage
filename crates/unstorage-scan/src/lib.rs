@@ -96,6 +96,20 @@ pub enum FileTableUse {
 	WhenAllowed,
 	/// Show the Windows approval dialog when needed. Declining it falls back to walking the directories.
 	AskForApproval,
+	/// Like [`Self::AskForApproval`], but fails instead of walking the directories.
+	Require,
+}
+
+/// Whether `root` is a whole drive whose file table could be read, given an NTFS drive and administrator rights.
+#[must_use]
+pub fn may_have_file_table(root: &str) -> bool {
+	#[cfg(windows)]
+	return fast::drive_letter(root).is_some();
+	#[cfg(not(windows))]
+	{
+		let _ = root;
+		false
+	}
 }
 
 /// What a scan is doing at the moment.
@@ -289,6 +303,9 @@ pub fn scan_with_progress(root: &Path, options: &ScanOptions, progress: &ScanPro
 #[cfg(windows)]
 fn scan_file_table(root: &str, options: &ScanOptions, progress: &ScanProgress) -> std::io::Result<(Option<ScanReport>, Option<String>)> {
 	let Some(letter) = fast::drive_letter(root).filter(|_| options.file_table != FileTableUse::Never) else {
+		if options.file_table == FileTableUse::Require {
+			return Err(std::io::ErrorKind::Unsupported.into());
+		}
 		return Ok((None, None));
 	};
 	let result = fast::scan(letter, options.file_table, options.cold_policy, progress);
@@ -310,6 +327,7 @@ fn scan_file_table(root: &str, options: &ScanOptions, progress: &ScanProgress) -
 				None,
 			));
 		}
+		Err(e) if options.file_table == FileTableUse::Require => return Err(e),
 		Err(e) => (options.file_table == FileTableUse::AskForApproval).then(|| e.to_string()),
 	};
 	// Not NTFS, not approved, or unreadable: the directory walk works everywhere and starts from zero.

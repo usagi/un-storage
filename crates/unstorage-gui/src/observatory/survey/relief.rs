@@ -74,7 +74,12 @@ impl State {
 			(i18n::msg(Msg::ReliefNone).to_owned(), i18n::msg(Msg::ReliefNoneSub).to_owned())
 		};
 		text(c, x, r.y + 13., tw, 15.5, p.ink, head, 0.);
-		text(c, x, r.y + 40., tw, 12.5, p.dim, sub, 0.);
+		let (sub, ink) = if self.refresh.is_some() && plan.is_some() {
+			(i18n::msg(Msg::ReliefWait).to_owned(), p.blue)
+		} else {
+			(sub, p.dim)
+		};
+		text(c, x, r.y + 40., tw, 12.5, ink, sub, 0.);
 		if self.job.is_some() {
 			return;
 		}
@@ -83,7 +88,9 @@ impl State {
 			return;
 		};
 		if self.refresh.is_some() {
-			text(c, x, button.y + 9., tw, 12.5, p.blue, i18n::msg(Msg::ReliefWait), 0.);
+			if self.can_hurry() {
+				draw_mint_cta(self, c, button, Action::HurryRefresh, i18n::msg(Msg::RefreshHurry), p);
+			}
 			return;
 		}
 		let label = i18n::fmt(Msg::ReliefBtnFmt, &[("size", &size(plan.bytes))]);

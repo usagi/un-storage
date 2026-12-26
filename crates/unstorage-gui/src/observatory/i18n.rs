@@ -360,6 +360,8 @@ messages! {
 	SetFastLabel => ("set.fast_label", "Read NTFS drives quickly (asks for administrator approval; reads only, changes nothing)", "NTFS ドライブを速く読む（管理者の許可が必要です・読むだけで何も変えません）"),
 	RefreshBusyWait => ("refresh.busy", "Available once the new scan finishes. You can stop it at the bottom of the window.", "新しい走査が終わると実行できます（画面の下で中止もできます）。"),
 	RefreshScanning => ("refresh.scanning", "Another scan is running. Stop it at the bottom of the window first.", "いまの走査が終わるか、画面の下で中止してから始めてください。"),
+	RefreshHurry => ("refresh.hurry", "Approve to Finish Fast", "許可して速く終える"),
+	RefreshNotHurried => ("refresh.not_hurried", "Without the approval, the scan goes on as before.", "速い読み方を使えないため、これまでの方法で走査を続けます。"),
 	RefreshStop => ("refresh.stop", "Stop", "中止"),
 	RefreshShow => ("refresh.show", "Show new result", "新しい結果を表示"),
 	RefreshProgressFmt => ("refresh.progress_fmt", "Scanning %{root} · %{n} items", "%{root} を走査中 · %{n} 項目"),

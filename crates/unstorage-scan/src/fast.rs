@@ -56,7 +56,7 @@ fn scan_here(letter: char, cold_policy: ColdDataPolicy, progress: &ScanProgress)
 /// Returns `Interrupted` on cancellation. Any other error means the caller should walk the directories instead.
 pub(crate) fn scan(letter: char, usage: FileTableUse, cold_policy: ColdDataPolicy, progress: &ScanProgress) -> io::Result<ArenaTree> {
 	match scan_here(letter, cold_policy, progress) {
-		Err(e) if e.kind() == io::ErrorKind::PermissionDenied && usage == FileTableUse::AskForApproval => {}
+		Err(e) if e.kind() == io::ErrorKind::PermissionDenied && matches!(usage, FileTableUse::AskForApproval | FileTableUse::Require) => {}
 		done => return done,
 	}
 	progress.set_stage(ScanStage::WaitingForApproval);

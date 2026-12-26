@@ -342,6 +342,50 @@ fn places_only_one_scan_could_read_do_not_count_as_growth() {
 	}
 }
 
+fn beside(slot: &mut Option<Job>, label: &str) -> Arc<Meter> {
+	let m = Arc::new(Meter::default());
+	*slot = Some(Job {
+		began: Instant::now(),
+		m: m.clone(),
+		label: label.into(),
+	});
+	m
+}
+
+#[cfg(windows)]
+#[test]
+fn declining_the_fast_scan_costs_nothing_and_its_result_wins() {
+	let stopped = |m: &Meter| m.scan.cancelled.load(Relaxed);
+	let (mut s, ..) = build_sample_state();
+	let d = s.data.clone().unwrap();
+	beside(&mut s.refresh, "C:/workspace/project");
+	assert!(!s.can_hurry(), "a folder has no file table of its own");
+
+	// Declined: the slower scan goes on and may be hurried again.
+	let walk = beside(&mut s.refresh, "C:\\");
+	assert!(s.can_hurry());
+	let hurry = beside(&mut s.hurry, "C:\\");
+	assert!(!s.can_hurry());
+	s.finish(Ok(Output::Refreshed(hurry, Err("declined".into()))));
+	assert!(s.refresh.is_some() && s.hurry.is_none() && !stopped(&walk));
+	assert!(s.can_hurry());
+
+	// Approved: its result is shown, and the late end of the slower scan changes nothing.
+	let hurry = beside(&mut s.hurry, "C:\\");
+	s.finish(Ok(Output::Refreshed(hurry, Ok(d.clone()))));
+	assert!(stopped(&walk) && s.refresh.is_none() && s.fresh.is_some());
+	s.notice.clear();
+	s.finish(Ok(Output::Refreshed(walk, Err("interrupted".into()))));
+	assert!(s.fresh.is_some() && s.notice.is_empty());
+
+	// The slower scan was first: nobody needs the approval any more.
+	s.fresh = None;
+	let walk = beside(&mut s.refresh, "C:\\");
+	let hurry = beside(&mut s.hurry, "C:\\");
+	s.finish(Ok(Output::Refreshed(walk, Ok(d))));
+	assert!(stopped(&hurry) && s.hurry.is_none() && s.fresh.is_some());
+}
+
 #[test]
 fn a_new_scan_keeps_the_place_and_the_basket() {
 	let (mut s, bin, _git_obj, target, inc, ..) = build_sample_state();
@@ -375,7 +419,8 @@ fn a_new_scan_keeps_the_place_and_the_basket() {
 	let new = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
 
 	s.modal = ModalKind::Locations;
-	s.finish(Ok(Output::Refreshed(Ok(new))));
+	let meter = beside(&mut s.refresh, "C:/workspace/project");
+	s.finish(Ok(Output::Refreshed(meter, Ok(new))));
 	assert!(s.is_occupied(), "an open dialog must not lose the tree under it");
 	assert!(Arc::ptr_eq(s.data.as_ref().unwrap(), &old));
 
@@ -393,7 +438,8 @@ fn a_new_scan_keeps_the_place_and_the_basket() {
 
 	// A failed or stopped scan changes nothing on screen.
 	let shown = s.data.clone().unwrap();
-	s.finish(Ok(Output::Refreshed(Err("stopped".into()))));
+	let meter = beside(&mut s.refresh, "C:/workspace/project");
+	s.finish(Ok(Output::Refreshed(meter, Err("stopped".into()))));
 	assert!(s.fresh.is_none() && Arc::ptr_eq(s.data.as_ref().unwrap(), &shown));
 	assert_eq!(s.notice, "stopped");
 }
@@ -617,6 +663,13 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 					assert!(s.hits.iter().any(|(_, a)| *a == step), "{modal:?}");
 				}
 				s.modal = ModalKind::None;
+				beside(&mut s.refresh, "C:\\");
+				{
+					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+					s.draw(&mut c, win_w, win_h, dpi);
+					assert_hits_valid(&s, win_w, win_h, dpi, &format!("Relief/refresh/p{pref}"));
+				}
+				s.refresh = None;
 				(s.live_free_bytes_override, s.live_vol_total_override) = (free, total);
 				s.data = Some(d.clone());
 
