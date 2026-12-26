@@ -4,6 +4,7 @@ All notable changes to **U.N. Storage** are documented in this file.
 
 ## [Unreleased]
 
+- **Basket**: the largest items come first, and the report no longer calls removed bytes free space. The measured free space is shown next to it.
 - **Text drawing**: moved to maintained font libraries (UNUIT 4.0). The look stays the same.
 
 ## [0.4.0] - 2026-12-26

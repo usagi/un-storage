@@ -301,9 +301,9 @@ messages! {
 	CtxCopyWslCmd => ("ctx.wsl_cmd", "Copy WSL Inspect Cmd", "WSL コマンドをコピー"),
 
 	// Step 3 Execution Report Banner
-	ReportAllOkFmt => ("rep.all_ok", "%{ok} item(s) done, +%{freed} free", "%{ok} 件を整理し、空きが ＋%{freed} 増えました"),
-	ReportTrashFmt => ("rep.trash", "%{ok} item(s) done: holding %{held}, +%{freed} free  ·  %{fail} kept", "%{ok} 件を整理しました: 預かり %{held}、空き ＋%{freed}  ·  残した物 %{fail} 件"),
-	ReportPartialFmt => ("rep.partial", "%{ok} item(s) done, +%{freed} free  ·  %{fail} kept", "%{ok} 件を整理し、空きが ＋%{freed} 増えました  ·  残した物 %{fail} 件"),
+	ReportAllOkFmt => ("rep.all_ok", "%{ok} item(s) done, %{freed} in total", "%{ok} 件を整理しました（合わせて %{freed}）"),
+	ReportTrashFmt => ("rep.trash", "%{ok} item(s) done: holding %{held}, %{freed} removed  ·  %{fail} kept", "%{ok} 件を整理しました: 預かり %{held}、消した物 %{freed}  ·  残した物 %{fail} 件"),
+	ReportPartialFmt => ("rep.partial", "%{ok} item(s) done, %{freed} in total  ·  %{fail} kept", "%{ok} 件を整理しました（合わせて %{freed}）  ·  残した物 %{fail} 件"),
 	ReportFailedFmt => ("rep.failed", "%{fail} item(s) were kept", "%{fail} 件を残しました"),
 	ReportFreeDeltaFmt => ("rep.free_delta", "Free space: %{before} → %{after}", "空き容量: %{before} → %{after}"),
 	ReportVhdxDeltaFmt => ("rep.vhdx_delta", "VHDX: %{before} → %{after}", "VHDX: %{before} → %{after}"),
@@ -467,7 +467,7 @@ messages! {
 	NoticeCheckedArchFmt => ("notice.checked_arch", "Added to Basket as relocation -> %{dest} (+%{size} freed on source drive).", "別ドライブ退避（-> %{dest}）としてバスケットに追加しました（データを消さずに ＋%{size} 空きます）。"),
 	NoticeArchiveSetFmt => ("notice.arch_set", "Move destination updated to %{path}", "別ドライブ退避先を %{path} に設定しました。"),
 	NoticeUnchecked => ("notice.unchecked", "Removed from Cleanup Basket.", "お掃除バスケットから外しました。"),
-	NoticeExecDoneFmt => ("notice.exec_done", "%{ok} item(s) done: +%{freed} free, holding %{held}, moved %{arch}, kept %{untouched}.", "%{ok} 件を整理しました（空き ＋%{freed}・預かり %{held}・別ドライブへ %{arch}・残した物 %{untouched} 件）。"),
+	NoticeExecDoneFmt => ("notice.exec_done", "%{ok} item(s) done: %{freed} removed, holding %{held}, moved %{arch}, kept %{untouched}.", "%{ok} 件を整理しました（消した物 %{freed}・預かり %{held}・別ドライブへ %{arch}・残した物 %{untouched} 件）。"),
 	NoticeRecycleEmptiedFmt => ("notice.bin_emptied", "Recycle Bin emptied! Drive free space is now %{free}.", "ごみ箱を空にしました！ 現在のドライブ空き容量は %{free} です。"),
 	NoticeVhdxCompactedFmt => ("notice.vhdx_done", "VHDX compacted! Reclaimed +%{gained} (%{before} -> %{after}). Free space is now %{free}.", "VHDX 仮想ディスクの圧縮が完了しました！ ＋%{gained} 縮小（%{before} → %{after}）・現在の空き容量: %{free}"),
 }

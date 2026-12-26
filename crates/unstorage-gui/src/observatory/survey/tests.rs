@@ -113,6 +113,27 @@ fn typed_text_scrolls_with_the_caret_and_tells_the_ime_where_it_is() {
 }
 
 #[test]
+fn the_basket_lists_the_largest_items_first() {
+	let (mut s, _, _, _, inc, ..) = build_sample_state();
+	let d = s.data.clone().unwrap();
+	let wsl = Id(u32::try_from(d.t.len() - 2).unwrap());
+	assert_eq!(d.name(wsl), "build-out");
+	for node in [inc, wsl] {
+		s.basket.stage(&d.t, suggestion_by_user(&d, node)).unwrap();
+	}
+	let order: Vec<_> = s.ensure_validated_plan().unwrap().items.iter().map(|i| i.node).collect();
+	assert_eq!(order, [wsl, inc]);
+}
+
+fn suggestion_by_user(d: &Data, node: Id) -> StagedCandidate {
+	StagedCandidate {
+		proposed_by_mcp: false,
+		reclaimable_bytes: d.t.allocated_bytes[node.0 as usize],
+		..suggestion(d, node)
+	}
+}
+
+#[test]
 fn equal_sizes_share_rank() {
 	let leaders = [Id(2), Id(1), Id(0), Id(3), Id(4), Id(5)];
 	let sizes = [40, 50, 50, 30, 20, 10];

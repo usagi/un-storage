@@ -1100,13 +1100,15 @@ impl State {
 	pub(super) fn ensure_validated_plan(&mut self) -> Option<unstorage_core::plan::ValidatedCleanupPlan> {
 		let d = self.data.as_ref()?;
 		if self.cached_plan.is_none() {
-			self.cached_plan = Some(preflight_cleanup_basket(
+			let mut plan = preflight_cleanup_basket(
 				&d.t,
 				&self.basket,
 				PreflightOptions {
 					allow_modified_since_scan: true,
 				},
-			));
+			);
+			plan.items.sort_by_key(|item| std::cmp::Reverse(item.projected_bytes));
+			self.cached_plan = Some(plan);
 		}
 		self.cached_plan.clone()
 	}
