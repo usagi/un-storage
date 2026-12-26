@@ -9,6 +9,8 @@ use std::collections::HashSet;
 use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId};
 
 const MAX_CONTAINER_DEPTH: u8 = 6;
+/// Holds programs built from a package's examples, named and accompanied like those of the profile itself.
+const EXAMPLES: &str = "examples";
 /// Smaller debug symbols and link libraries are not worth a line of their own in the Basket.
 const MIN_INTERMEDIATE_FILE: u64 = 16 << 20;
 
@@ -37,9 +39,7 @@ impl CargoProfile {
 	/// and so do small files next to them.
 	#[must_use]
 	pub fn intermediate_nodes(&self, tree: &ArenaTree) -> Vec<NodeId> {
-		self.owned
-			.iter()
-			.copied()
+		self.pieces(tree)
 			.filter(|&n| {
 				let bytes = tree.allocated_bytes[n.0 as usize];
 				if is_dir(tree, n) {
@@ -54,8 +54,20 @@ impl CargoProfile {
 	/// Built programs and the libraries next to them.
 	#[must_use]
 	pub fn program_nodes(&self, tree: &ArenaTree) -> Vec<NodeId> {
-		let owned = self.owned.iter().copied();
-		owned.filter(|&n| !is_dir(tree, n) && is_program(tree.node_name(n))).collect()
+		self.pieces(tree)
+			.filter(|&n| !is_dir(tree, n) && is_program(tree.node_name(n)))
+			.collect()
+	}
+
+	/// What Cargo owns, with a folder of built examples taken apart so that the programs in it can stay.
+	fn pieces<'a>(&'a self, tree: &'a ArenaTree) -> impl Iterator<Item = NodeId> + 'a {
+		self.owned.iter().copied().flat_map(move |n| {
+			let apart = is_dir(tree, n)
+				&& tree.node_name(n) == EXAMPLES
+				&& tree.children_of(n).any(|c| !is_dir(tree, c) && is_program(tree.node_name(c)));
+			let inside: Vec<NodeId> = if apart { tree.children_of(n).collect() } else { vec![n] };
+			inside
+		})
 	}
 }
 
@@ -115,7 +127,8 @@ pub fn foreign_in_build(tree: &ArenaTree, node: NodeId) -> Vec<NodeId> {
 	) {
 		root = tree.parent[root.0 as usize];
 		if !root.is_some() {
-			if !is_profile(tree, node) {
+			// The scan may have begun inside a build directory, for example at `target/<triple>`.
+			if !is_profile(tree, node) && !holds_profiles(tree, node) {
 				return Vec::new();
 			}
 			root = node;
@@ -157,6 +170,25 @@ fn visit_container(tree: &ArenaTree, dir: NodeId, prefix: &str, depth: u8, out: 
 }
 
 fn inspect_profile(tree: &ArenaTree, dir: NodeId, label: String) -> CargoProfile {
+	let (mut owned, mut foreign) = split_artifacts(tree, dir);
+	if let Some(at) = owned.iter().position(|&n| is_dir(tree, n) && tree.node_name(n) == EXAMPLES) {
+		let (built, placed) = split_artifacts(tree, owned[at]);
+		if !placed.is_empty() {
+			owned.swap_remove(at);
+			owned.extend(built);
+			foreign.extend(placed);
+		}
+	}
+	CargoProfile {
+		node: dir,
+		label,
+		owned,
+		foreign,
+	}
+}
+
+/// What Cargo put into a folder of artifacts, and what something else did.
+fn split_artifacts(tree: &ArenaTree, dir: NodeId) -> (Vec<NodeId>, Vec<NodeId>) {
 	// Cargo writes `<artifact>.d` next to every uplifted artifact, so a file without one was put there by something else.
 	let artifact_stems: HashSet<String> = tree
 		.children_of(dir)
@@ -175,7 +207,7 @@ fn inspect_profile(tree: &ArenaTree, dir: NodeId, label: String) -> CargoProfile
 		}
 		let name = tree.node_name(child);
 		let is_owned = if is_dir(tree, child) {
-			matches!(name, ".fingerprint" | "build" | "deps" | "examples" | "incremental")
+			matches!(name, ".fingerprint" | "build" | "deps" | EXAMPLES | "incremental")
 		} else {
 			is_cargo_marker(name) || (is_artifact_name(name) && artifact_stems.contains(&normalized_stem(name)))
 		};
@@ -185,12 +217,7 @@ fn inspect_profile(tree: &ArenaTree, dir: NodeId, label: String) -> CargoProfile
 			foreign.push(child);
 		}
 	}
-	CargoProfile {
-		node: dir,
-		label,
-		owned,
-		foreign,
-	}
+	(owned, foreign)
 }
 
 fn is_dir(tree: &ArenaTree, node: NodeId) -> bool {
@@ -378,6 +405,40 @@ mod tests {
 		// Nobody built here for weeks, so the automatic choice is the same, and it never takes the programs.
 		assert_eq!(plan.dormant_profile_nodes, plan.intermediate_nodes);
 		assert_eq!(plan.default_nodes().0, plan.intermediate_nodes);
+	}
+
+	#[test]
+	fn built_examples_stay_with_the_programs_and_own_files_next_to_them_always() {
+		let mut t = ArenaTree::with_capacity(64);
+		let target = project(&mut t);
+		let debug = profile(&mut t, target, "debug");
+		let examples = dir(&mut t, debug, "examples");
+		for f in ["demo.d", "demo.exe"] {
+			file(&mut t, examples, f);
+		}
+		let symbols = t.add_node(examples, "demo.pdb", 64 << 20, 64 << 20, OLD, NodeFlags::default());
+		let mine = file(&mut t, examples, "result.png");
+		finish(&mut t);
+		let plan = analyze_rust_target_trim(&t, target, NOW, 7);
+		assert!(covered(&t, &plan.intermediate_nodes, symbols));
+		assert!(plan.program_nodes.iter().any(|&n| t.node_name(n) == "demo.exe"));
+		for &n in &plan.program_nodes {
+			assert!(!covered(&t, &plan.intermediate_nodes, n), "{}", t.node_name(n));
+		}
+		assert!(!covered(&t, &plan.intermediate_nodes, mine) && !covered(&t, &plan.full_clean_nodes, mine));
+		assert_eq!(foreign_in_build(&t, debug), [mine]);
+	}
+
+	#[test]
+	fn own_files_are_noticed_when_the_scan_begins_inside_a_build_directory() {
+		let mut t = ArenaTree::with_capacity(64);
+		t.root_path = "C:/work/app/target/x86_64-pc-windows-msvc".into();
+		t.scanned_at_unix_secs = NOW;
+		let root = t.add_node(NodeId::NONE, "x86_64-pc-windows-msvc", 0, 0, OLD, NodeFlags::IS_DIR);
+		profile(&mut t, root, "debug");
+		let mine = file(&mut t, root, "mine.txt");
+		finish(&mut t);
+		assert_eq!(foreign_in_build(&t, root), [mine]);
 	}
 
 	#[test]

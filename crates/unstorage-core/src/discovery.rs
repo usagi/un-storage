@@ -407,7 +407,7 @@ fn walk_discovery(
 				excluded_nodes: Vec::new(),
 				factual_title: "WSL2 仮想ディスクの未回収余白 (VHDX スラック)".to_owned(),
 				detection_recipe: "検出根拠: VHDX ホスト割当量と WSL2 ゲスト ext4 実使用量の差分（中身未読取）".to_owned(),
-				suggested_action: "ファイルを1つも消さず、`wsl --shutdown` 後の仮想ディスク圧縮コマンドだけで回収できます".to_owned(),
+				suggested_action: "ファイルを1つも消さず、仮想ディスクを縮めるだけで回収できます".to_owned(),
 			});
 		} else if is_root_child && name.eq_ignore_ascii_case("hiberfil.sys") && bytes >= 512 * 1024 * 1024 {
 			out.push(DiscoveryInsight {

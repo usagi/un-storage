@@ -40,6 +40,19 @@ pub fn temp_depth(path: &str) -> Option<usize> {
 		.map(|n| all.len() - n)
 }
 
+/// Whether only a look at the disk can tell what may go: temporary files, a folder around the system's folder for them,
+/// or any other folder of that name.
+#[must_use]
+pub fn needs_live_check(path: &str, is_dir: bool) -> bool {
+	temp_depth(path).is_some() || temp_inside(path).is_some() || is_dir && parts(path).last().is_some_and(|n| is_temp_name(n))
+}
+
+/// The usual names of folders for temporary files.
+#[must_use]
+pub fn is_temp_name(name: &str) -> bool {
+	name.eq_ignore_ascii_case("temp") || name.eq_ignore_ascii_case("tmp")
+}
+
 /// The system's folder for temporary files when it lies somewhere below `path`.
 #[must_use]
 pub fn temp_inside(path: &str) -> Option<String> {
@@ -138,6 +151,10 @@ mod tests {
 		assert_eq!(temp_depth("D:/work/Temp/x"), None);
 		assert_eq!(temp_depth("D:/work/tmp"), None);
 		assert_eq!(temp_depth("C:/Users/workspace_user/AppData/Local/Temporary"), None);
+		assert!(needs_live_check("D:/work/Temp", true) && needs_live_check("C:/Windows/Temp/x", false));
+		assert!(!needs_live_check("D:/work/tmp", false) && !needs_live_check("D:/work", true));
+		let system = std::env::temp_dir();
+		assert!(needs_live_check(&system.parent().unwrap().to_string_lossy(), true));
 	}
 
 	#[test]

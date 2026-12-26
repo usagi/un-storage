@@ -60,7 +60,7 @@ pub enum ItemOutcome {
 		source_path: PathBuf,
 		trash_info_path: Option<PathBuf>,
 		bytes: u64,
-		/// Entries of a shared cache container that were left in place (recently used, changed, or a repository).
+		/// Entries that were left in place (in use, changed, or a repository).
 		kept_count: usize,
 	},
 	HeldInCustody {
@@ -80,6 +80,8 @@ pub enum ItemOutcome {
 		source_path: PathBuf,
 		destination_path: PathBuf,
 		bytes: u64,
+		/// Originals that stayed although they were copied: in use, or changed after the copy.
+		left_count: usize,
 	},
 	VhdxCompacted {
 		vhdx_path: PathBuf,
@@ -440,13 +442,15 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 						let clean_rel = guest_path.trim_start_matches('/').replace('/', std::path::MAIN_SEPARATOR_STR);
 						let unc_src = PathBuf::from(format!(r"\\wsl.localhost\{distro}\{clean_rel}"));
 						let dst_path = Path::new(destination_root).join("WSL2").join(&distro).join(&clean_rel);
-						move_wsl_unc_to_archive(&unc_src, &dst_path, &guest_path)?;
+						check_wsl_guest_path(&distro, &guest_path, plan.scanned_at_unix_secs)?;
+						let left_count = move_wsl_unc_to_archive(&unc_src, &dst_path, &guest_path)?;
 						succeeded_count += 1;
 						archive_moved_bytes = archive_moved_bytes.saturating_add(item.projected_bytes);
 						outcomes.push(ItemOutcome::MovedToArchive {
 							source_path: src_path.clone(),
 							destination_path: dst_path,
 							bytes: item.projected_bytes,
+							left_count,
 						});
 					}
 					PlannedAction::RemoveOldBuilds => return Err("WSL の中の古い版は、まだ見分けられません".to_owned()),
@@ -531,7 +535,7 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 						source_path: src_path,
 						trash_info_path: done.trash_info_path,
 						bytes: done.bytes,
-						kept_count: done.kept_count,
+						kept_count: done.kept_count + done.locked_count,
 					});
 				}
 				Err(err) => {
@@ -548,13 +552,14 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 					.and_then(|()| check_move(&src_path, plan.scanned_at_unix_secs))
 					.and_then(|_building_waits| move_path_to_archive(&src_path, &dst_path));
 				match moved {
-					Ok(()) => {
+					Ok(left_count) => {
 						succeeded_count += 1;
 						archive_moved_bytes = archive_moved_bytes.saturating_add(item.projected_bytes);
 						outcomes.push(ItemOutcome::MovedToArchive {
 							source_path: src_path,
 							destination_path: dst_path,
 							bytes: item.projected_bytes,
+							left_count,
 						});
 					}
 					Err(err) => {
@@ -742,7 +747,7 @@ pub fn empty_system_recycle_bin(drive_or_root: &Path) -> Result<u64, String> {
 			let dir = home_trash.join(sub);
 			if dir.is_dir() {
 				for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-					let _ = remove_unit(&entry.path());
+					let _ = remove_unit(&entry.path(), None);
 				}
 			}
 		}
@@ -985,11 +990,14 @@ if [ -n "$CHANGED" ]; then
 fi
 if command -v flock >/dev/null 2>&1; then
 	BUSY="$(
-		UP="$(dirname -- "$TARGET")"
-		for LOCK in "$UP"/.cargo*-lock "$(dirname -- "$UP")"/.cargo*-lock; do
-			[ ! -f "$LOCK" ] || flock -n -E 9 "$LOCK" true 2>/dev/null || [ $? -ne 9 ] || echo "$LOCK"
+		UP="$TARGET"
+		while [ "$UP" != / ]; do
+			UP="$(dirname -- "$UP")"
+			for LOCK in "$UP"/.cargo*-lock; do
+				[ ! -f "$LOCK" ] || flock -n -E 9 "$LOCK" true 2>/dev/null || [ $? -ne 9 ] || echo "$LOCK"
+			done
 		done
-		find "$TARGET" -maxdepth 3 -type f -name '.cargo*lock' -exec sh -c \
+		find "$TARGET" -type f -name '.cargo*lock' -exec sh -c \
 			'for f; do flock -n -E 9 "$f" true 2>/dev/null || [ $? -ne 9 ] || echo "$f"; done' sh {} +
 	)"
 	if [ -n "$BUSY" ]; then
@@ -1020,7 +1028,7 @@ fn run_guarded_wsl_script(
 
 	validate_wsl_guest_delete_path(guest_path)?;
 	if cutoff_unix_secs <= 0 {
-		return Err("走査した時刻が分からないため、何も動かしていません。もう一度走査してください".to_owned());
+		return Err(crate::disposal::NO_SCAN_TIME.to_owned());
 	}
 	let script = format!("{WSL_GUARD}{action}");
 	let mut child = Command::new("wsl.exe")
@@ -1102,7 +1110,20 @@ mv -- "$TARGET" "$TRASH/files/$NAME""#;
 	}
 }
 
-fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, guest_path: &str) -> Result<(), String> {
+/// Makes sure that nothing in `guest_path` changed after the scan and that no build runs there. Touches nothing.
+fn check_wsl_guest_path(distro: &str, guest_path: &str, cutoff_unix_secs: i64) -> Result<(), String> {
+	#[cfg(windows)]
+	{
+		run_guarded_wsl_script(distro, guest_path, cutoff_unix_secs, true, "true")
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = (distro, guest_path, cutoff_unix_secs);
+		Err("WSL2 execution requires a Windows host".to_owned())
+	}
+}
+
+fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, guest_path: &str) -> Result<usize, String> {
 	validate_wsl_guest_delete_path(guest_path)?;
 	if fs::symlink_metadata(dst_path).is_ok() {
 		return Err(format!("destination `{}` already exists", dst_path.display()));
@@ -1285,7 +1306,7 @@ fn delete_part(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<R
 	};
 	let mut removed_any = false;
 	for unit in &plan.units {
-		let (freed, locked) = remove_unit(unit);
+		let (freed, locked) = remove_unit(unit, Some(&plan.seen));
 		removed_any |= freed > 0 || locked == 0;
 		report.bytes = report.bytes.saturating_add(freed);
 		report.locked_count += locked;
@@ -1555,10 +1576,11 @@ pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_s
 
 /// Moves `source` to `destination` preserving structure, refusing to overwrite existing targets,
 /// and verifying full byte copy before source removal when crossing filesystem boundaries.
+/// Returns how many originals stayed because they were in use or changed after the copy.
 ///
 /// # Errors
 /// Returns an error if `destination` already exists or if copying/renaming fails (leaving `source` intact).
-pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<(), String> {
+pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<usize, String> {
 	if fs::symlink_metadata(destination).is_ok() {
 		return Err(format!(
 			"archive destination `{}` already exists; refusing overwrite",
@@ -1575,21 +1597,22 @@ pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<(), Str
 
 	// Fast path: atomic same-filesystem rename
 	if fs::rename(source, destination).is_ok() {
-		return Ok(());
+		return Ok(0);
 	}
 
 	move_by_copy(source, destination)
 }
 
-fn move_by_copy(source: &Path, destination: &Path) -> Result<(), String> {
-	let left = copy_and_verify(source, destination)?.remove_original();
-	if left > 0 {
+fn move_by_copy(source: &Path, destination: &Path) -> Result<usize, String> {
+	let copy = copy_and_verify(source, destination)?;
+	let left = copy.remove_original();
+	if left == copy.len() {
 		return Err(format!(
-			"`{}` へ写しましたが、使用中か、写した後に変わった物があるため、元の {left} 件は残しました",
+			"`{}` へ写しましたが、使用中か、写した後に変わったため、元はすべて残っています",
 			destination.display()
 		));
 	}
-	Ok(())
+	Ok(left)
 }
 
 fn percent_encode_trash_path(raw: &str) -> String {

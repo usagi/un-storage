@@ -35,7 +35,10 @@ pub use place::is_fixed_place;
 pub use plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath};
 pub use relief::{ReliefPlan, ReliefStep, is_low_on_space, plan_relief};
 pub use snapshot::{SnapshotError, load_unsnap, load_unsnap_from_file, save_unsnap, save_unsnap_to_file};
-pub use temp::{TEMP_IDLE_SECS, idle_temp_parts, is_repository_mark, is_temp_shelf, removable_bytes, temp_depth, temp_inside};
+pub use temp::{
+	TEMP_IDLE_SECS, idle_temp_parts, is_repository_mark, is_temp_name, is_temp_shelf, needs_live_check, removable_bytes, temp_depth,
+	temp_inside,
+};
 
 /// Folder holding items in seven-day custody. Classified as protected wherever it appears.
 pub const CUSTODY_DIR_NAME: &str = "UNStorage-Custody";

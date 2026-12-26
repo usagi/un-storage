@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 use unstorage_core::CUSTODY_DIR_NAME;
 
-use crate::disposal::{Part, current_unix_secs, inspect, newest_unix_secs, plan_disposal, remove_unit};
+use crate::disposal::{Part, current_unix_secs, inspect, plan_disposal, remove_unit};
 use crate::executor::{is_symlink_or_reparse, refuse_protected_path};
 
 pub const CUSTODY_DAYS: i64 = 7;
@@ -31,7 +31,8 @@ pub struct CustodyEntry {
 	pub kept: bool,
 	/// Original path of each payload slot, by slot number.
 	units: Vec<PathBuf>,
-	/// Digest of names, sizes, and dates in the payload. Entries held by earlier versions have none.
+	/// Digest of names, sizes, and dates in the payload. Without one, nothing shows that the item is still the same,
+	/// so it never goes by itself: held by an earlier version, or cut off while it was being held.
 	seal: Option<u64>,
 }
 
@@ -66,32 +67,9 @@ impl CustodyEntry {
 		Some(self.slot(index).join(self.units.get(index)?.file_name()?))
 	}
 
-	/// Something in the item is not as it was when it was held. Unreadable parts count as changed.
+	/// Something in the item is not as it was when it was held, or that cannot be told.
 	fn changed(&self) -> bool {
-		if self.seal.is_some() {
-			return self.digest() != self.seal;
-		}
-		let mut bytes = 0_u64;
-		let mut open: Vec<PathBuf> = self.present().into_iter().map(|(_, stored, _)| stored).collect();
-		while let Some(path) = open.pop() {
-			let Ok(meta) = fs::symlink_metadata(&path) else {
-				return true;
-			};
-			if meta.is_dir() && !is_symlink_or_reparse(&meta) {
-				let Ok(entries) = fs::read_dir(&path).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) else {
-					return true;
-				};
-				open.extend(entries.iter().map(fs::DirEntry::path));
-			} else if !meta.file_type().is_symlink() {
-				// Releasing a part that was in use changes folders, so only files tell.
-				if newest_unix_secs(&meta) > self.held_at_unix_secs {
-					return true;
-				}
-				bytes = bytes.saturating_add(meta.len());
-			}
-		}
-		// Older files that were moved in keep their dates, but not the total.
-		bytes > self.bytes
+		self.seal.is_none() || self.digest() != self.seal
 	}
 
 	/// Names, sizes, and dates of everything held. `None` when a part cannot be read.
@@ -265,7 +243,7 @@ impl CustodyStore {
 				.sum();
 		}
 		entry.seal = entry.digest();
-		// The first record already names every origin. Without the digest, dates and the total size have to do.
+		// The first record already names every origin. Should this fail, the item stays until the user decides.
 		let _ = write_record(&entry);
 		Ok(HoldReport {
 			entry,
@@ -341,7 +319,7 @@ impl CustodyStore {
 		self.ensure_owned(entry)?;
 		let mut report = ReleaseReport::default();
 		for (i, stored, _) in entry.present() {
-			let (freed, left) = remove_unit(&stored);
+			let (freed, left) = remove_unit(&stored, None);
 			report.freed_bytes = report.freed_bytes.saturating_add(freed);
 			report.in_use_count += left;
 			let _ = fs::remove_dir(entry.slot(i));
@@ -634,6 +612,18 @@ mod tests {
 		assert!(fx.store.restore(&entry).is_err());
 		assert_eq!(fx.store.release_due(now + LATER), ReleaseReport::default());
 		// The user may still let it go.
+		assert_eq!(fx.store.release(&fx.store.entries()[0]).unwrap().released.len(), 1);
+	}
+
+	#[test]
+	fn an_item_without_a_digest_waits_for_the_user() {
+		let fx = Fixture::new("unsealed");
+		fx.hold();
+		let mut entry = fx.store.entries().remove(0);
+		entry.seal = None;
+		write_record(&entry).unwrap();
+		assert_eq!(fx.store.release_due(current_unix_secs() + 8 * 86_400), ReleaseReport::default());
+		assert!(fx.store.entries()[0].kept);
 		assert_eq!(fx.store.release(&fx.store.entries()[0]).unwrap().released.len(), 1);
 	}
 

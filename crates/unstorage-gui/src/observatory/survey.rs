@@ -506,6 +506,26 @@ impl Default for State {
 	}
 }
 
+/// Entries that stayed although their item was cleaned up.
+const fn left_behind(outcome: &ItemOutcome, temporary: bool) -> usize {
+	let (in_use, kept) = match outcome {
+		ItemOutcome::DeletedDirectly {
+			locked_skipped_count,
+			kept_count,
+			..
+		}
+		| ItemOutcome::HeldInCustody {
+			locked_skipped_count,
+			kept_count,
+			..
+		} => (*locked_skipped_count, *kept_count),
+		ItemOutcome::MovedToTrash { kept_count, .. } => (0, *kept_count),
+		ItemOutcome::MovedToArchive { left_count, .. } => (*left_count, 0),
+		_ => (0, 0),
+	};
+	if temporary { in_use } else { in_use + kept }
+}
+
 impl State {
 	fn ensure_launcher(&mut self) -> &LauncherInventory {
 		self.launcher.get_or_insert_with(data::discover_launcher_inventory)
@@ -2166,7 +2186,18 @@ impl State {
 		let raw = d.path(id);
 		let guest = split_virtual_guest_path(&raw).map_or_else(|| "/".to_owned(), |(_, g)| g);
 		let escaped = guest.replace('\'', "'\\''");
-		let cmd = format!("wsl -- sh -lc 'cd '\''{escaped}'\'' && pwd && du -sh .'");
+		// Without a name, the command would look into the default distribution instead.
+		let owner = resolve_vhdx_host_path(&raw, &d.t.root_path)
+			.ok_or_else(|| raw.clone())
+			.and_then(|disk| resolve_wsl_distro_for_vhdx(&disk));
+		let distro = match owner {
+			Ok(name) => name,
+			Err(e) => {
+				self.notice = e;
+				return;
+			}
+		};
+		let cmd = format!("wsl -d \"{distro}\" -- sh -lc 'cd '\''{escaped}'\'' && pwd && du -sh .'");
 		self.notice = match arboard::Clipboard::new().and_then(|mut c| c.set_text(cmd.clone())) {
 			Ok(()) => i18n::fmt(Msg::NoticeCopiedWslCmdFmt, &[("cmd", &cmd)]),
 			Err(e) => e.to_string(),
@@ -2182,8 +2213,11 @@ impl State {
 			.strip_suffix(r"\[vhdx-unreclaimed-slack]")
 			.or_else(|| raw.strip_suffix("/[vhdx-unreclaimed-slack]"))
 			.unwrap_or(&raw);
+		let stop = resolve_wsl_distro_for_vhdx(Path::new(vhdx_path))
+			.map_or_else(|_| String::new(), |name| format!("wsl --terminate \"{name}\"\n"));
+		let quoted = vhdx_path.replace('\'', "''");
 		let cmd = format!(
-			"# 1) Stop WSL safely, then compact virtual disk slack (run Optimize-VHD in elevated PowerShell):\nwsl --shutdown\nOptimize-VHD -Path \"{vhdx_path}\" -Mode Full"
+			"# Run in an elevated PowerShell. The disk is free about a minute after the last WSL distribution has ended.\n{stop}Optimize-VHD -Path '{quoted}' -Mode Full"
 		);
 		self.notice = match arboard::Clipboard::new().and_then(|mut c| c.set_text(cmd)) {
 			Ok(()) => i18n::msg(Msg::NoticeCopiedVhdxCmd).into(),
@@ -2973,6 +3007,9 @@ impl State {
 				trash_bytes = trash_bytes.saturating_add(sum.trash_moved_bytes);
 				held_bytes = held_bytes.saturating_add(sum.held_bytes);
 				archive_bytes = archive_bytes.saturating_add(sum.archive_moved_bytes);
+				// What was in use among temporary files was never counted, so only the rest is missing.
+				let temporary = idle_temp_parts(&d.t, item.node).is_some();
+				let left: usize = sum.outcomes.iter().map(|o| left_behind(o, temporary)).sum();
 				for outcome in sum.outcomes {
 					match outcome {
 						ItemOutcome::DeletedDirectly {
@@ -3023,13 +3060,14 @@ impl State {
 							source_path,
 							destination_path,
 							bytes,
+							left_count,
 						} => {
 							log.push(&ExecutedItemLog {
 								status: "ok".to_owned(),
 								action: "move_to_archive".to_owned(),
 								path: format!("{} -> {}", source_path.display(), destination_path.display()),
 								bytes,
-								error: None,
+								error: (left_count > 0).then(|| format!("originals left: {left_count}")),
 							});
 						}
 						ItemOutcome::VhdxCompacted {
@@ -3092,7 +3130,11 @@ impl State {
 					}
 				}
 				if sum.succeeded_count > 0 {
-					completed_nodes.push(item.node);
+					if left > 0 {
+						failed_errors.push((item.node, i18n::fmt(Msg::PartlyLeftFmt, &[("n", &left.to_string())])));
+					} else {
+						completed_nodes.push(item.node);
+					}
 					if let Some((vhdx_host, _)) = parse_wsl_virtual_target(&item.source_path, &plan.root_path) {
 						if direct_delete && let Ok(distro) = resolve_wsl_distro_for_vhdx(&vhdx_host) {
 							touched_wsl_distros.insert(distro);

@@ -39,7 +39,7 @@ Every scan leaves a small record of names and sizes. The next scan points at the
 
 ### Holds things for seven days
 
-Tidied items move into a holding folder on the same drive in an instant. Put them back with one click, or free the space right away. After seven days they are deleted the next time the app opens.
+Tidied items move into a holding folder on the same drive without being copied. Put them back with one click, or free the space right away. After seven days they are deleted the next time the app opens.
 
 ### Makes room when a drive is nearly full
 

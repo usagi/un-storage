@@ -93,6 +93,10 @@ impl VerifiedCopy {
 		}
 	}
 
+	pub(crate) const fn len(&self) -> usize {
+		self.copied.len()
+	}
+
 	/// Removes the original, item by item and only what was copied and is still the same. Returns how many had to stay.
 	pub(crate) fn remove_original(&self) -> usize {
 		let is_copied = |c: &Copied| c.file.is_none() || stat(&c.source).and_then(|m| state(&m)).ok() == c.file;

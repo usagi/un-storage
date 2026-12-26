@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::discovery::{DiscoveryInsight, InsightKind, TrustTier, analyze_rust_target_trim};
-use crate::{ArenaTree, ClassificationEvidence, NodeId};
+use crate::{ArenaTree, ClassificationEvidence, NodeId, removable_bytes};
 
 const IDLE_DAYS: u32 = 7;
 const LOW_SPACE_CEILING: u64 = 30 << 30;
@@ -71,9 +71,7 @@ pub fn plan_relief(tree: &ArenaTree, insights: &[DiscoveryInsight], skip: impl F
 		.into_iter()
 		.map(|(step, nodes)| {
 			let nodes = largest_first(tree, nodes, &skip);
-			let bytes = nodes
-				.iter()
-				.fold(0_u64, |sum, n| sum.saturating_add(tree.allocated_bytes[n.0 as usize]));
+			let bytes = nodes.iter().fold(0_u64, |sum, n| sum.saturating_add(removable_bytes(tree, *n)));
 			ReliefPlan { step, nodes, bytes }
 		})
 		.find(|plan| plan.bytes >= MIN_STEP_BYTES)
@@ -95,10 +93,7 @@ fn in_app_data(tree: &ArenaTree, node: NodeId) -> bool {
 }
 
 fn largest_first(tree: &ArenaTree, nodes: Vec<NodeId>, skip: &impl Fn(NodeId) -> bool) -> Vec<NodeId> {
-	let all: HashSet<NodeId> = nodes
-		.into_iter()
-		.filter(|&n| tree.allocated_bytes[n.0 as usize] > 0 && !skip(n))
-		.collect();
+	let all: HashSet<NodeId> = nodes.into_iter().filter(|&n| removable_bytes(tree, n) > 0 && !skip(n)).collect();
 	let covered = |node: NodeId| {
 		let mut at = tree.parent[node.0 as usize];
 		while at.is_some() {
@@ -110,7 +105,7 @@ fn largest_first(tree: &ArenaTree, nodes: Vec<NodeId>, skip: &impl Fn(NodeId) ->
 		false
 	};
 	let mut kept: Vec<NodeId> = all.iter().copied().filter(|&n| !covered(n)).collect();
-	kept.sort_unstable_by_key(|n| (std::cmp::Reverse(tree.allocated_bytes[n.0 as usize]), n.0));
+	kept.sort_unstable_by_key(|n| (std::cmp::Reverse(removable_bytes(tree, *n)), n.0));
 	kept
 }
 

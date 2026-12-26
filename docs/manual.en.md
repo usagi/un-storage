@@ -23,7 +23,7 @@ U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scope
 ## FAQ
 
 **Q1. Can source code, settings, `.git`, or dot-folders be removed automatically?**  
-No. U.N. Storage never reads the contents of your files (with three exceptions: the structure of `.vhdx` disks, the notes Cargo keeps in a Rust `target/`, and the lists of games Steam keeps) and always protects OS roots, `.git`, `.svn`, `.hg`, `.target`, and shared `.cargo/registry` storage. In addition, dot-folder exclusion from auto-suggestions is ON by default (toggleable in **Settings**; hard protections for `.target` and `.cargo/registry` always remain active). Inside `target/`, anything Cargo did not demonstrably create (exports, images, logs) is kept. Items that changed after the scan or contain a `.git` directory are kept whole. Items are held for 7 days by default, so you can restore them from **In Custody**.
+No. U.N. Storage never reads the contents of your files (with three exceptions: the structure of `.vhdx` disks, the notes Cargo keeps in a Rust `target/`, and the lists of games Steam keeps) and always protects OS roots, `.git`, `.svn`, and `.hg`. `.target` and shared `.cargo/registry` storage are never suggested, whatever the settings say; they go only if you pick them, or a folder around them as a whole, yourself. Other dot-folders are not suggested by default, which you can change in **Settings**. Inside `target/`, anything Cargo did not demonstrably create (exports, images, logs) is kept. Items that changed after the scan or contain a `.git` directory are kept whole. Items are held for 7 days by default, so you can restore them from **In Custody**.
 
 **Q2. Why didn't Windows free space grow immediately after cleaning files inside WSL2 `.vhdx`?**  
 Dynamic `.vhdx` images do not shrink automatically when guest files are deleted. Turn on **Also shrink the WSL2 virtual disk (.vhdx) afterwards** in **3. Basket** (it stops that distribution and waits about a minute until WSL lets go of the disk), or run **Compact VHDX Now** on the unreclaimed slack item to execute `fstrim` and optimize the disk image.
@@ -38,7 +38,7 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 <details>
 <summary>Temporary Files: Only What Nobody Used for Seven Days</summary>
 
-`Temp` also holds what running apps are working on. So whatever you pick inside it, anything used in the last seven days stays. The size shown is only what can really go. Items marked **Used lately** cannot be picked. The row appears only when at least 16 MiB can go.
+`Temp` also holds what running apps are working on. So whatever you pick inside it, anything used in the last seven days stays. The size shown is what was not modified for seven days. The last check before the cleanup may keep a little more, such as an old file that was copied there lately, so slightly less can be freed. Items marked **Used lately** cannot be picked. The row appears only when at least 16 MiB can go.
 
 A folder that holds nothing but folders is judged one by one, down to three levels below `Temp`. A folder with files in it stays whole if anything in it was used lately, and no part of it can be picked.
 
@@ -72,10 +72,10 @@ Rust `target/` offers four choices, each wider than the one above. If you change
 
 - **Old versions only** — removes versions of crates left behind whenever a dependency or a build setting changed. Whatever was built within a day of the last build stays, together with everything it was built from, so the next build stays about as fast. If something needed goes after all, Cargo builds just that crate again. To tell them apart, the app reads only the notes Cargo keeps in its `build` folder. If they cannot be read, or an older Cargo made the folder, this choice is not available.
 - **Incremental caches, too** — the next build is a little slower, once.
-- **Keep only the programs** — built programs and the libraries next to them stay, so your apps still start. Intermediates, debug symbols, and `examples` go, and the next build starts from scratch.
+- **Keep only the programs** — built programs and the libraries next to them stay, so your apps still start. Programs built in `examples` stay, too. Intermediates and debug symbols go, and the next build starts from scratch.
 - **All build output** — programs go, too. Used only when you pick it.
 
-Other files you put in `target/` stay whatever you choose.
+Files you put in `target/` yourself stay whatever you choose. Only `deps`, `build`, `incremental`, and `.fingerprint` are Cargo's own workplaces: anything you put in there goes with them.
 
 </details>
 
@@ -141,11 +141,11 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 <details>
 <summary>Seven-Day Custody (Restore / Free Now)</summary>
 
-- Cleaned items are not deleted. They move into a `UNStorage-Custody` folder on the same drive, which takes an instant and changes nothing inside. On the system drive this is `%LOCALAPPDATA%\UNStorage\UNStorage-Custody`; on other drives it sits at the drive root.
+- Cleaned items are not deleted. They move into a `UNStorage-Custody` folder on the same drive, without being copied, so even large items take little time and nothing inside changes. On the system drive this is `%LOCALAPPDATA%\UNStorage\UNStorage-Custody`; on other drives it is a folder with your user name inside `UNStorage-Custody` at the drive root.
 - **Restore** puts an item back. If something newer has the same name, nothing is replaced and the item stays in custody.
 - **Free Now** deletes an item permanently after a confirmation.
 - Free space does not grow while items are held. Items older than 7 days are deleted permanently the next time U.N. Storage opens, and the release is recorded in **History**.
-- Items that changed while they were held, and items that could not go back, are not deleted after 7 days. They are marked **Kept**, and you decide whether to restore them or free the space.
+- Items that changed while they were held, items that cannot be shown to be unchanged (such as those held by 0.5.0 or earlier), and items that could not go back are not deleted after 7 days. They are marked **Kept**, and you decide whether to restore them or free the space.
 - Items inside WSL2 go to that distribution's own Trash.
 - `unstorage custody` lists held items; `unstorage custody restore <id>` moves one back.
 

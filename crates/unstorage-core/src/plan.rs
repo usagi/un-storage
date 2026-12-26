@@ -11,7 +11,7 @@
 
 use std::fmt::Write as _;
 
-use crate::{NodeId, PlannedAction, format_bytes, temp_depth};
+use crate::{NodeId, PlannedAction, format_bytes, needs_live_check, split_virtual_guest_path};
 
 /// Severity of a preflight finding on a staged cleanup candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,9 +85,14 @@ impl ValidatedPlanItem {
 }
 
 impl ValidatedPlanItem {
-	/// Only the app can tell what is in use among temporary files, so a script never touches them.
-	fn keeps_rules_of_its_own(&self) -> bool {
-		temp_depth(&self.source_path).is_some() && matches!(self.action, PlannedAction::MoveToTrash | PlannedAction::MoveToArchive { .. })
+	/// Only the app can tell what is in use among temporary files or which builds are old, so a script never touches them.
+	fn is_for_the_app_only(&self) -> bool {
+		match self.action {
+			PlannedAction::MoveToTrash | PlannedAction::MoveToArchive { .. } => {
+				needs_live_check(&self.source_path, self.is_dir) || split_virtual_guest_path(&self.source_path).is_some()
+			}
+			PlannedAction::RemoveOldBuilds | PlannedAction::CompactVhdxSlack => true,
+		}
 	}
 }
 
@@ -111,25 +116,35 @@ impl ValidatedCleanupPlan {
 		self.items.iter().filter(|i| i.is_executable()).count()
 	}
 
+	/// Items a saved script handles.
+	fn scripted(&self) -> impl Iterator<Item = &ValidatedPlanItem> {
+		self.items.iter().filter(|i| i.is_executable() && !i.is_for_the_app_only())
+	}
+
+	fn scripted_trash_bytes(&self) -> u64 {
+		self.scripted()
+			.filter(|i| i.action == PlannedAction::MoveToTrash)
+			.fold(0, |sum, i| sum.saturating_add(i.projected_bytes))
+	}
+
 	/// Generates a human-auditable Windows PowerShell script that sends `MoveToTrash` items to the
 	/// Windows Recycle Bin (never `Remove-Item -Force`), preserves directory structure on archive moves,
-	/// and documents `Optimize-VHD` / `diskpart` compaction steps.
+	/// and names what only the app can do.
 	#[must_use]
 	pub fn render_powershell_script(&self, dry_run_only: bool) -> String {
 		let mut out = String::with_capacity(2048);
 		let _ = writeln!(out, "# U.N. Storage — Cleanup Execution Plan (PowerShell)");
 		let _ = writeln!(
 			out,
-			"# Mode: {} | Executable Items: {} | Blocked: {} | Immediate Gain: {} | Recycle Bin: {}",
+			"# Mode: {} | Items in this script: {} | Blocked: {} | Recycle Bin: {}",
 			if dry_run_only {
 				"DRY-RUN PREVIEW"
 			} else {
 				"SAFE RECYCLE-BIN & ARCHIVE"
 			},
-			self.executable_item_count(),
+			self.scripted().count(),
 			self.blocked_item_count,
-			format_bytes(self.executable_immediate_freed_bytes),
-			format_bytes(self.executable_trash_bytes),
+			format_bytes(self.scripted_trash_bytes()),
 		);
 		let _ = writeln!(out, "$ErrorActionPreference = 'Stop'");
 		let _ = writeln!(out, "Add-Type -AssemblyName Microsoft.VisualBasic");
@@ -148,7 +163,7 @@ impl ValidatedCleanupPlan {
 				continue;
 			}
 
-			if item.keeps_rules_of_its_own() {
+			if item.is_for_the_app_only() {
 				let _ = writeln!(out, "# [IN THE APP ONLY] {}", item.source_path);
 				continue;
 			}
@@ -191,15 +206,8 @@ impl ValidatedCleanupPlan {
 						let _ = writeln!(out, "Move-Item -LiteralPath {escaped_src} -Destination {escaped_dst}");
 					}
 				}
-				PlannedAction::RemoveOldBuilds => {
-					let _ = writeln!(out, "# [IN THE APP ONLY] old build versions in {}", item.source_path);
-				}
-				PlannedAction::CompactVhdxSlack => {
-					let _ = writeln!(
-						out,
-						"# Run after shutting down WSL (`wsl --shutdown`): Optimize-VHD -Path {escaped_src} -Mode Full"
-					);
-				}
+				// Handled above.
+				PlannedAction::RemoveOldBuilds | PlannedAction::CompactVhdxSlack => {}
 			}
 			let _ = writeln!(out);
 		}
@@ -214,16 +222,15 @@ impl ValidatedCleanupPlan {
 		let _ = writeln!(out, "# U.N. Storage — Cleanup Execution Plan (POSIX sh)");
 		let _ = writeln!(
 			out,
-			"# Mode: {} | Executable Items: {} | Blocked: {} | Immediate Gain: {} | Trash: {}",
+			"# Mode: {} | Items in this script: {} | Blocked: {} | Trash: {}",
 			if dry_run_only {
 				"DRY-RUN PREVIEW"
 			} else {
 				"SAFE FREEDESKTOP TRASH & ARCHIVE"
 			},
-			self.executable_item_count(),
+			self.scripted().count(),
 			self.blocked_item_count,
-			format_bytes(self.executable_immediate_freed_bytes),
-			format_bytes(self.executable_trash_bytes),
+			format_bytes(self.scripted_trash_bytes()),
 		);
 		let _ = writeln!(out, "set -eu");
 		let _ = writeln!(out);
@@ -241,7 +248,7 @@ impl ValidatedCleanupPlan {
 				continue;
 			}
 
-			if item.keeps_rules_of_its_own() {
+			if item.is_for_the_app_only() {
 				let _ = writeln!(out, "# [IN THE APP ONLY] {}", item.source_path);
 				continue;
 			}
@@ -272,12 +279,8 @@ impl ValidatedCleanupPlan {
 						let _ = writeln!(out, "mv -n -- {quoted_src} {quoted_dst}");
 					}
 				}
-				PlannedAction::RemoveOldBuilds => {
-					let _ = writeln!(out, "# [IN THE APP ONLY] old build versions in {}", item.source_path);
-				}
-				PlannedAction::CompactVhdxSlack => {
-					let _ = writeln!(out, "# Virtual disk compaction applies on Windows host: {quoted_src}");
-				}
+				// Handled above.
+				PlannedAction::RemoveOldBuilds | PlannedAction::CompactVhdxSlack => {}
 			}
 			let _ = writeln!(out);
 		}
@@ -361,6 +364,17 @@ mod tests {
 					reason: "Cold experiment run".to_owned(),
 					issues: Vec::new(),
 				},
+				ValidatedPlanItem {
+					node: NodeId(4),
+					source_path: "C:/workspace/app/tmp".to_owned(),
+					relative_path: "app/tmp".to_owned(),
+					is_dir: true,
+					action: PlannedAction::MoveToTrash,
+					projected_bytes: 1 << 40,
+					proposed_by_mcp: false,
+					reason: String::new(),
+					issues: Vec::new(),
+				},
 			],
 			executable_immediate_freed_bytes: 536_870_912,
 			executable_trash_bytes: 104_857_600,
@@ -373,6 +387,11 @@ mod tests {
 		assert!(ps1.contains("SendToRecycleBin"));
 		assert!(!ps1.contains("Remove-Item"));
 		assert!(ps1.contains("'R:/Archive/runs/R01'"));
+		assert!(
+			ps1.contains("Items in this script: 2 ") && ps1.contains("Recycle Bin: 100"),
+			"{ps1}"
+		);
+		assert!(ps1.contains("# [IN THE APP ONLY] C:/workspace/app/tmp"));
 
 		let sh = plan.render_posix_sh_script(false);
 		assert!(sh.contains("gio trash --"));

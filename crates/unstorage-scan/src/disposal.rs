@@ -7,12 +7,13 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, TryLockError};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use unstorage_core::{CUSTODY_DIR_NAME, TEMP_IDLE_SECS, is_repository_mark, is_temp_shelf, temp_depth, temp_inside};
+use unstorage_core::{CUSTODY_DIR_NAME, TEMP_IDLE_SECS, is_repository_mark, is_temp_name, is_temp_shelf, temp_depth, temp_inside};
 
 use crate::archive::device;
 use crate::crew::share_work;
@@ -57,6 +58,34 @@ impl fmt::Display for KeepReason {
 	}
 }
 
+/// Everything that was there when an item was inspected. Whatever comes or changes later is not part of what may go.
+#[derive(Debug, Default)]
+pub(crate) struct Seen {
+	/// Digests of the paths. A large folder holds millions, and only this run compares them.
+	entries: HashSet<u64>,
+	cutoff_unix_secs: i64,
+}
+
+impl Seen {
+	fn digest(path: &Path) -> u64 {
+		let mut hasher = DefaultHasher::new();
+		path.as_os_str().hash(&mut hasher);
+		hasher.finish()
+	}
+
+	/// Folders change whenever something in them goes, so their dates say nothing here.
+	fn covers(&self, path: &Path, meta: &fs::Metadata) -> bool {
+		self.entries.contains(&Self::digest(path)) && (meta.is_dir() || newest_unix_secs(meta) <= self.cutoff_unix_secs)
+	}
+}
+
+/// What a complete look at an item brings along when the item is meant to go.
+#[derive(Debug, Default)]
+struct Taking {
+	locks: Vec<File>,
+	entries: HashSet<u64>,
+}
+
 /// Entries of one item that passed inspection, and those that stay.
 #[derive(Debug, Default)]
 pub(crate) struct Disposal {
@@ -67,6 +96,7 @@ pub(crate) struct Disposal {
 	pub build_locks: Vec<File>,
 	/// The same for locks inside the item. A folder cannot be renamed while they are held.
 	pub inner_locks: Vec<File>,
+	pub seen: Seen,
 }
 
 impl Disposal {
@@ -94,12 +124,8 @@ fn plan_old_builds(target: &Path, scanned_at_unix_secs: i64) -> Result<Disposal,
 		..Disposal::default()
 	};
 	for folder in find_old_builds(target)? {
-		match inspect(&folder, scanned_at_unix_secs, false) {
-			Ok(bytes) => {
-				plan.bytes = plan.bytes.saturating_add(bytes);
-				plan.units.push(folder);
-			}
-			Err(reason) => plan.kept.push(reason),
+		if let Err(reason) = take_inside(&folder, scanned_at_unix_secs, &mut plan) {
+			plan.kept.push(reason);
 		}
 	}
 	if plan.units.is_empty() {
@@ -111,10 +137,12 @@ fn plan_old_builds(target: &Path, scanned_at_unix_secs: i64) -> Result<Disposal,
 	Ok(plan)
 }
 
+pub(crate) const NO_SCAN_TIME: &str = "走査した時刻が分からないため、何も動かしていません。もう一度走査してください";
+
 /// Inspects `target` and returns what may be removed. Shared cache containers are judged child by child and stay themselves.
 pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<Disposal, String> {
 	if scanned_at_unix_secs <= 0 {
-		return Err("走査した時刻が分からないため、何も動かしていません。もう一度走査してください".to_owned());
+		return Err(NO_SCAN_TIME.to_owned());
 	}
 	let meta = fs::symlink_metadata(target).map_err(|e| format!("cannot stat `{}`: {e}", target.display()))?;
 	if is_symlink_or_reparse(&meta) {
@@ -124,7 +152,7 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 		.file_name()
 		.map_or_else(String::new, |n| n.to_string_lossy().to_ascii_lowercase());
 	// Other folders of that name follow the same rule, but nothing is known about what lies in them.
-	let in_temp = temp_depth(&target.to_string_lossy()).or_else(|| (meta.is_dir() && matches!(name.as_str(), "temp" | "tmp")).then_some(0));
+	let in_temp = temp_depth(&target.to_string_lossy()).or_else(|| (meta.is_dir() && is_temp_name(&name)).then_some(0));
 	// Counted back from the scan, so that waiting never adds anything to what the user has seen.
 	let idle_since = scanned_at_unix_secs.min(current_unix_secs()).saturating_sub(TEMP_IDLE_SECS);
 	let cutoff = if in_temp.is_some() { idle_since } else { scanned_at_unix_secs };
@@ -161,10 +189,18 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 /// Adds `path` as one unit if nothing speaks against it.
 fn take(path: &Path, cutoff_unix_secs: i64, plan: &mut Disposal) -> Result<(), KeepReason> {
 	let around = hold_locks_around(path)?;
-	let mut inside = Vec::new();
-	let bytes = inspect_holding(path, cutoff_unix_secs, false, Some(&mut inside))?;
+	take_inside(path, cutoff_unix_secs, plan)?;
 	plan.build_locks.extend(around);
-	plan.inner_locks.extend(inside);
+	Ok(())
+}
+
+/// Like [`take`], for a place whose surroundings are held already.
+fn take_inside(path: &Path, cutoff_unix_secs: i64, plan: &mut Disposal) -> Result<(), KeepReason> {
+	let mut taking = Taking::default();
+	let bytes = inspect_taking(path, cutoff_unix_secs, false, &mut taking)?;
+	plan.inner_locks.append(&mut taking.locks);
+	plan.seen.entries.extend(taking.entries);
+	plan.seen.cutoff_unix_secs = cutoff_unix_secs;
 	plan.bytes = plan.bytes.saturating_add(bytes);
 	plan.units.push(path.to_path_buf());
 	Ok(())
@@ -223,6 +259,9 @@ fn keep_whole_folders_together(target: &Path, depth: usize, cutoff_unix_secs: i6
 
 /// Makes sure that `source` may leave for another drive as a whole. The returned locks keep builds waiting meanwhile.
 pub(crate) fn check_move(source: &Path, scanned_at_unix_secs: i64) -> Result<Vec<File>, String> {
+	if scanned_at_unix_secs <= 0 {
+		return Err(NO_SCAN_TIME.to_owned());
+	}
 	let path = source.to_string_lossy();
 	if temp_depth(&path).is_some() || temp_inside(&path).is_some() {
 		let plan = plan_disposal(source, scanned_at_unix_secs, Part::Whole)?;
@@ -232,7 +271,7 @@ pub(crate) fn check_move(source: &Path, scanned_at_unix_secs: i64) -> Result<Vec
 	}
 	let around = hold_locks_around(source).map_err(|r| r.to_string())?;
 	// Locks inside are given back at once: a locked file cannot be copied.
-	inspect_holding(source, i64::MAX, true, Some(&mut Vec::new())).map_err(|r| r.to_string())?;
+	inspect_taking(source, scanned_at_unix_secs, true, &mut Taking::default()).map_err(|r| r.to_string())?;
 	Ok(around)
 }
 
@@ -251,12 +290,10 @@ fn try_build_lock(lock: &Path) -> Result<Option<File>, KeepReason> {
 	}
 }
 
-/// Refuses `target` while Cargo builds around it. Locks further in are taken by [`inspect_holding`] on its way.
+/// Refuses `target` while Cargo builds around it. Locks further in are taken by [`inspect_taking`] on its way.
 fn hold_locks_around(target: &Path) -> Result<Vec<File>, KeepReason> {
-	/// `target/<triple>/<profile>/incremental/<crate>/<session>/<file>` lies four levels below its lock.
-	const LEVELS: usize = 8;
 	let mut held = Vec::new();
-	for dir in target.ancestors().skip(1).take(LEVELS) {
+	for dir in target.ancestors().skip(1) {
 		for name in BUILD_LOCKS {
 			held.extend(try_build_lock(&dir.join(name))?);
 		}
@@ -270,10 +307,10 @@ pub(crate) fn inspect(path: &Path, cutoff_unix_secs: i64, allow_repositories: bo
 	inspect_on(path, &meta, device(&meta), cutoff_unix_secs, allow_repositories, None)
 }
 
-/// Like [`inspect`], but refuses folders in which Cargo is building. Its locks are added to `held`.
-fn inspect_holding(path: &Path, cutoff_unix_secs: i64, allow_repositories: bool, held: Option<&mut Vec<File>>) -> Result<u64, KeepReason> {
+/// Like [`inspect`], but refuses folders in which Cargo is building, and notes everything it saw in `taking`.
+fn inspect_taking(path: &Path, cutoff_unix_secs: i64, allow_repositories: bool, taking: &mut Taking) -> Result<u64, KeepReason> {
 	let meta = fs::symlink_metadata(path).map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
-	inspect_on(path, &meta, device(&meta), cutoff_unix_secs, allow_repositories, held)
+	inspect_on(path, &meta, device(&meta), cutoff_unix_secs, allow_repositories, Some(taking))
 }
 
 /// What the threads work on: a folder to list, or some entries of one.
@@ -308,9 +345,10 @@ fn inspect_on(
 	home: Option<u64>,
 	cutoff_unix_secs: i64,
 	allow_repositories: bool,
-	held: Option<&mut Vec<File>>,
+	taking: Option<&mut Taking>,
 ) -> Result<u64, KeepReason> {
-	let locks = held.is_some().then(|| Mutex::new(Vec::new()));
+	let locks = taking.is_some().then(|| Mutex::new(Vec::new()));
+	let entries_seen = taking.is_some().then(|| Mutex::new(HashSet::from([Seen::digest(path)])));
 	let check = |path: &Path, meta: &fs::Metadata| inspect_entry(path, meta, home, cutoff_unix_secs, allow_repositories, locks.as_ref());
 	let mut total = check(path, meta)?;
 	if meta.is_dir() {
@@ -320,6 +358,10 @@ fn inspect_on(
 			match work {
 				Work::Folder(folder) => list_folder(&folder, more).map_err(|_| KeepReason::Unreadable(folder)),
 				Work::Entries(entries) => {
+					if let Some(seen) = &entries_seen {
+						let digests: Vec<u64> = entries.iter().map(|e| Seen::digest(e)).collect();
+						lock(seen).extend(digests);
+					}
 					for inner in entries {
 						let Ok(meta) = fs::symlink_metadata(&inner) else {
 							return Err(KeepReason::Unreadable(inner));
@@ -343,8 +385,9 @@ fn inspect_on(
 		}
 		total = total.saturating_add(bytes.into_inner());
 	}
-	if let (Some(held), Some(locks)) = (held, locks) {
-		held.append(&mut locks.into_inner().unwrap_or_else(PoisonError::into_inner));
+	if let (Some(taking), Some(locks), Some(seen)) = (taking, locks, entries_seen) {
+		taking.locks = locks.into_inner().unwrap_or_else(PoisonError::into_inner);
+		taking.entries = seen.into_inner().unwrap_or_else(PoisonError::into_inner);
 	}
 	Ok(total)
 }
@@ -386,13 +429,18 @@ fn inspect_entry(
 	Ok(if meta.is_dir() { 0 } else { meta.len() })
 }
 
-/// Permanently removes an inspected entry. Links are removed themselves and never followed. Other file systems stay.
-/// Returns `(freed_bytes, entries_that_could_not_be_removed)`.
-pub(crate) fn remove_unit(path: &Path) -> (u64, usize) {
+/// Permanently removes an inspected entry. Links are removed themselves and never followed. Other file systems stay,
+/// and so does everything that `seen` does not cover, because it came or changed after the inspection.
+/// Returns `(freed_bytes, entries_that_stayed)`.
+pub(crate) fn remove_unit(path: &Path, seen: Option<&Seen>) -> (u64, usize) {
+	let covered = |path: &Path, meta: &fs::Metadata| seen.is_none_or(|s| s.covers(path, meta));
 	let Ok(meta) = fs::symlink_metadata(path) else {
 		return (0, 1);
 	};
 	let home = device(&meta);
+	if !covered(path, &meta) {
+		return (0, 1);
+	}
 	if !is_real_folder(&meta, home) {
 		return remove_entry(path, &meta, home).map_or((0, 1), |bytes| (bytes, 0));
 	}
@@ -416,6 +464,7 @@ pub(crate) fn remove_unit(path: &Path) -> (u64, usize) {
 			Work::Entries(entries) => {
 				for inner in entries {
 					match fs::symlink_metadata(&inner) {
+						Ok(meta) if !covered(&inner, &meta) => stays(&inner),
 						Ok(meta) if is_real_folder(&meta, home) => {
 							lock(&folders).push(inner.clone());
 							more.push(Work::Folder(inner));
@@ -614,7 +663,7 @@ mod tests {
 		// A build started during the removal waits for it.
 		let plan = plan_disposal(&caches, later, Part::Whole).unwrap();
 		assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
-		assert_eq!(remove_unit(&plan.units[0]), (5, 0));
+		assert_eq!(remove_unit(&plan.units[0], Some(&plan.seen)), (5, 0));
 		drop(plan);
 		lock.try_lock().unwrap();
 		lock.unlock().unwrap();
@@ -745,7 +794,7 @@ mod tests {
 			.unwrap();
 		assert!(made.status.success());
 		let plan = plan_disposal(&item, current_unix_secs() + 5, Part::Whole).unwrap();
-		assert_eq!(remove_unit(&plan.units[0]), (0, 0));
+		assert_eq!(remove_unit(&plan.units[0], Some(&plan.seen)), (0, 0));
 		assert!(!item.exists());
 		assert_eq!(fs::read_to_string(precious.join("keep.txt")).unwrap(), "keep");
 	}
@@ -802,7 +851,7 @@ mod tests {
 			Err(TryLockError::WouldBlock)
 		));
 		// Holding the lock must not keep the folder itself from going.
-		assert_eq!(remove_unit(&plan.units[0]).1, 0);
+		assert_eq!(remove_unit(&plan.units[0], Some(&plan.seen)).1, 0);
 		assert!(!profile.exists());
 	}
 
@@ -834,14 +883,41 @@ mod tests {
 			use std::os::windows::fs::OpenOptionsExt;
 			let busy = item.join("a7").join("deep").join("er").join("3.o");
 			let open = File::options().read(true).share_mode(0).open(&busy).unwrap();
-			assert_eq!(remove_unit(&item), (all - 4, 1));
+			assert_eq!(remove_unit(&item, None), (all - 4, 1));
 			drop(open);
 			assert_eq!(fs::read(&busy).unwrap(), b"1234");
 			assert_eq!(fs::read_dir(&item).unwrap().count(), 1);
-			assert_eq!(remove_unit(&item), (4, 0));
+			assert_eq!(remove_unit(&item, None), (4, 0));
 		}
 		#[cfg(not(windows))]
-		assert_eq!(remove_unit(&item), (all, 0));
+		assert_eq!(remove_unit(&item, None), (all, 0));
 		assert!(!item.exists());
+	}
+
+	#[test]
+	fn what_comes_or_changes_after_the_check_stays() {
+		let fx = Fixture::new("late");
+		let item = fx.0.join("item");
+		fs::create_dir_all(item.join("a")).unwrap();
+		fs::create_dir_all(item.join("b")).unwrap();
+		for name in ["a/1", "a/2", "b/3"] {
+			fs::write(item.join(name), "1234").unwrap();
+		}
+		let scanned = current_unix_secs() + 5;
+		let plan = plan_disposal(&item, scanned, Part::Whole).unwrap();
+
+		let touched = File::options().write(true).open(item.join("a").join("1")).unwrap();
+		touched
+			.set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+			.unwrap();
+		// Moved in: its dates are as old as those of the rest.
+		fs::write(fx.0.join("mine.txt"), "mine").unwrap();
+		fs::rename(fx.0.join("mine.txt"), item.join("a").join("mine.txt")).unwrap();
+		fs::create_dir(item.join("new")).unwrap();
+
+		assert_eq!(remove_unit(&item, Some(&plan.seen)), (8, 3));
+		assert_eq!(fs::read_to_string(item.join("a").join("mine.txt")).unwrap(), "mine");
+		assert!(item.join("a").join("1").exists() && item.join("new").exists());
+		assert!(!item.join("a").join("2").exists() && !item.join("b").exists());
 	}
 }
