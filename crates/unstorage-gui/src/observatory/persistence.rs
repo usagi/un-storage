@@ -558,25 +558,11 @@ where
 	InstanceStatus::Primary(SingleInstanceGuard { port_file })
 }
 
-/// Formats a Unix timestamp in seconds as `YYYY-MM-DD HH:MM` UTC using pure integer arithmetic.
+/// Formats a Unix timestamp in seconds as `YYYY-MM-DD HH:MM` on the user's clock.
 #[must_use]
 pub(super) fn format_timestamp_compact(unix_secs: i64) -> String {
-	let secs = unix_secs.max(0);
-	let days = secs.div_euclid(86_400);
-	let sod = secs.rem_euclid(86_400);
-	let hour = sod / 3600;
-	let minute = (sod % 3600) / 60;
-	let z = days + 719_468;
-	let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-	let doe = z - era * 146_097;
-	let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-	let mut year = yoe + era * 400;
-	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-	let mp = (5 * doy + 2) / 153;
-	let day = doy - (153 * mp + 2) / 5 + 1;
-	let month = if mp < 10 { mp + 3 } else { mp - 9 };
-	if month <= 2 {
-		year += 1;
-	}
-	format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+	chrono::DateTime::from_timestamp(unix_secs, 0).map_or_else(
+		|| "—".to_owned(),
+		|at| at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
+	)
 }

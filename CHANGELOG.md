@@ -2,7 +2,7 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-26
 
 This version closes gaps where a cleanup could reach further than what you had checked.
 
@@ -15,6 +15,7 @@ This version closes gaps where a cleanup could reach further than what you had c
 - **Linux**: a file system mounted inside a folder is never touched when the folder is cleaned.
 - **Running builds**: locks inside a folder are held, too, while it is deleted. Inside WSL2, folders with a running Cargo build are now kept.
 - **Clearer numbers**: the Basket no longer shows held items as gained space.
+- **History**: times follow the clock of your computer.
 - **Manual**: now says that the app also reads the lists of games Steam keeps.
 - **Rust builds**: a new gentlest level removes only versions of crates that no recent build uses, so the next build stays fast. For this the app reads the notes Cargo keeps in `target/`.
 - **Forecast**: opening a drive says roughly when it will be full at the current pace, and names the place that grew most. Nothing runs in the background.

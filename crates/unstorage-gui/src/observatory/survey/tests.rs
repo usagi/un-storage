@@ -1050,3 +1050,16 @@ fn closing_waits_for_the_item_at_hand() {
 	s.phase = AppPhase::Ready;
 	assert!(s.may_close());
 }
+
+#[test]
+fn history_shows_the_time_of_the_users_clock() {
+	use super::super::persistence::format_timestamp_compact;
+	let shown = format_timestamp_compact(1_798_273_080);
+	let local = chrono::NaiveDateTime::parse_from_str(&shown, "%Y-%m-%d %H:%M").unwrap();
+	let offset = chrono::DateTime::from_timestamp(1_798_273_080, 0)
+		.unwrap()
+		.with_timezone(&chrono::Local)
+		.offset()
+		.local_minus_utc();
+	assert_eq!(local.and_utc().timestamp(), 1_798_273_080 + i64::from(offset));
+}
