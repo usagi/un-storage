@@ -14,6 +14,7 @@ use super::super::i18n::{self, Msg};
 use super::*;
 use unstorage_core::{CacheTemperature, ClassificationEvidence, ReclaimCategory, friendly_display_path};
 use unuit_canvas::{PixelGrid, Prepared, Rgb, mix_rgb};
+use unuit_ui::Part;
 
 pub(super) const TOP: f32 = 130.;
 pub(super) const ROW: f32 = 30.;
@@ -617,6 +618,24 @@ const REFRESH_W: f32 = 420.;
 const HURRY_W: f32 = 176.;
 
 impl State {
+	/// The edited line, scrolled so that the caret stays in view.
+	fn draw_typed_text(&mut self, c: &mut Canvas<'_>, r: Bounds, p: Palette) {
+		let shown = self.input.display().text.to_string();
+		let Ok(run) = c.prepare(&shown, 14., 22., Mode::Natural) else {
+			return;
+		};
+		let Ok(line) = self.input.layout(run.plan(), (r.w - 1.).max(10.)) else {
+			return;
+		};
+		line.paint(true, true, |part| match part {
+			Part::Selection(at) => c.rect(area(r.x + at.start, r.y, at.end - at.start, r.h), 2., p.sel, 0.),
+			Part::Text { scroll } => c.text(r, &run, p.ink, scroll),
+			Part::Underline(at) => c.rect(area(r.x + at.start, r.bottom() - 1., at.end - at.start, 1.), 0., p.accent, 0.),
+			Part::Caret(x) => c.rect(area(r.x + x, r.y + 2., 1., r.h - 4.), 0., p.accent, 0.),
+		});
+		self.ime_spot = Some(area(r.x + line.anchor, r.y, 1., r.h));
+	}
+
 	fn refresh_width(&self) -> f32 {
 		REFRESH_W + if self.can_hurry() { HURRY_W + 6. } else { 0. }
 	}
@@ -667,6 +686,7 @@ impl State {
 		let p = Palette::for_theme(eff_theme);
 		let tier = self.visual_tier;
 		self.hits.clear();
+		self.ime_spot = None;
 		self.tracks = [None, None];
 		if tier >= 2 && self.cache_atmosphere {
 			let (pw, ph, scale) = c.geometry();
@@ -723,11 +743,10 @@ impl State {
 			let inner = box_r.inset(8., 5.);
 			if self.input.value().is_empty() && !self.input.composing() {
 				text(c, inner.x + 2., inner.y + 1., inner.w - 4., 13.5, p.dim, hint, 0.);
+				c.rect(area(inner.x, inner.y + 2., 1., inner.h - 4.), 0., p.accent, 0.);
+				self.ime_spot = Some(area(inner.x, inner.y, 1., inner.h));
 			} else {
-				let shown = self.input.display();
-				if let Ok(run) = c.prepare(&shown.text, 14., 22., Mode::End(inner.w.max(10.))) {
-					c.text(inner, &run, p.ink, 0.);
-				}
+				self.draw_typed_text(c, inner, p);
 			}
 			draw_button(self, c, area(w - 172., 8., 76., 34.), Submit, go_lbl, true, p);
 			draw_button(self, c, area(w - 90., 8., 76., 34.), Close, i18n::msg(Msg::EditCancel), false, p);

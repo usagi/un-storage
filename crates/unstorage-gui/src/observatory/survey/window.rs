@@ -7,7 +7,7 @@ use super::super::i18n::{self, Msg};
 use super::super::persistence::{self, InstanceStatus};
 use super::*;
 use std::{ffi::OsString, num::NonZeroU32, time::Duration};
-use unuit_ui::{Key as FieldKey, Motion, Selection};
+use unuit_ui::{ImeAnchor, Key as FieldKey, Motion, Selection};
 use winit::{
 	application::ApplicationHandler,
 	dpi::{LogicalSize, PhysicalPosition},
@@ -31,6 +31,7 @@ struct App {
 	next: Instant,
 	startup_targets: Vec<PathBuf>,
 	skip_ime_enter: bool,
+	ime_anchor: ImeAnchor,
 }
 
 impl App {
@@ -57,6 +58,11 @@ impl App {
 			win.set_title(i18n::msg(Msg::WindowTitle));
 		}
 		px.present().map_err(|e| e.to_string())?;
+		if let Some(at) = self.state.ime_spot {
+			self.ime_anchor.place(win, at.x, at.y, at.h);
+		} else {
+			self.ime_anchor.reset();
+		}
 		Ok(())
 	}
 
@@ -585,6 +591,7 @@ pub fn run_with_args(raw_args: &[OsString]) -> Result<(), Box<dyn std::error::Er
 		next: Instant::now(),
 		startup_targets,
 		skip_ime_enter: false,
+		ime_anchor: ImeAnchor::default(),
 	};
 	el.run_app(&mut app)?;
 	Ok(())

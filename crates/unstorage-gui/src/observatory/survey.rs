@@ -332,6 +332,8 @@ pub(super) struct State {
 	os_light: bool,
 	editing: Option<Action>,
 	input: Field,
+	/// Where the edited text goes on, so that the IME can open its candidates there.
+	ime_spot: Option<Bounds>,
 	missing: bool,
 	notice: String,
 	job: Option<Job>,
@@ -427,6 +429,7 @@ impl Default for State {
 			os_light: false,
 			editing: None,
 			input: Field::default(),
+			ime_spot: None,
 			missing: false,
 			notice: i18n::diagnostic_note().unwrap_or_default(),
 			job: None,

@@ -82,6 +82,37 @@ fn making_room_offers_caches_only_when_the_drive_is_nearly_full() {
 }
 
 #[test]
+fn typed_text_scrolls_with_the_caret_and_tells_the_ime_where_it_is() {
+	let (mut s, ..) = build_sample_state();
+	let Ok(mut fonts) = Fonts::system() else {
+		return;
+	};
+	let (w, h) = (1080_usize, 620_usize);
+	let mut pixels = vec![0; w * h];
+	let mut spot = |s: &mut State| {
+		let mut c = Canvas::new(&mut pixels, w, 1., &mut fonts).unwrap();
+		s.draw(&mut c, w as f32, h as f32, 1.);
+		s.ime_spot
+	};
+	assert_eq!(spot(&mut s), None);
+	s.editing = Some(Action::Find);
+	let empty = spot(&mut s).unwrap();
+	s.set_input_text("abc");
+	let short = spot(&mut s).unwrap();
+	assert!(short.x > empty.x);
+	// Converting text moves the place, and a line longer than the box keeps it inside.
+	s.input.preedit("にほんご", None).unwrap();
+	assert!(spot(&mut s).unwrap().x > short.x);
+	s.input.commit(&"長い名前".repeat(80)).unwrap();
+	let long = spot(&mut s).unwrap();
+	assert!(long.x > short.x && long.right() <= w as f32 - 180.);
+	let _ = s.input.key(unuit_ui::Key::Move(unuit_ui::Motion::Home), false);
+	assert!((spot(&mut s).unwrap().x - empty.x).abs() < 1.);
+	s.editing = None;
+	assert_eq!(spot(&mut s), None);
+}
+
+#[test]
 fn equal_sizes_share_rank() {
 	let leaders = [Id(2), Id(1), Id(0), Id(3), Id(4), Id(5)];
 	let sizes = [40, 50, 50, 30, 20, 10];

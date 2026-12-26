@@ -8,6 +8,7 @@ All notable changes to **U.N. Storage** are documented in this file.
 - **Finish a running scan fast**: one click switches the background scan of a drive to its file table. The slower scan goes on until the approval is given.
 - **Rust builds**: a new level removes everything except the built programs and the libraries next to them, usually well over 90% of `target`. Automatic choices never take built programs any more.
 - **Running builds**: output of a running Cargo build is never moved or deleted. A build started during a cleanup waits for it.
+- **Text input**: the box shows a caret, follows long text, and tells the input method where to open its candidates.
 
 ## [0.2.0] - 2026-12-26
 
