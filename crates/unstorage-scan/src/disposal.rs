@@ -3,15 +3,19 @@
 //! An item is inspected completely before anything is touched. If any entry changed after the scan, belongs to a
 //! repository, or cannot be inspected, the whole item stays exactly where it is.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use unstorage_core::{CUSTODY_DIR_NAME, TEMP_IDLE_SECS, is_repository_mark, is_temp_shelf, temp_depth, temp_inside};
 
 use crate::archive::device;
+use crate::crew::share_work;
 use crate::executor::is_symlink_or_reparse;
 use crate::old_builds::find_old_builds;
 
@@ -272,13 +276,87 @@ fn inspect_holding(path: &Path, cutoff_unix_secs: i64, allow_repositories: bool,
 	inspect_on(path, &meta, device(&meta), cutoff_unix_secs, allow_repositories, held)
 }
 
+/// What the threads work on: a folder to list, or some entries of one.
+enum Work {
+	Folder(PathBuf),
+	Entries(Vec<PathBuf>),
+}
+
+/// Adds the entries of `folder` to `more`, in portions that several threads can share.
+fn list_folder(folder: &Path, more: &mut Vec<Work>) -> std::io::Result<()> {
+	const PORTION: usize = 128;
+	let mut portion = Vec::new();
+	for entry in fs::read_dir(folder)? {
+		portion.push(entry?.path());
+		if portion.len() == PORTION {
+			more.push(Work::Entries(std::mem::take(&mut portion)));
+		}
+	}
+	if !portion.is_empty() {
+		more.push(Work::Entries(portion));
+	}
+	Ok(())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+	m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn inspect_on(
 	path: &Path,
 	meta: &fs::Metadata,
 	home: Option<u64>,
 	cutoff_unix_secs: i64,
 	allow_repositories: bool,
-	mut held: Option<&mut Vec<File>>,
+	held: Option<&mut Vec<File>>,
+) -> Result<u64, KeepReason> {
+	let locks = held.is_some().then(|| Mutex::new(Vec::new()));
+	let check = |path: &Path, meta: &fs::Metadata| inspect_entry(path, meta, home, cutoff_unix_secs, allow_repositories, locks.as_ref());
+	let mut total = check(path, meta)?;
+	if meta.is_dir() {
+		let bytes = AtomicU64::new(0);
+		let refused = Mutex::new(None);
+		let look = |work: Work, more: &mut Vec<Work>| -> Result<(), KeepReason> {
+			match work {
+				Work::Folder(folder) => list_folder(&folder, more).map_err(|_| KeepReason::Unreadable(folder)),
+				Work::Entries(entries) => {
+					for inner in entries {
+						let Ok(meta) = fs::symlink_metadata(&inner) else {
+							return Err(KeepReason::Unreadable(inner));
+						};
+						bytes.fetch_add(check(&inner, &meta)?, Relaxed);
+						if meta.is_dir() {
+							more.push(Work::Folder(inner));
+						}
+					}
+					Ok(())
+				}
+			}
+		};
+		share_work(Work::Folder(path.to_path_buf()), |work, more| {
+			look(work, more)
+				.map_err(|reason| lock(&refused).get_or_insert(reason).clone())
+				.is_ok()
+		});
+		if let Some(reason) = refused.into_inner().unwrap_or_else(PoisonError::into_inner) {
+			return Err(reason);
+		}
+		total = total.saturating_add(bytes.into_inner());
+	}
+	if let (Some(held), Some(locks)) = (held, locks) {
+		held.append(&mut locks.into_inner().unwrap_or_else(PoisonError::into_inner));
+	}
+	Ok(total)
+}
+
+/// Judges one entry alone and returns the size of a file.
+fn inspect_entry(
+	path: &Path,
+	meta: &fs::Metadata,
+	home: Option<u64>,
+	cutoff_unix_secs: i64,
+	allow_repositories: bool,
+	locks: Option<&Mutex<Vec<File>>>,
 ) -> Result<u64, KeepReason> {
 	if device(meta) != home {
 		return Err(KeepReason::OtherFileSystem(path.to_path_buf()));
@@ -289,11 +367,12 @@ fn inspect_on(
 	if !allow_repositories && path.file_name().is_some_and(|n| is_repository_mark(&n.to_string_lossy())) {
 		return Err(KeepReason::RepositoryInside(path.to_path_buf()));
 	}
-	if let Some(held) = held.as_deref_mut()
+	if let Some(locks) = locks
 		&& meta.is_file()
 		&& path.file_name().is_some_and(|n| BUILD_LOCKS.iter().any(|lock| n == *lock))
 	{
-		held.extend(try_build_lock(path)?);
+		let taken = try_build_lock(path)?;
+		lock(locks).extend(taken);
 	}
 	if newest_unix_secs(meta) > cutoff_unix_secs {
 		return Err(KeepReason::ChangedSinceScan(path.to_path_buf()));
@@ -304,24 +383,7 @@ fn inspect_on(
 	if is_symlink_or_reparse(meta) {
 		return Err(KeepReason::SpecialEntry(path.to_path_buf()));
 	}
-	if !meta.is_dir() {
-		return Ok(meta.len());
-	}
-	let mut total = 0_u64;
-	for entry in fs::read_dir(path).map_err(|_| KeepReason::Unreadable(path.to_path_buf()))? {
-		let entry = entry.map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
-		let inner = entry.path();
-		let meta = fs::symlink_metadata(&inner).map_err(|_| KeepReason::Unreadable(inner.clone()))?;
-		total = total.saturating_add(inspect_on(
-			&inner,
-			&meta,
-			home,
-			cutoff_unix_secs,
-			allow_repositories,
-			held.as_deref_mut(),
-		)?);
-	}
-	Ok(total)
+	Ok(if meta.is_dir() { 0 } else { meta.len() })
 }
 
 /// Permanently removes an inspected entry. Links are removed themselves and never followed. Other file systems stay.
@@ -330,40 +392,74 @@ pub(crate) fn remove_unit(path: &Path) -> (u64, usize) {
 	let Ok(meta) = fs::symlink_metadata(path) else {
 		return (0, 1);
 	};
-	remove_on(path, &meta, device(&meta))
+	let home = device(&meta);
+	if !is_real_folder(&meta, home) {
+		return remove_entry(path, &meta, home).map_or((0, 1), |bytes| (bytes, 0));
+	}
+	let freed = AtomicU64::new(0);
+	let left = AtomicUsize::new(0);
+	// Every folder comes after the one it lies in.
+	let folders = Mutex::new(vec![path.to_path_buf()]);
+	let not_empty = Mutex::new(HashSet::new());
+	let stays = |path: &Path| {
+		left.fetch_add(1, Relaxed);
+		lock(&not_empty).extend(path.parent().map(Path::to_path_buf));
+	};
+	share_work(Work::Folder(path.to_path_buf()), |work, more| {
+		match work {
+			Work::Folder(folder) => {
+				if list_folder(&folder, more).is_err() {
+					left.fetch_add(1, Relaxed);
+					lock(&not_empty).insert(folder);
+				}
+			}
+			Work::Entries(entries) => {
+				for inner in entries {
+					match fs::symlink_metadata(&inner) {
+						Ok(meta) if is_real_folder(&meta, home) => {
+							lock(&folders).push(inner.clone());
+							more.push(Work::Folder(inner));
+						}
+						Ok(meta) => match remove_entry(&inner, &meta, home) {
+							Some(bytes) => {
+								freed.fetch_add(bytes, Relaxed);
+							}
+							None => stays(&inner),
+						},
+						Err(_) => stays(&inner),
+					}
+				}
+			}
+		}
+		true
+	});
+	for folder in folders.into_inner().unwrap_or_else(PoisonError::into_inner).iter().rev() {
+		if lock(&not_empty).contains(folder) {
+			lock(&not_empty).extend(folder.parent().map(Path::to_path_buf));
+		} else if fs::remove_dir(folder).is_err() {
+			stays(folder);
+		}
+	}
+	(freed.into_inner(), left.into_inner())
 }
 
-fn remove_on(path: &Path, meta: &fs::Metadata, home: Option<u64>) -> (u64, usize) {
+fn is_real_folder(meta: &fs::Metadata, home: Option<u64>) -> bool {
+	meta.is_dir() && !is_symlink_or_reparse(meta) && device(meta) == home
+}
+
+/// Removes a file or a link and returns the freed bytes. `None` when it stays.
+fn remove_entry(path: &Path, meta: &fs::Metadata, home: Option<u64>) -> Option<u64> {
 	if device(meta) != home {
-		return (0, 1);
+		return None;
 	}
 	if meta.file_type().is_symlink() {
 		// Directory links and junctions need `remove_dir` on Windows; neither call touches the link target.
-		let removed = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
-		return (0, usize::from(removed.is_err()));
+		return fs::remove_file(path).or_else(|_| fs::remove_dir(path)).is_ok().then_some(0);
 	}
-	if is_symlink_or_reparse(meta) {
-		return (0, 1);
+	if is_symlink_or_reparse(meta) || meta.is_dir() {
+		return None;
 	}
-	if !meta.is_dir() {
-		return if fs::remove_file(path).is_ok() { (meta.len(), 0) } else { (0, 1) };
-	}
-	let Ok(entries) = fs::read_dir(path) else {
-		return (0, 1);
-	};
-	let (mut freed, mut left) = (0_u64, 0_usize);
-	for entry in entries {
-		let (f, l) = entry.map_or((0, 1), |e| {
-			let inner = e.path();
-			fs::symlink_metadata(&inner).map_or((0, 1), |m| remove_on(&inner, &m, home))
-		});
-		freed = freed.saturating_add(f);
-		left += l;
-	}
-	if left == 0 && fs::remove_dir(path).is_err() {
-		left = 1;
-	}
-	(freed, left)
+	fs::remove_file(path).is_ok().then_some(meta.len())
 }
 
 fn is_shared_container(lowercase_name: &str) -> bool {
@@ -708,5 +804,44 @@ mod tests {
 		// Holding the lock must not keep the folder itself from going.
 		assert_eq!(remove_unit(&plan.units[0]).1, 0);
 		assert!(!profile.exists());
+	}
+
+	#[test]
+	fn a_large_folder_goes_completely_or_not_at_all() {
+		let area = Fixture::new("large");
+		let item = area.0.join("item");
+		for i in 0..60 {
+			let dir = item.join(format!("a{i}")).join("deep").join("er");
+			fs::create_dir_all(&dir).unwrap();
+			for j in 0..10 {
+				fs::write(dir.join(format!("{j}.o")), b"1234").unwrap();
+			}
+		}
+		for j in 0..700 {
+			fs::write(item.join(format!("{j}.o")), b"12").unwrap();
+		}
+		let all = 60 * 10 * 4 + 700 * 2;
+		let now = current_unix_secs();
+		let repo = item.join("a59").join("deep").join(".git");
+		fs::create_dir(&repo).unwrap();
+		assert_eq!(inspect(&item, now + 5, false), Err(KeepReason::RepositoryInside(repo.clone())));
+		fs::remove_dir(&repo).unwrap();
+		assert_eq!(inspect(&item, now + 5, false), Ok(all));
+
+		// A file in use stays with the folders around it, and counts once.
+		#[cfg(windows)]
+		{
+			use std::os::windows::fs::OpenOptionsExt;
+			let busy = item.join("a7").join("deep").join("er").join("3.o");
+			let open = File::options().read(true).share_mode(0).open(&busy).unwrap();
+			assert_eq!(remove_unit(&item), (all - 4, 1));
+			drop(open);
+			assert_eq!(fs::read(&busy).unwrap(), b"1234");
+			assert_eq!(fs::read_dir(&item).unwrap().count(), 1);
+			assert_eq!(remove_unit(&item), (4, 0));
+		}
+		#[cfg(not(windows))]
+		assert_eq!(remove_unit(&item), (all, 0));
+		assert!(!item.exists());
 	}
 }

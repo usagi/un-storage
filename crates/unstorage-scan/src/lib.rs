@@ -26,6 +26,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use unstorage_core::{ArenaTree, ColdDataPolicy, NameKind, NodeFlags, NodeId, ReclaimCategory};
 
 mod archive;
+mod crew;
 pub mod custody;
 mod disposal;
 pub mod executor;

@@ -365,7 +365,10 @@ impl ApplicationHandler<Answer> for App {
 			WindowEvent::RedrawRequested => {
 				if let Err(e) = self.paint() {
 					eprintln!("{e}");
-					el.exit();
+					// A cleanup goes on without a picture; the next redraw tries again.
+					if !self.state.is_busy_executing() {
+						el.exit();
+					}
 				}
 				return;
 			}

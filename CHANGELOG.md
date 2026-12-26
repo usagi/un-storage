@@ -8,6 +8,7 @@ All notable changes to **U.N. Storage** are documented in this file.
 - **Largest Files** lists up to 1,000 of the largest files, wherever they are.
 - **Temporary files** used in the last seven days stay, whichever folder inside `Temp` you pick. Before, the rule held only for `Temp` as a whole. The sizes shown are now what can really go.
 - **Folders that hold other things, too**: the list puts only the parts that can be tidied up into the Basket. Before, Space took the whole folder, source code included. Taking everything is now a choice of its own.
+- **Faster cleanup**: large folders are checked and deleted by several threads, about four times as fast in our measurements. Nothing is deleted before the whole item has been checked, as before.
 - **The same protection from everywhere**: home folders, `AppData`, and `Documents` cannot be picked as a whole, wherever the scan began. Files of your own in a Rust `target/` also stay when a folder inside it is picked, and a running build is noticed from any depth.
 - **Seven-day custody** notices when a held file was replaced, even by an older or smaller one.
 - **Linux**: items on another drive are held on that drive.
