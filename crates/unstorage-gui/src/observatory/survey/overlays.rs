@@ -1255,7 +1255,9 @@ impl State {
 		);
 		text(c, hero.x + 16., hero.y + 7., hero.w - 96., 14., p.ink, title, 0.);
 
-		if vol_total > 0 {
+		if plan.items.is_empty() {
+			// Nothing is planned, so there is no before and after.
+		} else if vol_total > 0 {
 			let gain = if direct_delete {
 				ready_bytes
 			} else {
@@ -1427,18 +1429,6 @@ impl State {
 						Action::ShowCustody,
 						i18n::msg(Msg::HdrCustody),
 						false,
-						p,
-					);
-				}
-				if has_fail && ready_count > 0 {
-					rx -= 118.;
-					draw_button(
-						self,
-						c,
-						area(rx, btn_y, 112., 30.),
-						Action::ConfirmExecClean,
-						i18n::msg(Msg::ReportRetryFailed),
-						true,
 						p,
 					);
 				}
@@ -1777,7 +1767,13 @@ impl State {
 					1.,
 				);
 			} else if ready_count > 0 {
-				let exec_msg = if direct_delete {
+				let one_way = |i: &unstorage_core::plan::ValidatedPlanItem| {
+					matches!(i.action, PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds)
+						&& (direct_delete || parse_wsl_virtual_target(&i.source_path, &plan.root_path).is_none())
+				};
+				let exec_msg = if !plan.items.iter().filter(|i| i.is_executable()).all(one_way) {
+					Msg::BtnExecuteMixedFmt
+				} else if direct_delete {
 					Msg::BtnDeleteNowFmt
 				} else {
 					Msg::BtnExecuteNowFmt
@@ -1848,7 +1844,7 @@ impl State {
 			.enumerate()
 			.skip(start)
 			.take(visible)
-			.map(|(i, e)| (i, e.original.clone(), e.bytes, e.days_left(now)))
+			.map(|(i, e)| (i, e.original.clone(), e.bytes, (!e.kept).then(|| e.days_left(now))))
 			.collect();
 		for (slot, (index, original, bytes, days)) in rows.into_iter().enumerate() {
 			let y = list_y + slot as f32 * row_h;
@@ -1867,9 +1863,10 @@ impl State {
 			text(c, row.x + 8., y + 29., text_w, 11., p.dim, full, 0.);
 			text(c, row.right() - 502., y + 16., 96., 13., p.ink, size(bytes), 1.);
 			let (left_txt, left_col) = match days {
-				0 => (i18n::msg(Msg::CustodyDueSoon).to_owned(), p.rose),
-				1 => (i18n::fmt(Msg::CustodyDaysFmt, &[("n", "1")]), p.rose),
-				n => (i18n::fmt(Msg::CustodyDaysFmt, &[("n", &n.to_string())]), p.dim),
+				None => (i18n::msg(Msg::CustodyKept).to_owned(), p.mint),
+				Some(0) => (i18n::msg(Msg::CustodyDueSoon).to_owned(), p.rose),
+				Some(1) => (i18n::fmt(Msg::CustodyDaysFmt, &[("n", "1")]), p.rose),
+				Some(n) => (i18n::fmt(Msg::CustodyDaysFmt, &[("n", &n.to_string())]), p.dim),
 			};
 			text(c, row.right() - 396., y + 17., 92., 12., left_col, left_txt, 0.);
 			if !idle {
@@ -2613,7 +2610,16 @@ impl State {
 			0.,
 		);
 		text(c, mx + 24., my + 52., modal_w - 48., 12.5, p.ink, desc, 0.);
-		text(c, mx + 24., my + 78., modal_w - 48., 11.5, p.dim, i18n::msg(Msg::ExecModalSub), 0.);
+		text(
+			c,
+			mx + 24.,
+			my + 78.,
+			modal_w - 48.,
+			11.5,
+			p.dim,
+			i18n::msg(if self.closing { Msg::ClosingAfterItem } else { Msg::ExecModalSub }),
+			0.,
+		);
 
 		let bar = area(mx + 24., my + 114., modal_w - 48., 14.);
 		c.rect(bar, 7., p.bg, 0.);

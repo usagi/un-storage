@@ -1,8 +1,8 @@
 use super::super::capabilities::evaluate_node_capabilities;
 use super::super::i18n::{self, Msg};
 use super::super::persistence::{
-	AppSettings, ExecutedItemLog, ExecutionLogEntry, append_execution_log_to, load_execution_logs_from, load_settings_from,
-	save_settings_to, write_run_detail_log_to,
+	AppSettings, ExecutedItemLog, ExecutionLogEntry, RunLog, append_execution_log_to, load_execution_logs_from, load_settings_from,
+	recover_interrupted_runs, save_settings_to, write_run_detail_log_to,
 };
 use super::*;
 use unstorage_core::ColdDataPolicy;
@@ -949,4 +949,104 @@ fn disappearing_items_and_search() {
 	assert_eq!(d.delta(root), 384);
 	assert_eq!(d.rows(root, ".pdf", 1, true, &m).unwrap(), vec![f]);
 	assert_eq!(d.rows(root, "", 1, true, &m).unwrap(), vec![dir]);
+}
+
+#[test]
+fn a_run_that_was_cut_off_shows_up_in_the_history() {
+	let dir = std::env::temp_dir().join(format!("unstorage-cut-off-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	let item = |status: &str, action: &str, path: &str, bytes| ExecutedItemLog {
+		status: status.to_owned(),
+		action: action.to_owned(),
+		path: path.to_owned(),
+		bytes,
+		error: None,
+	};
+
+	let mut done = RunLog::start_in(&dir, 100);
+	done.begin("C:/workspace/a");
+	done.push(&item("ok", "delete_direct", "C:/workspace/a", 7));
+	assert!(done.finish().is_some_and(|p| p.ends_with("run-100.jsonl")));
+
+	let mut cut = RunLog::start_in(&dir, 200);
+	cut.begin("C:/workspace/b");
+	cut.push(&item("ok", "hold_custody", "C:/workspace/b", 5));
+	cut.begin("C:/workspace/c");
+	drop(cut);
+
+	assert_eq!(recover_interrupted_runs(&dir, "cut off"), 1);
+	assert_eq!(recover_interrupted_runs(&dir, "cut off"), 0);
+	let logs = load_execution_logs_from(&dir.join("history.jsonl"), 10);
+	assert_eq!(logs.len(), 1);
+	assert_eq!(
+		(logs[0].timestamp_unix, logs[0].ok_count, logs[0].failed_count, logs[0].held_bytes),
+		(200, 1, 1, 5)
+	);
+	assert_eq!(logs[0].sample_paths, ["C:/workspace/c", "C:/workspace/b"]);
+	assert_eq!(logs[0].first_error.as_deref(), Some("cut off"));
+	assert!(logs[0].detail_log_path.as_ref().is_some_and(|p| p.ends_with("run-200.jsonl")));
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adding_in_bulk_leaves_a_narrower_choice_alone() {
+	let base = std::env::temp_dir().join(format!("unstorage-bulk-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&base);
+	std::fs::create_dir_all(base.join("target/debug/incremental")).unwrap();
+	std::fs::create_dir_all(base.join("target/debug/deps")).unwrap();
+	let now = current_unix_secs();
+	let old = now - 30 * 86_400;
+	let mut t = ArenaTree::with_capacity(16);
+	t.root_path = base.to_string_lossy().into_owned();
+	t.scanned_at_unix_secs = now;
+	let root = t.add_node(Id::NONE, "project", 0, 0, old, Flags::IS_DIR);
+	t.add_node(root, "Cargo.toml", 512, 4096, old, Flags::default());
+	let target = t.add_node(root, "target", 0, 0, old, Flags::IS_DIR);
+	let debug = t.add_node(target, "debug", 0, 0, old, Flags::IS_DIR);
+	t.add_node(debug, ".cargo-lock", 0, 0, old, Flags::default());
+	let inc = t.add_node(debug, "incremental", 0, 0, old, Flags::IS_DIR);
+	t.add_node(inc, "a.bin", 2 << 30, 2 << 30, old, Flags::default());
+	let deps = t.add_node(debug, "deps", 0, 0, old, Flags::IS_DIR);
+	t.add_node(deps, "a.rlib", 3 << 30, 3 << 30, old, Flags::default());
+	t.rollup_subtree_sizes();
+	t.refine_semantic_categories(now, ColdDataPolicy::default());
+	let d = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d.clone())));
+
+	s.basket.stage(&d.t, suggestion_by_user(&d, inc)).unwrap();
+	s.refresh_basket_visuals();
+	s.add_all_safe_to_basket();
+	assert_eq!(s.basket.items().iter().map(|i| i.node).collect::<Vec<_>>(), [inc]);
+	assert_eq!(s.notice, i18n::msg(Msg::NoticeNothingToAdd));
+
+	// Without a choice of one's own, the same button does add more.
+	s.basket = CleanupBasket::new();
+	s.refresh_basket_visuals();
+	s.add_all_safe_to_basket();
+	assert!(s.basket.items().iter().any(|i| i.node == deps));
+	let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_choice_for_one_list_is_never_saved_as_the_default() {
+	let (mut s, ..) = build_sample_state();
+	s.list_direct_delete = Some(true);
+	assert!(s.deletes_directly());
+	assert!(!s.current_settings().prefer_direct_delete);
+	s.list_direct_delete = None;
+	assert!(!s.deletes_directly());
+}
+
+#[test]
+fn closing_waits_for_the_item_at_hand() {
+	let (mut s, ..) = build_sample_state();
+	assert!(!s.close_when_done() && !s.may_close());
+	let meter = beside(&mut s.job, "cleanup");
+	s.phase = AppPhase::Executing;
+	assert!(s.close_when_done() && !s.may_close());
+	assert!(meter.scan.cancelled.load(Relaxed));
+	s.job = None;
+	s.phase = AppPhase::Ready;
+	assert!(s.may_close());
 }

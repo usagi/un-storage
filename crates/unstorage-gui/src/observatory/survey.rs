@@ -62,8 +62,8 @@ use winit::event_loop::EventLoopProxy;
 use super::capabilities::{self, NodeCapabilities};
 use super::i18n::{self, Msg};
 use super::persistence::{
-	AppSettings, ExecutedItemLog, ExecutionLogEntry, append_execution_log, load_execution_logs, load_settings, save_settings,
-	write_run_detail_log,
+	AppSettings, ExecutedItemLog, ExecutionLogEntry, RunLog, app_data_dir, append_execution_log, load_execution_logs, load_settings,
+	recover_interrupted_runs, save_settings, write_run_detail_log,
 };
 use super::records::{Record, RecordStore, same_root};
 use super::space::{SpaceLog, volume_of};
@@ -255,7 +255,7 @@ enum Output {
 		vhdx_before: Option<u64>,
 		vhdx_after: Option<u64>,
 		sample_paths: Vec<String>,
-		executed_items: Vec<ExecutedItemLog>,
+		detail_log_path: Option<String>,
 	},
 	/// Items whose seven days were over at startup. Arrives outside any job.
 	CustodyDue(ReleaseReport),
@@ -397,6 +397,12 @@ pub(super) struct State {
 	history_logs: Vec<ExecutionLogEntry>,
 	last_report: Option<ExecutionReportData>,
 	prefer_direct_delete: bool,
+	/// Another choice than the default, for the list in the Basket only.
+	list_direct_delete: Option<bool>,
+	/// Shown after the next result arrives, which would otherwise replace it.
+	next_notice: Option<Msg>,
+	/// The window closes as soon as the running change to the disk is over.
+	closing: bool,
 	custody: Vec<CustodyEntry>,
 	custody_offset: usize,
 	auto_compact_vhdx: bool,
@@ -498,6 +504,9 @@ impl Default for State {
 			history_logs: Vec::new(),
 			last_report: None,
 			prefer_direct_delete: false,
+			list_direct_delete: None,
+			next_notice: None,
+			closing: false,
 			custody: Vec::new(),
 			custody_offset: 0,
 			auto_compact_vhdx: false,
@@ -653,6 +662,33 @@ impl State {
 		}
 	}
 
+	/// How the current list is carried out: its own choice, or the default from the settings.
+	pub(super) fn deletes_directly(&self) -> bool {
+		self.list_direct_delete.unwrap_or(self.prefer_direct_delete)
+	}
+
+	/// Stops after the item at hand. Returns whether there is something to wait for before the window may close.
+	pub(super) fn close_when_done(&mut self) -> bool {
+		if !self.is_busy_executing() {
+			return false;
+		}
+		if let Some(job) = &self.job {
+			job.m.scan.cancelled.store(true, Relaxed);
+		}
+		self.closing = true;
+		true
+	}
+
+	pub(super) fn may_close(&self) -> bool {
+		self.closing && !self.is_busy_executing()
+	}
+
+	pub(super) fn show_next_notice(&mut self) {
+		if let Some(text) = self.next_notice.take() {
+			self.notice = i18n::msg(text).into();
+		}
+	}
+
 	pub(super) fn persist_settings(&self) {
 		save_settings(&self.current_settings());
 	}
@@ -660,6 +696,9 @@ impl State {
 	pub(super) fn load_persistent_state(&mut self) {
 		self.apply_loaded_settings(load_settings());
 		self.refresh_custody();
+		if app_data_dir().is_some_and(|dir| recover_interrupted_runs(&dir, i18n::msg(Msg::RunInterrupted)) > 0) {
+			self.next_notice = Some(Msg::NoticeInterruptedRun);
+		}
 		self.history_logs = load_execution_logs(200);
 		if !self.history_logs.is_empty() {
 			self.selected_history = Some(0);
@@ -1266,7 +1305,9 @@ impl State {
 	}
 
 	fn record_execution_log(&mut self, entry: ExecutionLogEntry) {
-		append_execution_log(&entry);
+		if !append_execution_log(&entry) {
+			self.next_notice = Some(Msg::NoticeLogNotSaved);
+		}
 		self.history_logs.insert(0, entry);
 		self.history_logs.truncate(200);
 		self.selected_history = Some(0);
@@ -1509,7 +1550,7 @@ impl State {
 				vhdx_before,
 				vhdx_after,
 				sample_paths,
-				executed_items,
+				detail_log_path,
 			}) => {
 				for n in completed_nodes {
 					let old_builds_only = self
@@ -1551,7 +1592,11 @@ impl State {
 				self.refresh_basket_visuals();
 				let root_path = self.data.as_ref().map_or_else(String::new, |d| d.t.root_path.clone());
 				let ts = current_unix_secs();
-				let detail_log_path = write_run_detail_log(ts, &executed_items);
+				if detail_log_path.is_none() {
+					self.next_notice = Some(Msg::NoticeLogNotSaved);
+				}
+				// The choice for this list ends with it.
+				self.list_direct_delete = None;
 				self.record_execution_log(ExecutionLogEntry {
 					timestamp_unix: ts,
 					root_path,
@@ -1917,7 +1962,11 @@ impl State {
 				self.launcher_scroll = self.launcher_scroll.saturating_add_signed(by);
 				return;
 			}
-			ModalKind::ConfirmEmptyTrash | ModalKind::ConfirmCompactVhdx(_) | ModalKind::ConfirmRelease(_) | ModalKind::ConfirmRelief => {
+			ModalKind::ConfirmEmptyTrash | ModalKind::ConfirmCompactVhdx(_) | ModalKind::ConfirmRelease(_) => {
+				return;
+			}
+			ModalKind::ConfirmRelief => {
+				self.relief.scroll(by);
 				return;
 			}
 			ModalKind::None => {}
@@ -2425,7 +2474,8 @@ impl State {
 			let Some(nid) = ins.node else {
 				continue;
 			};
-			if !self.can_check_node(&d, nid) {
+			// What is in the Basket already was chosen on purpose, maybe with a narrower scope.
+			if self.is_target_or_branch_checked(nid) || !self.can_check_node(&d, nid) {
 				continue;
 			}
 			if !d.t.is_virtual_guest_node(nid) && !Path::new(&d.path(nid)).exists() {
@@ -2475,9 +2525,11 @@ impl State {
 			}
 		}
 		self.refresh_basket_visuals();
-		if added_bytes > 0 {
-			self.notice = i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))]);
-		}
+		self.notice = if added_bytes > 0 {
+			i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))])
+		} else {
+			i18n::msg(Msg::NoticeNothingToAdd).into()
+		};
 	}
 
 	fn add_all_safe_to_basket(&mut self) {
@@ -2497,7 +2549,8 @@ impl State {
 			let Some(nid) = ins.node else {
 				continue;
 			};
-			if !self.can_check_node(&d, nid) {
+			// What is in the Basket already was chosen on purpose, maybe with a narrower scope.
+			if self.is_target_or_branch_checked(nid) || !self.can_check_node(&d, nid) {
 				continue;
 			}
 			if !d.t.is_virtual_guest_node(nid) && !Path::new(&d.path(nid)).exists() {
@@ -2525,9 +2578,11 @@ impl State {
 			}
 		}
 		self.refresh_basket_visuals();
-		if added_bytes > 0 {
-			self.notice = i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))]);
-		}
+		self.notice = if added_bytes > 0 {
+			i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))])
+		} else {
+			i18n::msg(Msg::NoticeNothingToAdd).into()
+		};
 	}
 
 	fn act(&mut self, a: Action, bus: &EventLoopProxy<Answer>) {
@@ -2660,7 +2715,10 @@ impl State {
 				self.modal = ModalKind::None;
 				self.release_held(index, bus);
 			}
-			AskRelief => self.modal = ModalKind::ConfirmRelief,
+			AskRelief => {
+				self.relief.show_from_top();
+				self.modal = ModalKind::ConfirmRelief;
+			}
 			ConfirmRelief => {
 				self.modal = ModalKind::None;
 				self.run_relief(bus);
@@ -3131,10 +3189,9 @@ impl State {
 				self.active_tab = WorkspaceTab::Basket;
 				self.basket_offset = 0;
 			}
-			SetDeleteMethod(direct) => {
-				self.prefer_direct_delete = direct;
-			}
+			SetDeleteMethod(direct) => self.list_direct_delete = Some(direct),
 			SetDeleteDefault(direct) => {
+				self.list_direct_delete = None;
 				self.prefer_direct_delete = direct;
 				self.persist_settings();
 			}
@@ -3194,6 +3251,7 @@ impl State {
 			}
 			ClearBasket => {
 				self.basket = CleanupBasket::new();
+				self.list_direct_delete = None;
 				self.last_exec_errors.clear();
 				self.refresh_basket_visuals();
 				if self.active_tab == WorkspaceTab::Basket {
@@ -3203,7 +3261,7 @@ impl State {
 			ExportMarkdown => self.export_markdown_file(),
 			ExportScript => self.export_safe_script_file(),
 			ConfirmExecClean => {
-				let direct = self.prefer_direct_delete;
+				let direct = self.deletes_directly();
 				self.execute_cleanup_batch(bus, self.basket.clone(), direct, self.auto_compact_vhdx);
 			}
 			Sort(i) => {
@@ -3385,7 +3443,7 @@ impl State {
 			let mut archive_bytes = 0_u64;
 			let mut completed_nodes = Vec::new();
 			let mut failed_errors: Vec<(Id, String)> = Vec::new();
-			let mut executed_items: Vec<ExecutedItemLog> = Vec::new();
+			let mut log = RunLog::start(current_unix_secs());
 			let mut touched_wsl_distros: HashSet<String> = HashSet::new();
 			let mut compacted_distros: HashSet<String> = HashSet::new();
 			let mut vhdx_before_sum: Option<u64> = None;
@@ -3396,7 +3454,7 @@ impl State {
 					let rem = &non_vhdx_items[idx..];
 					untouched += rem.len();
 					for left in rem {
-						executed_items.push(ExecutedItemLog {
+						log.push(&ExecutedItemLog {
 							status: "cancelled".to_owned(),
 							action: "pending".to_owned(),
 							path: left.source_path.clone(),
@@ -3417,6 +3475,7 @@ impl State {
 					missing_item_count: 0,
 					unconfirmed_mcp_proposal_count: 0,
 				};
+				log.begin(&item.source_path);
 				let sum = execute_cleanup_plan_deferred_trim(&single_plan, mode);
 				ok += sum.succeeded_count;
 				untouched += sum.failed_untouched_count + sum.skipped_blocked_count;
@@ -3432,7 +3491,7 @@ impl State {
 							locked_skipped_count,
 							kept_count,
 						} => {
-							executed_items.push(ExecutedItemLog {
+							log.push(&ExecutedItemLog {
 								status: "ok".to_owned(),
 								action: "delete_direct".to_owned(),
 								path: source_path.to_string_lossy().into_owned(),
@@ -3447,7 +3506,7 @@ impl State {
 							locked_skipped_count,
 							kept_count,
 						} => {
-							executed_items.push(ExecutedItemLog {
+							log.push(&ExecutedItemLog {
 								status: "ok".to_owned(),
 								action: "hold_custody".to_owned(),
 								path: source_path.to_string_lossy().into_owned(),
@@ -3462,7 +3521,7 @@ impl State {
 							kept_count,
 							..
 						} => {
-							executed_items.push(ExecutedItemLog {
+							log.push(&ExecutedItemLog {
 								status: "ok".to_owned(),
 								action: "move_to_trash".to_owned(),
 								path: source_path.to_string_lossy().into_owned(),
@@ -3475,7 +3534,7 @@ impl State {
 							destination_path,
 							bytes,
 						} => {
-							executed_items.push(ExecutedItemLog {
+							log.push(&ExecutedItemLog {
 								status: "ok".to_owned(),
 								action: "move_to_archive".to_owned(),
 								path: format!("{} -> {}", source_path.display(), destination_path.display()),
@@ -3488,7 +3547,7 @@ impl State {
 							reclaimed_bytes,
 							..
 						} => {
-							executed_items.push(ExecutedItemLog {
+							log.push(&ExecutedItemLog {
 								status: "ok".to_owned(),
 								action: "compact_vhdx".to_owned(),
 								path: vhdx_path.to_string_lossy().into_owned(),
@@ -3500,7 +3559,7 @@ impl State {
 							vhdx_path,
 							projected_slack_bytes,
 						} => {
-							executed_items.push(ExecutedItemLog {
+							log.push(&ExecutedItemLog {
 								status: "manual".to_owned(),
 								action: "compact_vhdx_manual".to_owned(),
 								path: vhdx_path.to_string_lossy().into_owned(),
@@ -3512,7 +3571,7 @@ impl State {
 							source_path,
 							projected_bytes,
 						} => {
-							executed_items.push(ExecutedItemLog {
+							log.push(&ExecutedItemLog {
 								status: "dry_run".to_owned(),
 								action: "dry_run".to_owned(),
 								path: source_path.to_string_lossy().into_owned(),
@@ -3521,7 +3580,7 @@ impl State {
 							});
 						}
 						ItemOutcome::FailedUntouched { source_path, error } => {
-							executed_items.push(ExecutedItemLog {
+							log.push(&ExecutedItemLog {
 								status: "failed".to_owned(),
 								action: "untouched".to_owned(),
 								path: source_path.to_string_lossy().into_owned(),
@@ -3531,7 +3590,7 @@ impl State {
 							failed_errors.push((item.node, error));
 						}
 						ItemOutcome::SkippedBlocked { source_path, reason } => {
-							executed_items.push(ExecutedItemLog {
+							log.push(&ExecutedItemLog {
 								status: "skipped".to_owned(),
 								action: "blocked".to_owned(),
 								path: source_path.to_string_lossy().into_owned(),
@@ -3561,6 +3620,7 @@ impl State {
 				for (opt_node, vhdx_host) in vhdx_jobs {
 					let key = vhdx_host.to_string_lossy().to_ascii_lowercase();
 					if seen_vhdx.insert(key) {
+						log.begin(&vhdx_host.to_string_lossy());
 						match compact_vhdx_file(&vhdx_host) {
 							Ok(rep) => {
 								if let Some(d_name) = rep.distro {
@@ -3568,7 +3628,7 @@ impl State {
 								}
 								vhdx_before_sum = Some(vhdx_before_sum.unwrap_or(0).saturating_add(rep.before_bytes));
 								vhdx_after_sum = Some(vhdx_after_sum.unwrap_or(0).saturating_add(rep.after_bytes));
-								executed_items.push(ExecutedItemLog {
+								log.push(&ExecutedItemLog {
 									status: "ok".to_owned(),
 									action: "compact_vhdx".to_owned(),
 									path: vhdx_host.to_string_lossy().into_owned(),
@@ -3593,7 +3653,7 @@ impl State {
 								}
 							}
 							Err(err) if opt_node.is_none() => {
-								executed_items.push(ExecutedItemLog {
+								log.push(&ExecutedItemLog {
 									status: "skipped".to_owned(),
 									action: "compact_vhdx_auto".to_owned(),
 									path: vhdx_host.to_string_lossy().into_owned(),
@@ -3602,7 +3662,7 @@ impl State {
 								});
 							}
 							Err(err) => {
-								executed_items.push(ExecutedItemLog {
+								log.push(&ExecutedItemLog {
 									status: "failed".to_owned(),
 									action: "compact_vhdx".to_owned(),
 									path: vhdx_host.to_string_lossy().into_owned(),
@@ -3646,7 +3706,7 @@ impl State {
 				vhdx_before: vhdx_before_sum,
 				vhdx_after: vhdx_after_sum,
 				sample_paths,
-				executed_items,
+				detail_log_path: log.finish(),
 			})
 		});
 	}

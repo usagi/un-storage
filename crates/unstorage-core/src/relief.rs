@@ -57,14 +57,13 @@ pub fn plan_relief(tree: &ArenaTree, insights: &[DiscoveryInsight], skip: impl F
 		}
 		let age = now.saturating_sub(tree.mtime_unix_secs[node.0 as usize]);
 		match tree.evidence[node.0 as usize] {
-			ClassificationEvidence::PythonToolCache | ClassificationEvidence::GpuOrAppDerivedCache => intermediates.push(node),
-			ClassificationEvidence::BuildToolCache
-			| ClassificationEvidence::UnrealEngineCache
-			| ClassificationEvidence::VrchatDownloadCache
-				if age > i64::from(IDLE_DAYS) * 86_400 =>
-			{
+			ClassificationEvidence::PythonToolCache => intermediates.push(node),
+			ClassificationEvidence::GpuOrAppDerivedCache if in_app_data(tree, node) => intermediates.push(node),
+			ClassificationEvidence::UnrealEngineCache if age > i64::from(IDLE_DAYS) * 86_400 => idle.push(node),
+			ClassificationEvidence::VrchatDownloadCache if age > i64::from(IDLE_DAYS) * 86_400 && in_app_data(tree, node) => {
 				idle.push(node);
 			}
+			// The rest is known by its name alone. That is enough to hold it for a week, not to delete it for good.
 			_ => {}
 		}
 	}
@@ -78,6 +77,21 @@ pub fn plan_relief(tree: &ArenaTree, insights: &[DiscoveryInsight], skip: impl F
 			ReliefPlan { step, nodes, bytes }
 		})
 		.find(|plan| plan.bytes >= MIN_STEP_BYTES)
+}
+
+/// Whether an entry lies where apps keep their own data. A cache name alone could be the user's own folder.
+fn in_app_data(tree: &ArenaTree, node: NodeId) -> bool {
+	let mut at = tree.parent[node.0 as usize];
+	while at.is_some() {
+		if matches!(tree.node_name(at), "AppData" | "ProgramData" | ".cache" | ".config") {
+			return true;
+		}
+		at = tree.parent[at.0 as usize];
+	}
+	// The scan may have started inside such a folder.
+	tree.root_path
+		.split(['/', '\\'])
+		.any(|part| matches!(part, "AppData" | "ProgramData" | ".cache" | ".config"))
 }
 
 fn largest_first(tree: &ArenaTree, nodes: Vec<NodeId>, skip: &impl Fn(NodeId) -> bool) -> Vec<NodeId> {
@@ -147,6 +161,29 @@ mod tests {
 		assert!(!second.nodes.contains(&idle_target) && !second.nodes.contains(&idle_debug));
 
 		assert_eq!(plan_relief(&t, &insights, |n| done(n) || n == idle_deps), None);
+	}
+
+	#[test]
+	fn a_cache_name_alone_is_not_enough_to_delete_for_good() {
+		let mut t = ArenaTree::with_capacity(16);
+		t.root_path = "C:/".into();
+		t.scanned_at_unix_secs = NOW;
+		let root = t.add_node(NodeId::NONE, "C:/", 0, 0, NOW, NodeFlags::IS_DIR);
+		let own = |t: &mut ArenaTree, parent, name: &str| {
+			let dir = t.add_node(parent, name, 0, 0, NOW - 90 * 86_400, NodeFlags::IS_DIR);
+			t.add_node(dir, "a.bin", GIB, GIB, NOW - 90 * 86_400, NodeFlags::default());
+			dir
+		};
+		let work = t.add_node(root, "work", 0, 0, NOW, NodeFlags::IS_DIR);
+		own(&mut t, work, "GPUCache");
+		own(&mut t, work, "CrashDumps");
+		let app_data = t.add_node(root, "AppData", 0, 0, NOW, NodeFlags::IS_DIR);
+		let real = own(&mut t, app_data, "Code Cache");
+		t.rollup_subtree_sizes();
+		t.refine_semantic_categories(NOW, ColdDataPolicy::default());
+		let insights = discover_insights(&t, DiscoveryOptions::default());
+		assert_eq!(plan_relief(&t, &insights, |_| false).unwrap().nodes, [real]);
+		assert_eq!(plan_relief(&t, &insights, |n| n == real), None);
 	}
 
 	#[test]

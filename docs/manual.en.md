@@ -9,9 +9,9 @@ U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scope
 1. **Launch and choose a target**  
    Extract the Windows ZIP and run `unstorage.exe` (no extra runtime required). Pick a drive, folder, WSL2 `ext4.vhdx` image, or saved `.unsnap` snapshot to start inspecting.
 2. **Look at the disc, then pick what to tidy up**  
-   **1. Disk** shows what takes up space. Gold is free space and the green rim is what can be tidied up. Click to select, double-click or press Enter to look inside, and press Esc or the center of the disc to go back. **Review What Can Go** opens **2. Tidy Up**, where you check the exact detection basis and stage only what you want to clean. Rust `target/` folders offer 3 nested cleanup scopes (incremental only / + dormant profiles / all build output). Dot-folders (`.target`, `.cargo/registry`, `.venv`, `.cache`, etc.) are excluded from auto-suggestions by default.
+   **1. Disk** shows what takes up space. Gold is free space and the green rim is what can be tidied up. Click to select, double-click or press Enter to look inside, and press Esc or the center of the disc to go back. **Review What Can Go** opens **2. Tidy Up**, where you check the exact detection basis and stage only what you want to clean. Rust `target/` folders offer 4 levels (old versions only / + incremental caches / keep programs / all build output). Dot-folders (`.target`, `.cargo/registry`, `.venv`, `.cache`, etc.) are excluded from auto-suggestions by default.
 3. **Check Before → After free space and execute**  
-   Open **3. Basket** to review the projected host drive recovery and action mode (held for 7 days by default; permanent delete, cross-drive archive move, or WSL2 `.vhdx` compaction). Every executed item is written losslessly to a per-run audit log you can inspect later from **History**.
+   Open **3. Basket** to review the projected host drive recovery and action mode (held for 7 days by default; permanent delete, cross-drive archive move, or WSL2 `.vhdx` compaction). Every item is written to a log of the run, which you can open later from **History**.
 
 ## Key Screens
 
@@ -23,20 +23,20 @@ U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scope
 ## FAQ
 
 **Q1. Can source code, settings, `.git`, or dot-folders be removed automatically?**  
-No. U.N. Storage never reads the contents of your files (the only exceptions are the structure of `.vhdx` disks and the notes Cargo keeps in a Rust `target/`) and always protects OS roots, `.git`, `.svn`, `.hg`, `.target`, and shared `.cargo/registry` storage. In addition, dot-folder exclusion from auto-suggestions is ON by default (toggleable in **Settings**; hard protections for `.target` and `.cargo/registry` always remain active). Inside `target/`, anything Cargo did not demonstrably create (exports, images, logs) is kept. Items that changed after the scan or contain a `.git` directory are kept whole. Items are held for 7 days by default, so you can restore them from **In Custody**.
+No. U.N. Storage never reads the contents of your files (with three exceptions: the structure of `.vhdx` disks, the notes Cargo keeps in a Rust `target/`, and the lists of games Steam keeps) and always protects OS roots, `.git`, `.svn`, `.hg`, `.target`, and shared `.cargo/registry` storage. In addition, dot-folder exclusion from auto-suggestions is ON by default (toggleable in **Settings**; hard protections for `.target` and `.cargo/registry` always remain active). Inside `target/`, anything Cargo did not demonstrably create (exports, images, logs) is kept. Items that changed after the scan or contain a `.git` directory are kept whole. Items are held for 7 days by default, so you can restore them from **In Custody**.
 
 **Q2. Why didn't Windows free space grow immediately after cleaning files inside WSL2 `.vhdx`?**  
 Dynamic `.vhdx` images do not shrink automatically when guest files are deleted. Turn on **Also shrink the WSL2 virtual disk (.vhdx) afterwards** in **3. Basket** (it stops that distribution), or run **Compact VHDX Now** on the unreclaimed slack item to execute `fstrim` and optimize the disk image.
 
 **Q3. Can I audit every single path that was processed after a cleanup run?**  
-Yes. Each run writes a lossless JSONL audit log containing every item's `status`, `action`, `path`, `bytes`, and any `error` to `%LOCALAPPDATA%\UNStorage\runs\run-<timestamp>.jsonl` (or `$XDG_DATA_HOME/UNStorage/runs/` on GNU/Linux). Click **Open Full Log ↗** in the **History** tab at any time.
+Yes. Each run writes a JSONL log, item by item as it goes, with every item's `status`, `action`, `path`, `bytes`, and any `error` to `%LOCALAPPDATA%\UNStorage\runs\run-<timestamp>.jsonl` (or `$XDG_DATA_HOME/UNStorage/runs/` on GNU/Linux). Click **Open Full Log ↗** in the **History** tab at any time. If you close the window during a cleanup, it closes once the current item is done and leaves the rest untouched. Even after a power cut, the next start shows in **History** how far the run came. If the drive is too full to write the log, the cleanup goes on and the app tells you.
 
 ---
 
 ## Detailed Guide
 
 <details>
-<summary>3-Tier Discovery and 3-Level Rust target/ Cleanup</summary>
+<summary>3-Tier Discovery and 4-Level Rust target/ Cleanup</summary>
 
 Suggestions are separated into three explicit trust tiers:
 
@@ -107,9 +107,9 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 
 - When less than a tenth of the drive (30 GiB at most) is free, **1. Disk** offers to free space right away at the top right.
 - It starts with what costs least to lose: compiler intermediates and display caches of apps, gathered from all projects. If that is not enough, it offers output nobody used for 7 days.
-- The button opens a list of places and sizes. Nothing is deleted until you confirm it there.
+- The button opens a list of places and sizes. You can look at every place, and nothing is deleted until you confirm it there.
 - These items are **not held in custody and cannot be restored**. Holding them would keep them on the same drive and free nothing.
-- Anything being built, anything changed since the scan, and files you put there yourself stay.
+- Anything being built, anything changed since the scan, and files you put into `target/` yourself stay. A cache known only by its name is not deleted here unless it lies in a folder for app data, such as `AppData`.
 
 </details>
 
@@ -120,6 +120,7 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 - **Restore** puts an item back. If something newer has the same name, nothing is replaced and the item stays in custody.
 - **Free Now** deletes an item permanently after a confirmation.
 - Free space does not grow while items are held. Items older than 7 days are deleted permanently the next time U.N. Storage opens, and the release is recorded in **History**.
+- Items that changed while they were held, and items that could not go back, are not deleted after 7 days. They are marked **Kept**, and you decide whether to restore them or free the space.
 - Items inside WSL2 go to that distribution's own Trash.
 - `unstorage custody` lists held items; `unstorage custody restore <id>` moves one back.
 

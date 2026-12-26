@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 use unstorage_core::CUSTODY_DIR_NAME;
 
-use crate::disposal::{Part, current_unix_secs, inspect, plan_disposal, remove_unit};
+use crate::disposal::{Part, current_unix_secs, inspect, newest_unix_secs, plan_disposal, remove_unit};
 use crate::executor::{is_symlink_or_reparse, refuse_protected_path};
 
 pub const CUSTODY_DAYS: i64 = 7;
@@ -27,6 +27,8 @@ pub struct CustodyEntry {
 	pub held_at_unix_secs: i64,
 	pub expires_at_unix_secs: i64,
 	pub bytes: u64,
+	/// Stays until the user decides: it could not go back, or it changed in custody.
+	pub kept: bool,
 	/// Original path of each payload slot, by slot number.
 	units: Vec<PathBuf>,
 }
@@ -48,10 +50,10 @@ impl CustodyEntry {
 		(self.expires_at_unix_secs - now_unix_secs + 86_399).div_euclid(86_400).max(0)
 	}
 
-	/// A clock that jumped behind the hold time never makes an item due.
+	/// A clock that jumped behind the hold time never makes an item due, and neither does time alone once it is kept.
 	#[must_use]
 	pub fn is_due(&self, now_unix_secs: i64) -> bool {
-		now_unix_secs >= self.held_at_unix_secs && now_unix_secs >= self.expires_at_unix_secs
+		!self.kept && now_unix_secs >= self.held_at_unix_secs && now_unix_secs >= self.expires_at_unix_secs
 	}
 
 	fn slot(&self, index: usize) -> PathBuf {
@@ -60,6 +62,39 @@ impl CustodyEntry {
 
 	fn stored(&self, index: usize) -> Option<PathBuf> {
 		Some(self.slot(index).join(self.units.get(index)?.file_name()?))
+	}
+
+	/// Something was written into the item after it was held. Unreadable parts count as changed.
+	fn changed(&self) -> bool {
+		let mut bytes = 0_u64;
+		let mut open: Vec<PathBuf> = self.present().into_iter().map(|(_, stored, _)| stored).collect();
+		while let Some(path) = open.pop() {
+			let Ok(meta) = fs::symlink_metadata(&path) else {
+				return true;
+			};
+			if meta.is_dir() && !is_symlink_or_reparse(&meta) {
+				let Ok(entries) = fs::read_dir(&path).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) else {
+					return true;
+				};
+				open.extend(entries.iter().map(fs::DirEntry::path));
+			} else if !meta.file_type().is_symlink() {
+				// Releasing a part that was in use changes folders, so only files tell.
+				if newest_unix_secs(&meta) > self.held_at_unix_secs {
+					return true;
+				}
+				bytes = bytes.saturating_add(meta.len());
+			}
+		}
+		// Older files that were moved in keep their dates, but not the total.
+		bytes > self.bytes
+	}
+
+	fn keep(&mut self) {
+		if !self.kept {
+			self.kept = true;
+			// Without a record of it, the next start checks again.
+			let _ = write_record(self);
+		}
 	}
 
 	/// Slots that still hold something, as `(slot, stored path, original path)`.
@@ -128,7 +163,7 @@ impl CustodyStore {
 
 	pub(crate) fn hold_part(&self, target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<HoldReport, String> {
 		refuse_protected_path(target)?;
-		let plan = plan_disposal(target, scanned_at_unix_secs, part)?;
+		let mut plan = plan_disposal(target, scanned_at_unix_secs, part)?;
 		let root = self.root_for(target)?;
 		if root.starts_with(target) {
 			return Err(format!("`{}` には預かり場所が入っているため、動かしていません", target.display()));
@@ -140,13 +175,15 @@ impl CustodyStore {
 			held_at_unix_secs: now,
 			expires_at_unix_secs: now + CUSTODY_DAYS * 86_400,
 			bytes: plan.bytes,
-			units: plan.units,
+			units: std::mem::take(&mut plan.units),
+			kept: false,
 		};
 		if let Err(e) = write_record(&entry).and_then(|()| self.remember_root(&root)) {
 			discard_empty_entry(&entry);
 			return Err(e);
 		}
 
+		plan.inner_locks.clear();
 		let mut first_error = None;
 		let mut locked_count = 0_usize;
 		for (i, original) in entry.units.iter().enumerate() {
@@ -203,7 +240,7 @@ impl CustodyStore {
 	/// Moves an entry back to where it came from. Existing files are never replaced.
 	///
 	/// # Errors
-	/// Returns a reason when at least one part could not go back; that part stays in custody.
+	/// Returns a reason when at least one part could not go back; that part stays in custody and is no longer released on its own.
 	pub fn restore(&self, entry: &CustodyEntry) -> Result<(), String> {
 		self.ensure_owned(entry)?;
 		let parts = entry.present();
@@ -234,6 +271,7 @@ impl CustodyStore {
 			discard_empty_entry(entry);
 		}
 		if let Some(first) = problems.first() {
+			entry.clone().keep();
 			return Err(if problems.len() > 1 {
 				format!("{first} ほか {} 件", problems.len() - 1)
 			} else {
@@ -263,12 +301,14 @@ impl CustodyStore {
 		Ok(report)
 	}
 
-	/// Releases every entry whose seven days are over.
+	/// Releases every entry whose seven days are over, except items that changed in custody. Those stay from now on.
 	#[must_use]
 	pub fn release_due(&self, now_unix_secs: i64) -> ReleaseReport {
 		let mut total = ReleaseReport::default();
-		for entry in self.entries().iter().filter(|e| e.is_due(now_unix_secs)) {
-			if let Ok(one) = self.release(entry) {
+		for mut entry in self.entries().into_iter().filter(|e| e.is_due(now_unix_secs)) {
+			if entry.changed() {
+				entry.keep();
+			} else if let Ok(one) = self.release(&entry) {
 				total.freed_bytes = total.freed_bytes.saturating_add(one.freed_bytes);
 				total.in_use_count += one.in_use_count;
 				total.released.extend(one.released);
@@ -387,6 +427,7 @@ fn write_record(entry: &CustodyEntry) -> Result<(), String> {
 		"expires_at": entry.expires_at_unix_secs,
 		"bytes": entry.bytes,
 		"units": units,
+		"kept": entry.kept,
 	});
 	let partial = entry.dir.join("custody.json.tmp");
 	let written = fs::File::create(&partial)
@@ -422,6 +463,7 @@ fn read_record(dir: &Path) -> Option<CustodyEntry> {
 		held_at_unix_secs: record.get("held_at")?.as_i64()?,
 		expires_at_unix_secs: record.get("expires_at")?.as_i64()?,
 		bytes: record.get("bytes")?.as_u64()?,
+		kept: record.get("kept").and_then(Value::as_bool).unwrap_or(false),
 		units,
 	})
 }
@@ -486,6 +528,29 @@ mod tests {
 	}
 
 	#[test]
+	fn time_never_takes_what_could_not_go_back_or_changed() {
+		const LATER: i64 = 8 * 86_400;
+		let fx = Fixture::new("kept");
+		fx.hold();
+		let now = current_unix_secs();
+		let entry = fx.store.entries().remove(0);
+		// The same length, only newer.
+		let file = entry.present()[0].1.join("deep").join("a.bin");
+		let at = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+		fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+		assert_eq!(fx.store.release_due(now + LATER), ReleaseReport::default());
+		assert!(fx.store.entries()[0].kept && file.exists());
+
+		let fx = Fixture::new("stuck");
+		let entry = fx.hold();
+		fs::create_dir(fx.cache()).unwrap();
+		assert!(fx.store.restore(&entry).is_err());
+		assert_eq!(fx.store.release_due(now + LATER), ReleaseReport::default());
+		// The user may still let it go.
+		assert_eq!(fx.store.release(&fx.store.entries()[0]).unwrap().released.len(), 1);
+	}
+
+	#[test]
 	fn only_due_items_are_released() {
 		let fx = Fixture::new("due");
 		let entry = fx.hold();
@@ -513,6 +578,7 @@ mod tests {
 		let fx = Fixture::new("foreign");
 		let entry = fx.hold();
 		let outside = CustodyEntry {
+			kept: false,
 			dir: fx.base.join("elsewhere"),
 			..entry.clone()
 		};

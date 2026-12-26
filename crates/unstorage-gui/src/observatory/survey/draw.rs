@@ -967,7 +967,7 @@ impl State {
 		);
 
 		match self.active_tab {
-			WorkspaceTab::Basket => self.draw_step3_basket_studio(c, w, h, self.basket_offset, self.prefer_direct_delete, p),
+			WorkspaceTab::Basket => self.draw_step3_basket_studio(c, w, h, self.basket_offset, self.deletes_directly(), p),
 			WorkspaceTab::Disk => self.draw_disc_tab(c, w, h, p),
 			WorkspaceTab::Custody => self.draw_custody_tab(c, w, h, p),
 			WorkspaceTab::History => self.draw_history_tab(c, w, h, p),

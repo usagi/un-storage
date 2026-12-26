@@ -58,7 +58,7 @@ impl Default for AppSettings {
 	}
 }
 
-/// One lossless item record written to `runs/run-<timestamp>.jsonl`.
+/// One item record written to `runs/run-<timestamp>.jsonl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExecutedItemLog {
 	pub status: String,
@@ -272,6 +272,11 @@ pub(super) fn write_run_detail_log_to(base_dir: &Path, timestamp_unix: i64, item
 		.write(true)
 		.open(&path)
 		.map_err(|e| e.to_string())?;
+	write_items(&mut file, items)?;
+	Ok(path)
+}
+
+fn write_items(file: &mut fs::File, items: &[ExecutedItemLog]) -> Result<(), String> {
 	for item in items {
 		let mut map = serde_json::Map::new();
 		map.insert("status".to_owned(), Value::from(item.status.as_str()));
@@ -284,13 +289,137 @@ pub(super) fn write_run_detail_log_to(base_dir: &Path, timestamp_unix: i64, item
 		let line = serde_json::to_string(&Value::Object(map)).map_err(|e| e.to_string())?;
 		writeln!(file, "{line}").map_err(|e| e.to_string())?;
 	}
-	Ok(path)
+	Ok(())
 }
 
-pub(super) fn append_execution_log(entry: &ExecutionLogEntry) {
-	if let Some(dir) = app_data_dir() {
-		let _ = append_execution_log_to(&dir.join("history.jsonl"), entry);
+const UNFINISHED: &str = "part";
+const STARTED: &str = "started";
+
+/// Log of a running cleanup. Every line reaches the file at once, so it tells how far a run came that ended early.
+/// A cleanup never waits for its log: on a full drive, freeing space matters more.
+#[derive(Debug)]
+pub(super) struct RunLog {
+	path: PathBuf,
+	file: Option<fs::File>,
+}
+
+impl RunLog {
+	pub fn start(timestamp_unix: i64) -> Self {
+		app_data_dir().map_or_else(
+			|| Self {
+				path: PathBuf::new(),
+				file: None,
+			},
+			|dir| Self::start_in(&dir, timestamp_unix),
+		)
 	}
+
+	pub fn start_in(base_dir: &Path, timestamp_unix: i64) -> Self {
+		let runs = base_dir.join("runs");
+		let path = runs.join(format!("run-{timestamp_unix}.{UNFINISHED}"));
+		let file = fs::create_dir_all(&runs).and_then(|()| OpenOptions::new().create_new(true).write(true).open(&path));
+		Self { path, file: file.ok() }
+	}
+
+	/// Notes what is about to be touched.
+	pub fn begin(&mut self, path: &str) {
+		self.push(&ExecutedItemLog {
+			status: STARTED.to_owned(),
+			action: "pending".to_owned(),
+			path: path.to_owned(),
+			bytes: 0,
+			error: None,
+		});
+	}
+
+	pub fn push(&mut self, item: &ExecutedItemLog) {
+		if let Some(file) = &mut self.file
+			&& write_items(file, std::slice::from_ref(item)).is_err()
+		{
+			self.file = None;
+		}
+	}
+
+	/// Closes the log and returns its path, or `None` when a part of it could not be written.
+	pub fn finish(self) -> Option<String> {
+		let complete = self.file.is_some();
+		drop(self.file);
+		let done = finished_name(&self.path);
+		fs::rename(&self.path, &done).ok()?;
+		complete.then(|| done.to_string_lossy().into_owned())
+	}
+}
+
+fn finished_name(unfinished: &Path) -> PathBuf {
+	let mut done = unfinished.with_extension("jsonl");
+	let stem = unfinished.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+	let mut seq = 1_u32;
+	while done.exists() {
+		done.set_file_name(format!("{stem}-{seq}.jsonl"));
+		seq = seq.saturating_add(1);
+	}
+	done
+}
+
+/// Enters runs that ended with the app, not by themselves, into the history. Returns how many there were.
+pub(super) fn recover_interrupted_runs(base_dir: &Path, reason: &str) -> usize {
+	let runs = fs::read_dir(base_dir.join("runs"))
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|e| e.path());
+	let mut found = 0;
+	for path in runs.filter(|p| p.extension().is_some_and(|e| e == UNFINISHED)) {
+		let mut entry = ExecutionLogEntry {
+			timestamp_unix: path
+				.file_stem()
+				.and_then(|s| s.to_str()?.strip_prefix("run-")?.parse().ok())
+				.unwrap_or(0),
+			first_error: Some(reason.to_owned()),
+			..ExecutionLogEntry::default()
+		};
+		let text = fs::read_to_string(&path).unwrap_or_default();
+		let mut open = None;
+		for item in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+			let field = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+			let bytes = item.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+			if entry.sample_paths.len() < 12 && field("status") != STARTED {
+				entry.sample_paths.push(field("path"));
+			}
+			match field("status").as_str() {
+				STARTED => {
+					open = Some(field("path"));
+					continue;
+				}
+				"ok" => entry.ok_count += 1,
+				_ => entry.failed_count += 1,
+			}
+			open = None;
+			match field("action").as_str() {
+				"delete_direct" | "compact_vhdx" => entry.freed_bytes += bytes,
+				"hold_custody" => entry.held_bytes += bytes,
+				"move_to_trash" => entry.trash_bytes += bytes,
+				"move_to_archive" => entry.archive_bytes += bytes,
+				_ => {}
+			}
+		}
+		if let Some(cut_off) = open {
+			entry.failed_count += 1;
+			entry.sample_paths.insert(0, cut_off);
+		}
+		let done = finished_name(&path);
+		if fs::rename(&path, &done).is_ok() {
+			entry.detail_log_path = Some(done.to_string_lossy().into_owned());
+			let _ = append_execution_log_to(&base_dir.join("history.jsonl"), &entry);
+			found += 1;
+		}
+	}
+	found
+}
+
+/// Returns whether the entry was saved.
+pub(super) fn append_execution_log(entry: &ExecutionLogEntry) -> bool {
+	app_data_dir().is_some_and(|dir| append_execution_log_to(&dir.join("history.jsonl"), entry).is_ok())
 }
 
 pub(super) fn append_execution_log_to(path: &Path, entry: &ExecutionLogEntry) -> Result<(), String> {

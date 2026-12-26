@@ -460,7 +460,7 @@ fn cmd_suggest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 	);
 
 	println!(
-		"U.N. Storage Transparent Discovery (`{}` · {} insights · zero file contents read):",
+		"U.N. Storage Transparent Discovery (`{}` · {} insights):",
 		tree.root_path,
 		insights.len()
 	);
@@ -995,10 +995,14 @@ fn cmd_custody(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 			let now = current_unix_secs();
 			for e in &entries {
 				println!(
-					"{}  {:>10}  {} day(s) left  {}",
+					"{}  {:>10}  {}  {}",
 					e.id(),
 					format_bytes(e.bytes),
-					e.days_left(now),
+					if e.kept {
+						"kept".to_owned()
+					} else {
+						format!("{} day(s) left", e.days_left(now))
+					},
 					e.original.display()
 				);
 			}

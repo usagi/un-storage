@@ -9,16 +9,27 @@ use super::*;
 use unstorage_core::{ReliefPlan, ReliefStep, is_low_on_space, plan_relief};
 
 pub(super) const CARD_H: f32 = 128.;
-const LISTED: usize = 7;
+const LISTED: usize = 10;
 
 #[derive(Default)]
 pub(super) struct Relief {
 	key: Option<(usize, usize, usize)>,
 	plan: Option<ReliefPlan>,
 	running: bool,
+	/// First place shown in the confirmation.
+	first: usize,
 }
 
 impl Relief {
+	pub(super) const fn show_from_top(&mut self) {
+		self.first = 0;
+	}
+
+	pub(super) fn scroll(&mut self, by: isize) {
+		let places = self.plan.as_ref().map_or(0, |p| p.nodes.len());
+		self.first = self.first.saturating_add_signed(by).min(places.saturating_sub(LISTED));
+	}
+
 	/// Whether the cleanup that just ended was this one.
 	pub(super) fn finish(&mut self) -> bool {
 		std::mem::take(&mut self.running)
@@ -101,9 +112,11 @@ impl State {
 		let Some((d, plan)) = self.data.clone().and_then(|d| self.relief_plan(&d).map(|plan| (d, plan))) else {
 			return;
 		};
-		// Never hide a single place behind "1 more".
-		let listed = if plan.nodes.len() <= LISTED + 1 { plan.nodes.len() } else { LISTED };
-		let rows = listed + usize::from(plan.nodes.len() > listed);
+		// Every place can be looked at before confirming.
+		let places = plan.nodes.len();
+		let first = self.relief.first.min(places.saturating_sub(LISTED));
+		let last = (first + LISTED).min(places);
+		let rows = last - first + usize::from(places > LISTED);
 		let modal_w = (w - 80.).clamp(560., 760.);
 		let modal_h = 156. + rows as f32 * 26.;
 		let box_r = area((w - modal_w) * 0.5, ((h - modal_h) * 0.5).max(20.), modal_w, modal_h);
@@ -115,18 +128,20 @@ impl State {
 		text(c, x, box_r.y + 16., tw, 15., p.ink, title, 0.);
 		let size_of = |n: Id| d.t.allocated_bytes[n.0 as usize];
 		let mut y = box_r.y + 48.;
-		for &n in &plan.nodes[..listed] {
+		for &n in &plan.nodes[first..last] {
 			let path = fit_path_middle(c, &d.path(n), 12., tw - 110.);
 			text(c, x, y, tw - 110., 12., p.ink, path, 0.);
 			text(c, box_r.right() - 122., y, 100., 12., p.ink, size(size_of(n)), 1.);
 			y += 26.;
 		}
-		if plan.nodes.len() > listed {
-			let rest = &plan.nodes[listed..];
-			let bytes = rest.iter().map(|&n| size_of(n)).sum();
-			let label = i18n::fmt(Msg::ReliefMoreFmt, &[("n", &rest.len().to_string())]);
-			text(c, x, y, tw - 110., 12., p.dim, label, 0.);
-			text(c, box_r.right() - 122., y, 100., 12., p.dim, size(bytes), 1.);
+		if places > LISTED {
+			let shown = [
+				("from", (first + 1).to_string()),
+				("to", last.to_string()),
+				("n", places.to_string()),
+			];
+			let label = i18n::fmt(Msg::ReliefScrollFmt, &shown.each_ref().map(|(k, v)| (*k, v.as_str())));
+			text(c, x, y, tw, 12., p.dim, label, 0.);
 			y += 26.;
 		}
 		text(c, x, y + 4., tw, 12.5, p.dim, i18n::msg(Msg::ReliefConfirmDesc), 0.);

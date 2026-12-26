@@ -339,7 +339,7 @@ impl ApplicationHandler<Answer> for App {
 		}
 	}
 
-	fn user_event(&mut self, _: &ActiveEventLoop, out: Answer) {
+	fn user_event(&mut self, el: &ActiveEventLoop, out: Answer) {
 		if matches!(out, Ok(Output::ActivateWindow)) {
 			if let Some(w) = &self.window {
 				w.set_minimized(false);
@@ -349,6 +349,13 @@ impl ApplicationHandler<Answer> for App {
 			return;
 		}
 		self.state.finish(out);
+		self.state.show_next_notice();
+		if self.state.may_close() {
+			self.capture_geometry();
+			self.state.persist_settings();
+			el.exit();
+			return;
+		}
 		if let Some(w) = &self.window {
 			w.set_title(i18n::msg(Msg::WindowTitle));
 			w.request_redraw();
@@ -371,7 +378,9 @@ impl ApplicationHandler<Answer> for App {
 				return;
 			}
 			WindowEvent::CloseRequested => {
-				if self.state.job.as_ref().is_some_and(|j| j.m.phase.load(Relaxed) == 5) {
+				if self.state.close_when_done() {
+					w.request_redraw();
+				} else if self.state.job.as_ref().is_some_and(|j| j.m.phase.load(Relaxed) == 5) {
 					self.state.notice = "Saving .unsnap…".into();
 				} else {
 					self.capture_geometry();

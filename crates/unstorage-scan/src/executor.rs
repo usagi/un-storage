@@ -19,8 +19,9 @@ use unstorage_core::{
 	plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath},
 };
 
+use crate::archive::copy_and_verify;
 use crate::custody::CustodyStore;
-use crate::disposal::{Part, current_unix_secs, inspect, plan_disposal, remove_unit};
+use crate::disposal::{Part, current_unix_secs, plan_disposal, remove_unit};
 use crate::volumes::{query_volume_identity, query_volume_space};
 
 /// Controls live disk preflight validation strictness.
@@ -711,36 +712,11 @@ pub fn empty_system_recycle_bin(drive_or_root: &Path) -> Result<u64, String> {
 			.creation_flags(CREATE_NO_WINDOW)
 			.output();
 
-		// Also sweep any unlocked orphan `$I*` / `$R*` files in accessible SID folders while keeping `desktop.ini` intact.
-		if let Ok(sids) = fs::read_dir(&bin_root) {
-			for sid_entry in sids.flatten() {
-				let sid_path = sid_entry.path();
-				if sid_path.is_dir()
-					&& let Ok(items) = fs::read_dir(&sid_path)
-				{
-					for item in items.flatten() {
-						if item.file_name().to_string_lossy().eq_ignore_ascii_case("desktop.ini") {
-							continue;
-						}
-						let p = item.path();
-						if let Ok(m) = fs::symlink_metadata(&p)
-							&& !is_symlink_or_reparse(&m)
-						{
-							if m.is_dir() {
-								let _ = sweep_dir_contents_non_following(&p);
-								let _ = fs::remove_dir(&p);
-							} else {
-								let _ = fs::remove_file(&p);
-							}
-						}
-					}
-				}
-			}
-		}
-
 		let after_bytes = sum_dir_bytes_skipping_desktop_ini(&bin_root);
 		if before_bytes > (16 << 20) && after_bytes >= before_bytes {
-			return Err(format!("{upper}: ドライブのごみ箱内のファイルが使用中のため消去できませんでした"));
+			return Err(format!(
+				"{upper}: ドライブのごみ箱を空にできませんでした。使用中か、ほかの利用者の物です"
+			));
 		}
 		Ok(after_bytes)
 	}
@@ -757,7 +733,9 @@ pub fn empty_system_recycle_bin(drive_or_root: &Path) -> Result<u64, String> {
 		for sub in ["files", "info"] {
 			let dir = home_trash.join(sub);
 			if dir.is_dir() {
-				let _ = sweep_dir_contents_non_following(&dir);
+				for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+					let _ = remove_unit(&entry.path());
+				}
 			}
 		}
 		Ok(sum_dir_bytes_skipping_desktop_ini(&home_trash.join("files")))
@@ -1010,6 +988,20 @@ if [ -n "$CHANGED" ]; then
 	echo "走査の後に変わったため残しました: $CHANGED" >&2
 	exit 4
 fi
+if command -v flock >/dev/null 2>&1; then
+	BUSY="$(
+		UP="$(dirname -- "$TARGET")"
+		for LOCK in "$UP"/.cargo*-lock "$(dirname -- "$UP")"/.cargo*-lock; do
+			[ ! -f "$LOCK" ] || flock -n -E 9 "$LOCK" true 2>/dev/null || [ $? -ne 9 ] || echo "$LOCK"
+		done
+		find "$TARGET" -maxdepth 3 -type f -name '.cargo*lock' -exec sh -c \
+			'for f; do flock -n -E 9 "$f" true 2>/dev/null || [ $? -ne 9 ] || echo "$f"; done' sh {} +
+	)"
+	if [ -n "$BUSY" ]; then
+		echo "ビルド中のため残しました: $BUSY" >&2
+		exit 6
+	fi
+fi
 if [ "$REPOS" != allow ]; then
 	REPO="$(find "$TARGET" \( -name .git -o -name .hg -o -name .svn \) -print -quit)"
 	if [ -n "$REPO" ]; then
@@ -1121,23 +1113,10 @@ fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, distro: &str, guest_
 		return Err(format!("destination `{}` already exists", dst_path.display()));
 	}
 	let copy_started = current_unix_secs();
-	let meta = fs::symlink_metadata(unc_src).map_err(|e| format!("cannot access WSL path `{}`: {e}", unc_src.display()))?;
-	if is_symlink_or_reparse(&meta) {
-		return Err(format!("refusing to archive WSL symlink `{guest_path}`"));
-	}
 	if let Some(parent) = dst_path.parent() {
 		fs::create_dir_all(parent).map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
 	}
-	if meta.is_dir() {
-		copy_dir_verified(unc_src, dst_path)?;
-	} else {
-		let expected = meta.len();
-		let copied = fs::copy(unc_src, dst_path).map_err(|e| format!("WSL archive copy failed: {e}"))?;
-		if copied != expected {
-			let _ = fs::remove_file(dst_path);
-			return Err(format!("WSL archive copy size mismatch ({copied} != {expected})"));
-		}
-	}
+	copy_and_verify(unc_src, dst_path)?;
 	delete_wsl_guest_path_guarded(distro, guest_path, copy_started, true)
 }
 
@@ -1388,54 +1367,6 @@ pub(crate) fn refuse_protected_path(target: &Path) -> Result<(), String> {
 	Ok(())
 }
 
-fn sweep_dir_contents_non_following(dir: &Path) -> Result<(u64, usize), String> {
-	let entries = fs::read_dir(dir).map_err(|e| format!("cannot read `{}`: {e}", dir.display()))?;
-	let mut freed = 0_u64;
-	let mut locked = 0_usize;
-
-	for entry_res in entries {
-		let Ok(entry) = entry_res else {
-			locked += 1;
-			continue;
-		};
-		let path = entry.path();
-		let Ok(meta) = fs::symlink_metadata(&path) else {
-			locked += 1;
-			continue;
-		};
-		let name_low = entry.file_name().to_string_lossy().to_ascii_lowercase();
-		if matches!(name_low.as_str(), ".git" | ".svn" | ".hg") {
-			locked += 1;
-			continue;
-		}
-		if is_symlink_or_reparse(&meta) {
-			// Never descend into symlinks or junctions!
-			locked += 1;
-			continue;
-		}
-		if meta.is_dir() {
-			match sweep_dir_contents_non_following(&path) {
-				Ok((sub_freed, sub_locked)) => {
-					freed = freed.saturating_add(sub_freed);
-					locked += sub_locked;
-					if sub_locked == 0 && fs::remove_dir(&path).is_err() {
-						locked += 1;
-					}
-				}
-				Err(_) => locked += 1,
-			}
-		} else {
-			let len = meta.len();
-			if fs::remove_file(&path).is_ok() {
-				freed = freed.saturating_add(len);
-			} else {
-				locked += 1;
-			}
-		}
-	}
-	Ok((freed, locked))
-}
-
 /// Moves `target` to the OS Trash / Recycle Bin without EVER falling back to permanent deletion.
 ///
 /// # Errors
@@ -1446,7 +1377,7 @@ pub fn move_path_to_system_trash(target: &Path, scanned_at_unix_secs: i64) -> Re
 }
 
 fn trash_part(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<RemovalReport, String> {
-	let plan = plan_disposal(target, scanned_at_unix_secs, part)?;
+	let mut plan = plan_disposal(target, scanned_at_unix_secs, part)?;
 	let mut report = RemovalReport {
 		bytes: plan.bytes,
 		kept_count: plan.kept.len(),
@@ -1456,7 +1387,12 @@ fn trash_part(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<Re
 	#[cfg(windows)]
 	{
 		crate::disposal::ensure_recycle_bin_fits(target, plan.bytes)?;
-		let sizes: Vec<u64> = plan.units.iter().map(|u| inspect(u, i64::MAX, true).unwrap_or(0)).collect();
+		let sizes: Vec<u64> = plan
+			.units
+			.iter()
+			.map(|u| crate::disposal::inspect(u, i64::MAX, true).unwrap_or(0))
+			.collect();
+		plan.inner_locks.clear();
 		let failure = move_to_windows_recycle_bin(&plan.units).err();
 		for (unit, size) in plan.units.iter().zip(sizes) {
 			if fs::symlink_metadata(unit).is_ok() {
@@ -1475,6 +1411,7 @@ fn trash_part(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<Re
 	#[cfg(not(windows))]
 	{
 		let trash_root = resolve_unix_trash_dir(target)?;
+		plan.inner_locks.clear();
 		for unit in &plan.units {
 			report.trash_info_path = Some(move_to_freedesktop_trash_dir(unit, &trash_root, current_unix_secs())?);
 		}
@@ -1643,47 +1580,12 @@ pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<(), Str
 		return Ok(());
 	}
 
-	// Cross-volume path: verified recursive copy followed by source removal ONLY after 100% byte match
-	let copy_started = current_unix_secs();
-	if meta.is_dir() {
-		copy_dir_verified(source, destination)?;
-		inspect(source, copy_started, true).map_err(|r| format!("コピー中に元のフォルダーが変わったため、元も残しました: {r}"))?;
-		fs::remove_dir_all(source).map_err(|e| format!("copied to archive, but failed removing source dir: {e}"))?;
-	} else {
-		let expected_len = meta.len();
-		let copied = fs::copy(source, destination).map_err(|e| format!("archive copy failed: {e}"))?;
-		if copied != expected_len {
-			let _ = fs::remove_file(destination);
-			return Err(format!("archive copy size mismatch ({copied} != {expected_len})"));
-		}
-		fs::remove_file(source).map_err(|e| format!("copied to archive, but failed removing source file: {e}"))?;
-	}
-	Ok(())
-}
-
-fn copy_dir_verified(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
-	fs::create_dir_all(dst_dir).map_err(|e| format!("cannot create `{}`: {e}", dst_dir.display()))?;
-	let entries = fs::read_dir(src_dir).map_err(|e| format!("cannot read `{}`: {e}", src_dir.display()))?;
-	for entry_res in entries {
-		let entry = entry_res.map_err(|e| format!("dir entry error in `{}`: {e}", src_dir.display()))?;
-		let child_src = entry.path();
-		let meta = fs::symlink_metadata(&child_src).map_err(|e| format!("stat error on `{}`: {e}", child_src.display()))?;
-		if is_symlink_or_reparse(&meta) {
-			return Err(format!(
-				"refusing to copy nested symlink/junction `{}` during archive move",
-				child_src.display()
-			));
-		}
-		let child_dst = dst_dir.join(entry.file_name());
-		if meta.is_dir() {
-			copy_dir_verified(&child_src, &child_dst)?;
-		} else {
-			let expected = meta.len();
-			let copied = fs::copy(&child_src, &child_dst).map_err(|e| format!("copy failed on `{}`: {e}", child_src.display()))?;
-			if copied != expected {
-				return Err(format!("copy size mismatch on `{}` ({copied} != {expected})", child_src.display()));
-			}
-		}
+	let left = copy_and_verify(source, destination)?.remove_original();
+	if left > 0 {
+		return Err(format!(
+			"`{}` へ写しましたが、使用中か新しくできた物があるため、元の {left} 件は残しました",
+			destination.display()
+		));
 	}
 	Ok(())
 }

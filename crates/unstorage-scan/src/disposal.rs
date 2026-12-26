@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use unstorage_core::CUSTODY_DIR_NAME;
 
+use crate::archive::device;
 use crate::executor::is_symlink_or_reparse;
 use crate::old_builds::find_old_builds;
 
@@ -24,6 +25,7 @@ pub enum KeepReason {
 	SpecialEntry(PathBuf),
 	CustodyInside(PathBuf),
 	BuildRunning(PathBuf),
+	OtherFileSystem(PathBuf),
 	Unreadable(PathBuf),
 }
 
@@ -36,6 +38,7 @@ impl fmt::Display for KeepReason {
 			Self::SpecialEntry(p) => write!(f, "クラウド同期などの特別なファイルがあるため残しました（{}）", p.display()),
 			Self::CustodyInside(p) => write!(f, "預かり中の物が中にあるため残しました（{}）", p.display()),
 			Self::BuildRunning(p) => write!(f, "ビルド中のため残しました（{}）", p.display()),
+			Self::OtherFileSystem(p) => write!(f, "別のドライブが中にあるため残しました（{}）", p.display()),
 			Self::Unreadable(p) => write!(f, "中を確かめられないため残しました（{}）", p.display()),
 		}
 	}
@@ -47,8 +50,10 @@ pub(crate) struct Disposal {
 	pub units: Vec<PathBuf>,
 	pub bytes: u64,
 	pub kept: Vec<KeepReason>,
-	/// Locks that make a build started meanwhile wait until the removal is over.
+	/// Locks around the item. A build started meanwhile waits until the removal is over.
 	pub build_locks: Vec<File>,
+	/// The same for locks inside the item. A folder cannot be renamed while they are held.
+	pub inner_locks: Vec<File>,
 }
 
 /// Which part of an item goes.
@@ -60,8 +65,10 @@ pub(crate) enum Part {
 }
 
 fn plan_old_builds(target: &Path, scanned_at_unix_secs: i64) -> Result<Disposal, String> {
+	let (build_locks, inner_locks) = hold_build_locks(target).map_err(|r| r.to_string())?;
 	let mut plan = Disposal {
-		build_locks: hold_build_locks(target).map_err(|r| r.to_string())?,
+		build_locks,
+		inner_locks,
 		..Disposal::default()
 	};
 	for folder in find_old_builds(target)? {
@@ -99,7 +106,7 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 		.map_or_else(String::new, |n| n.to_string_lossy().to_ascii_lowercase());
 	let mut plan = Disposal::default();
 	if !(meta.is_dir() && is_shared_container(&name)) {
-		plan.build_locks = hold_build_locks(target).map_err(|r| r.to_string())?;
+		(plan.build_locks, plan.inner_locks) = hold_build_locks(target).map_err(|r| r.to_string())?;
 		plan.bytes = inspect(target, scanned_at_unix_secs, false).map_err(|r| r.to_string())?;
 		plan.units.push(target.to_path_buf());
 		return Ok(plan);
@@ -119,8 +126,9 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 		let path = entry.path();
 		let checked = hold_build_locks(&path).and_then(|locks| Ok((locks, inspect(&path, idle_cutoff, false)?)));
 		match checked {
-			Ok((locks, bytes)) => {
-				plan.build_locks.extend(locks);
+			Ok(((around, inside), bytes)) => {
+				plan.build_locks.extend(around);
+				plan.inner_locks.extend(inside);
 				plan.bytes = plan.bytes.saturating_add(bytes);
 				plan.units.push(path);
 			}
@@ -137,8 +145,8 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 	Ok(plan)
 }
 
-/// Refuses `target` while Cargo builds in it or around it. Returns the surrounding locks, now held by us.
-fn hold_build_locks(target: &Path) -> Result<Vec<File>, KeepReason> {
+/// Refuses `target` while Cargo builds in it or around it. Returns the locks around and inside it, now held by us.
+fn hold_build_locks(target: &Path) -> Result<(Vec<File>, Vec<File>), KeepReason> {
 	const LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 	/// `target/<triple>/<profile>/<part>` is the deepest item, `target/` the highest.
 	const LEVELS: usize = 2;
@@ -157,11 +165,12 @@ fn hold_build_locks(target: &Path) -> Result<Vec<File>, KeepReason> {
 		}
 		Ok(held)
 	};
+	let mut inner = Vec::new();
 	let mut inside = vec![target.to_path_buf()];
 	for level in 0..=LEVELS {
 		let mut next = Vec::new();
 		for dir in &inside {
-			drop(try_lock(dir)?);
+			inner.extend(try_lock(dir)?);
 			if level < LEVELS && (level == 0 || !dir.join(LOCKS[0]).exists()) {
 				let below = fs::read_dir(dir).into_iter().flatten().flatten();
 				next.extend(below.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
@@ -173,12 +182,25 @@ fn hold_build_locks(target: &Path) -> Result<Vec<File>, KeepReason> {
 	for dir in target.ancestors().skip(1).take(LEVELS) {
 		held.extend(try_lock(dir)?);
 	}
-	Ok(held)
+	Ok((held, inner))
 }
 
 /// Returns the logical size of `path` when nothing under it is newer than `cutoff`, foreign to cleanup, or unreadable.
 pub(crate) fn inspect(path: &Path, cutoff_unix_secs: i64, allow_repositories: bool) -> Result<u64, KeepReason> {
 	let meta = fs::symlink_metadata(path).map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
+	inspect_on(path, &meta, device(&meta), cutoff_unix_secs, allow_repositories)
+}
+
+fn inspect_on(
+	path: &Path,
+	meta: &fs::Metadata,
+	home: Option<u64>,
+	cutoff_unix_secs: i64,
+	allow_repositories: bool,
+) -> Result<u64, KeepReason> {
+	if device(meta) != home {
+		return Err(KeepReason::OtherFileSystem(path.to_path_buf()));
+	}
 	if path.file_name().is_some_and(|n| n == CUSTODY_DIR_NAME) {
 		return Err(KeepReason::CustodyInside(path.to_path_buf()));
 	}
@@ -189,13 +211,13 @@ pub(crate) fn inspect(path: &Path, cutoff_unix_secs: i64, allow_repositories: bo
 	{
 		return Err(KeepReason::RepositoryInside(path.to_path_buf()));
 	}
-	if newest_unix_secs(&meta) > cutoff_unix_secs {
+	if newest_unix_secs(meta) > cutoff_unix_secs {
 		return Err(KeepReason::ChangedSinceScan(path.to_path_buf()));
 	}
 	if meta.file_type().is_symlink() {
 		return Ok(0);
 	}
-	if is_symlink_or_reparse(&meta) {
+	if is_symlink_or_reparse(meta) {
 		return Err(KeepReason::SpecialEntry(path.to_path_buf()));
 	}
 	if !meta.is_dir() {
@@ -204,23 +226,32 @@ pub(crate) fn inspect(path: &Path, cutoff_unix_secs: i64, allow_repositories: bo
 	let mut total = 0_u64;
 	for entry in fs::read_dir(path).map_err(|_| KeepReason::Unreadable(path.to_path_buf()))? {
 		let entry = entry.map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
-		total = total.saturating_add(inspect(&entry.path(), cutoff_unix_secs, allow_repositories)?);
+		let inner = entry.path();
+		let meta = fs::symlink_metadata(&inner).map_err(|_| KeepReason::Unreadable(inner.clone()))?;
+		total = total.saturating_add(inspect_on(&inner, &meta, home, cutoff_unix_secs, allow_repositories)?);
 	}
 	Ok(total)
 }
 
-/// Permanently removes an inspected entry. Links are removed themselves and never followed.
+/// Permanently removes an inspected entry. Links are removed themselves and never followed. Other file systems stay.
 /// Returns `(freed_bytes, entries_that_could_not_be_removed)`.
 pub(crate) fn remove_unit(path: &Path) -> (u64, usize) {
 	let Ok(meta) = fs::symlink_metadata(path) else {
 		return (0, 1);
 	};
+	remove_on(path, &meta, device(&meta))
+}
+
+fn remove_on(path: &Path, meta: &fs::Metadata, home: Option<u64>) -> (u64, usize) {
+	if device(meta) != home {
+		return (0, 1);
+	}
 	if meta.file_type().is_symlink() {
 		// Directory links and junctions need `remove_dir` on Windows; neither call touches the link target.
 		let removed = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
 		return (0, usize::from(removed.is_err()));
 	}
-	if is_symlink_or_reparse(&meta) {
+	if is_symlink_or_reparse(meta) {
 		return (0, 1);
 	}
 	if !meta.is_dir() {
@@ -231,7 +262,10 @@ pub(crate) fn remove_unit(path: &Path) -> (u64, usize) {
 	};
 	let (mut freed, mut left) = (0_u64, 0_usize);
 	for entry in entries {
-		let (f, l) = entry.map_or((0, 1), |e| remove_unit(&e.path()));
+		let (f, l) = entry.map_or((0, 1), |e| {
+			let inner = e.path();
+			fs::symlink_metadata(&inner).map_or((0, 1), |m| remove_on(&inner, &m, home))
+		});
 		freed = freed.saturating_add(f);
 		left += l;
 	}
@@ -262,7 +296,7 @@ fn is_shared_container(lowercase_name: &str) -> bool {
 }
 
 /// Later of modification and creation time: a copied-in file keeps its old modification time but gets a new creation time.
-fn newest_unix_secs(meta: &fs::Metadata) -> i64 {
+pub(crate) fn newest_unix_secs(meta: &fs::Metadata) -> i64 {
 	[meta.modified(), meta.created()]
 		.into_iter()
 		.flatten()
@@ -487,5 +521,22 @@ mod tests {
 		let lock = File::options().write(true).open(p.build().with_file_name(".cargo-lock")).unwrap();
 		lock.lock().unwrap();
 		assert!(plan_disposal(&p.build(), later, Part::OldBuilds).unwrap_err().contains("ビルド中"));
+	}
+
+	#[test]
+	fn a_whole_build_folder_keeps_builds_waiting_while_it_goes() {
+		use crate::old_builds::tests::Profile;
+		let p = Profile::new("whole-lock");
+		p.add("app", 1, 9, &[]);
+		let profile = p.build().parent().unwrap().to_path_buf();
+		let lock = profile.join(".cargo-lock");
+		let plan = plan_disposal(&profile, current_unix_secs() + 5, Part::Whole).unwrap();
+		assert!(matches!(
+			File::options().write(true).open(&lock).unwrap().try_lock(),
+			Err(TryLockError::WouldBlock)
+		));
+		// Holding the lock must not keep the folder itself from going.
+		assert_eq!(remove_unit(&plan.units[0]).1, 0);
+		assert!(!profile.exists());
 	}
 }

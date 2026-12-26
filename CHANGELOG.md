@@ -4,6 +4,18 @@ All notable changes to **U.N. Storage** are documented in this file.
 
 ## [Unreleased]
 
+This version closes gaps where a cleanup could reach further than what you had checked.
+
+- **Moving to another drive**: names that differ only in case are never merged, the original is compared once more after the copy, and only what was copied is removed. On any difference the original stays and the unfinished copy goes.
+- **Seven-day custody**: items that changed while they were held, and items that could not go back, are kept after seven days until you decide.
+- **Free Now on a nearly full drive**: every place is listed before you confirm. Caches known only by a common name are no longer deleted for good outside app data folders.
+- **Basket**: choosing permanent deletion applies to the current list only; the default changes only in Settings. Adding in bulk never widens a choice you made yourself. The button that ran the whole list again under the name of a retry is gone.
+- **Closing during a cleanup**: the window closes once the current item is done. Each item is logged as it goes, so a run that was cut off shows up in History.
+- **Recycle Bin**: emptying it is left to the system alone, so bins of other users on the drive stay.
+- **Linux**: a file system mounted inside a folder is never touched when the folder is cleaned.
+- **Running builds**: locks inside a folder are held, too, while it is deleted. Inside WSL2, folders with a running Cargo build are now kept.
+- **Clearer numbers**: the Basket no longer shows held items as gained space.
+- **Manual**: now says that the app also reads the lists of games Steam keeps.
 - **Rust builds**: a new gentlest level removes only versions of crates that no recent build uses, so the next build stays fast. For this the app reads the notes Cargo keeps in `target/`.
 - **Forecast**: opening a drive says roughly when it will be full at the current pace, and names the place that grew most. Nothing runs in the background.
 - **What Grew**: folders with many grown parts name the ones that stand out. Opening a record that was just thinned out no longer fails.
@@ -24,7 +36,7 @@ All notable changes to **U.N. Storage** are documented in this file.
 - **Finish a running scan fast**: one click switches the background scan of a drive to its file table. The slower scan goes on until the approval is given.
 - **Startup scan**: read from the file table right away on computers set to grant administrator rights without a prompt.
 - **Rust builds**: a new level removes everything except the built programs and the libraries next to them, usually well over 90% of `target`. Automatic choices never take built programs any more.
-- **Running builds**: output of a running Cargo build is never moved or deleted. A build started during a cleanup waits for it.
+- **Running builds**: output of a running Cargo build is never moved or deleted. A build started during a permanent deletion waits for it.
 - **Text input**: the box shows a caret, follows long text, and tells the input method where to open its candidates.
 
 ## [0.2.0] - 2026-12-26

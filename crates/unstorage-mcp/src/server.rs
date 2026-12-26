@@ -3,7 +3,7 @@
 //! Enforces:
 //! 1. Non-destructive operation (Read-Only queries + `proposed_by_mcp = true` basket staging only).
 //! 2. Explicit `--allow-root` scope boundary checks on all filesystem & snapshot accesses.
-//! 3. Zero file-content reads and automatic child-filename redaction inside sensitive directories
+//! 3. No reads of the user's file contents (only `.vhdx` structure and Steam's library lists) and automatic child-filename redaction inside sensitive directories
 //!    (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `keyrings`, `Credentials`).
 
 use std::fs;
@@ -673,7 +673,6 @@ impl McpServer {
 		};
 
 		Ok(json!({
-			"zero_file_contents_read": true,
 			"insights": serialized_insights,
 			"steam_library_handoffs": steam_handoffs,
 		}))
