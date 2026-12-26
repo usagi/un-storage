@@ -36,6 +36,20 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 ## Detailed Guide
 
 <details>
+<summary>The List (Folders and Largest Files)</summary>
+
+Press **As a List** on the Disk screen to see the same place as a table.
+
+- **Folders**: press the mark on the left, or double-click, to open a folder in place. The green part is what can be tidied up. With an earlier record, a column shows the change. Press a heading to sort.
+- **Largest Files**: up to 1,000 of the largest files, wherever they are. Double-click one to see it among its folders.
+- **The panel below**: what the selected item is and what you can do next. **More…** has the rest: open its location, copy its path, move it to another drive. A right-click opens the same menu.
+- **Keys**: ↑ ↓ select, ← → fold and unfold, Space puts an item in the Basket or takes it out, Esc goes back to the disc.
+
+A WSL disk (`.vhdx`) does not go into the Basket with Space or the button, because deleting it would lose everything in it.
+
+</details>
+
+<details>
 <summary>The Tidy Up List and How Far to Clean Rust target/</summary>
 
 The list has three parts, each with the largest items first. The button on the right of a row shows its choices or contents, and why it is listed.

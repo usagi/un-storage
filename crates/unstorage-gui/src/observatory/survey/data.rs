@@ -260,7 +260,6 @@ pub(in crate::observatory) struct Data {
 	pub vanished: Vec<(Id, String, u64)>,
 	pub denied: usize,
 	pub hidden: Vec<bool>,
-	pub branches: Vec<bool>,
 	pub earlier: Option<i64>,
 	pub ecosystem: EcosystemReport,
 	pub insights: Vec<DiscoveryInsight>,
@@ -273,7 +272,6 @@ impl Data {
 
 	pub fn new_with_options(t: Arc<ArenaTree>, old: Option<&ArenaTree>, m: &Meter, exclude_dot_dirs: bool) -> Result<Self, String> {
 		let mut hidden = vec![false; t.len()];
-		let mut branches = vec![false; t.len()];
 		let mut denied = 0;
 		m.phase(6, t.len());
 		for (i, f) in t.flags.iter().enumerate() {
@@ -285,9 +283,6 @@ impl Data {
 				denied += 1;
 			}
 			hidden[i] = f.contains(Flags::IS_SENSITIVE_DIR) || (i > 0 && hidden[t.parent[i].0 as usize]);
-			if i > 0 && !hidden[i] && f.contains(Flags::IS_DIR) {
-				branches[t.parent[i].0 as usize] = true;
-			}
 		}
 		m.check()?;
 		let ecosystem = analyze_ecosystems(
@@ -314,7 +309,6 @@ impl Data {
 			vanished: vec![],
 			denied,
 			hidden,
-			branches,
 			earlier: None,
 			ecosystem,
 			insights,
@@ -343,7 +337,6 @@ impl Data {
 			vanished: self.vanished.clone(),
 			denied: self.denied,
 			hidden: self.hidden.clone(),
-			branches: self.branches.clone(),
 			earlier: self.earlier,
 			ecosystem: self.ecosystem.clone(),
 			insights,
@@ -360,7 +353,6 @@ impl Data {
 			vanished: vec![],
 			denied: self.denied,
 			hidden: self.hidden.clone(),
-			branches: self.branches.clone(),
 			earlier: None,
 			ecosystem: self.ecosystem.clone(),
 			insights: self.insights.clone(),
@@ -480,12 +472,6 @@ impl Data {
 		i128::from(self.now(id)) - i128::from(self.before.get(i).copied().unwrap_or(0))
 	}
 
-	pub fn folders(&self, id: Id) -> Vec<Id> {
-		let mut v: Vec<_> = self.t.children_of(id).filter(|n| self.dir(*n)).collect();
-		v.sort_unstable_by_key(|n| std::cmp::Reverse(self.t.allocated_bytes[n.0 as usize]));
-		v
-	}
-
 	pub fn dir(&self, id: Id) -> bool {
 		!self.hidden[id.0 as usize] && self.t.flags[id.0 as usize].contains(Flags::IS_DIR)
 	}
@@ -501,56 +487,56 @@ impl Data {
 				.is_some_and(|e| e.eq_ignore_ascii_case("vhdx"))
 	}
 
-	pub fn rows(&self, scope: Id, q: &str, col: usize, desc: bool, m: &Meter) -> Result<Vec<Id>, String> {
+	/// Everything whose name holds `q`, in the given order.
+	pub fn search(&self, q: &str, col: usize, desc: bool, m: &Meter) -> Result<Vec<Id>, String> {
 		let t = &self.t;
-		let mut v: Vec<Id> = if q.is_empty() {
-			t.children_of(scope).collect()
-		} else {
-			let needle = q.to_lowercase();
-			let mut hits = vec![false; t.segments.len()];
-
-			m.phase(3, t.segments.len() + t.len());
-			for (symbol, name) in t.segments.iter() {
-				if symbol.0 % 8192 == 0 {
-					m.done.store(symbol.0 as usize, Relaxed);
-					m.check()?;
-				}
-				let lower = name.to_lowercase();
-				hits[symbol.0 as usize] = if let Some(suffix) = needle.strip_prefix('*') {
-					lower.ends_with(suffix)
-				} else if let Some(prefix) = needle.strip_suffix('*') {
-					lower.starts_with(prefix)
-				} else {
-					lower.contains(&needle)
-				};
+		let needle = q.to_lowercase();
+		let mut hits = vec![false; t.segments.len()];
+		m.phase(3, t.segments.len() + t.len());
+		for (symbol, name) in t.segments.iter() {
+			if symbol.0 % 8192 == 0 {
+				m.done.store(symbol.0 as usize, Relaxed);
+				m.check()?;
 			}
-			let mut out = Vec::new();
-			for (i, s) in t.name.iter().enumerate().skip(1) {
-				if i % 16384 == 0 {
-					m.check()?;
-					m.done.store(i + t.segments.len(), Relaxed);
-				}
-				if !self.hidden[i] && hits[s.0 as usize] {
-					out.push(Id(u32::try_from(i).map_err(|e| e.to_string())?));
-				}
+			let lower = name.to_lowercase();
+			hits[symbol.0 as usize] = if let Some(suffix) = needle.strip_prefix('*') {
+				lower.ends_with(suffix)
+			} else if let Some(prefix) = needle.strip_suffix('*') {
+				lower.starts_with(prefix)
+			} else {
+				lower.contains(&needle)
+			};
+		}
+		let mut out = Vec::new();
+		for (i, s) in t.name.iter().enumerate().skip(1) {
+			if i % 16384 == 0 {
+				m.check()?;
+				m.done.store(i + t.segments.len(), Relaxed);
 			}
-			out
-		};
+			if !self.hidden[i] && hits[s.0 as usize] {
+				out.push(Id(u32::try_from(i).map_err(|e| e.to_string())?));
+			}
+		}
 		m.check()?;
-		m.phase(4, v.len());
+		m.phase(4, out.len());
+		self.order(&mut out, col, desc);
+		m.check()?;
+		Ok(out)
+	}
+
+	/// Sorts by name, size, date or growth. Upper and lower case count as the same.
+	pub fn order(&self, v: &mut [Id], col: usize, desc: bool) {
+		let t = &self.t;
+		let lower = |n: Id| self.name(n).chars().flat_map(char::to_lowercase);
 		v.sort_unstable_by(|&a, &b| {
 			let (i, j) = (a.0 as usize, b.0 as usize);
 			let cmp = match col {
-				0 => self.name(a).cmp(self.name(b)),
-				2 => t.logical_bytes[i].cmp(&t.logical_bytes[j]),
-				3 => t.descendant_count[i].cmp(&t.descendant_count[j]),
+				0 => lower(a).cmp(lower(b)),
 				4 => t.mtime_unix_secs[i].cmp(&t.mtime_unix_secs[j]),
 				5 => self.delta(a).cmp(&self.delta(b)),
 				_ => t.allocated_bytes[i].cmp(&t.allocated_bytes[j]),
 			};
 			(if desc { cmp.reverse() } else { cmp }).then(i.cmp(&j))
 		});
-		m.check()?;
-		Ok(v)
 	}
 }

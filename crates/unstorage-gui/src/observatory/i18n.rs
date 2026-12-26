@@ -40,12 +40,6 @@ messages! {
 	HdrSettings => ("hdr.settings", "Settings", "設定"),
 	HdrSearch => ("hdr.search", "Search", "検索"),
 	HdrOpen => ("hdr.open", "Open", "開く"),
-	HdrSave => ("hdr.save", "Save", "保存"),
-	HdrDiff => ("hdr.diff", "Diff", "比較"),
-	HdrThemeAmber => ("hdr.theme_amber", "Annular ›", "金環蝕 ›"),
-	HdrThemeViolet => ("hdr.theme_violet", "Lunar ›", "月蝕 ›"),
-	HdrThemeDaylight => ("hdr.theme_daylight", "Midnight Sun ›", "白夜 ›"),
-	HdrUnpm => ("hdr.unpm", "UNPM", "更新"),
 
 	// Inline Input Prompt Bar
 	EditScanBtn => ("edit.scan_btn", "Scan", "走査"),
@@ -63,7 +57,6 @@ messages! {
 	EditCancel => ("edit.cancel", "Cancel", "取消"),
 
 	// S0: Drive & WSL2 VHDX Launcher
-	S0Title => ("s0.title", "Select a Drive or Folder to Clean & Analyze", "整理・調査するドライブを選択"),
 	S0PhysicalFmt => ("s0.physical_fmt", "Physical Total %{total}   (Used %{used}  /  Free %{free}  ·  %{drives} physical drive(s))", "物理総容量 %{total}   （使用中 %{used}  /  空き %{free}  ·  物理ドライブ %{drives} 台）"),
 	S0ExcludedFmt => ("s0.excluded_fmt", "Excluded from total to avoid double-counting: %{virtuals} virtual/cloud mount(s), %{vhdxs} WSL2 .vhdx disk(s) (%{vhdx_size})", "二重計上防止のため物理合計から除外: 仮想・クラウド %{virtuals} 件 / WSL2 .vhdx %{vhdxs} 件 (%{vhdx_size})"),
 	S0DrivesHeading => ("s0.drives_heading", "Drives & WSL2 Virtual Disks", "ドライブ・WSL2 仮想ディスク"),
@@ -81,7 +74,6 @@ messages! {
 	// Mode 1: Smart Categorized Cleanup (`おすすめ整理` — 7 Human Categories)
 
 
-	BulkEmptyRecycleFmt => ("bulk.empty_recycle", "Empty Recycle Bin Now (+%{size})", "今すぐごみ箱を空にする (＋%{size})"),
 	Cat0Recycle => ("cat.0_recycle", "Recycle Bin", "ごみ箱 ($Recycle.Bin)"),
 	TidyTitle => ("tidy.title", "What can go", "片付けられる物"),
 	TidySub => ("tidy.sub", "Largest first. The number is what goes into the Basket.", "大きい順です。数字は、選ぶとバスケットに入る量です。"),
@@ -123,90 +115,36 @@ messages! {
 	GrowthRemakeFmt => ("grow.sub_remake", "%{sub} %{size} of what grew can be created again.", "%{sub}増えた物のうち %{size} は、作り直せる物です。"),
 	BulkWinStorageBtn => ("bulk.win_storage", "Windows Temp Settings ↗", "Windows 設定 ↗"),
 
-	ItemScopeBtn => ("item.scope_btn", "Levels…", "範囲…"),
 	ItemMoveDriveBtn => ("item.move_drive", "Move Drive", "別ドライブ退避"),
-	ItemAddBasket => ("item.add_basket", "+ Basket", "＋ バスケット"),
-	ItemInBasket => ("item.in_basket", "✓ In Basket", "✓ 追加済"),
-	ItemCompactVhdxFmt => ("item.compact_vhdx_fmt", "Shrink VHDX Now (+%{size})", "今すぐVHDX圧縮 (＋%{size})"),
-	ItemCompactVhdxShort => ("item.compact_vhdx_short", "Shrink VHDX…", "VHDX圧縮…"),
-	ItemExpandInlineFmt => ("item.expand_fmt", "▼ Inside (%{n})", "▼ ここで中身を見る (%{n})"),
-	ItemExpandInlineSimple => ("item.expand_simple", "▼ Inside", "▼ ここで中身を見る"),
-	ItemCollapseInline => ("item.collapse", "▲ Close", "▲ 中身を閉じる"),
-	ItemOpenInMap => ("item.open_map", "Map ↗", "マップ ↗"),
-	ItemRevealChild => ("item.reveal_child", "Open ↗", "開く ↗"),
-	ItemRowDelete => ("item.row_del", "+ Basket", "＋ バスケット"),
+	ItemOpenInMap => ("item.open_map", "In the List", "一覧で見る"),
 	ItemCleanedBadge => ("item.cleaned", "FREED ✓", "解放済み ✓"),
 	ItemHiberfilBtn => ("item.hiberfil_btn", "Copy `powercfg /h off`", "無効化コマンドコピー"),
 
 	// Mode 2: Explorer Navigation & Table
 	NavBack => ("nav.back", "‹ Back", "‹ 戻る"),
-	NavRoot => ("nav.root", "Root", "全体"),
-	NavUp => ("nav.up", "↑ Up", "↑ 親へ"),
 	NavClear => ("nav.clear", "Clear", "解除"),
-	NavMissingOnly => ("nav.missing_only", "Removed Only", "消えた項目のみ"),
-	NavCurrentList => ("nav.current_list", "Current List", "現在の一覧へ"),
-	NavVanishedPath => ("nav.vanished_path", "Present only in earlier snapshot  /  grouped by surviving parent", "前回の記録にのみあった項目  /  現在の親フォルダー別"),
 	NavSearchFmt => ("nav.search_fmt", "Search Results   \"%{q}\"", "全体検索   「%{q}」"),
-	NavCompactStatsFmt => ("nav.compact_stats", "%{alloc}  ·  %{rows} / %{total} items", "現在地 %{alloc}  ·  %{rows}件 / 全体 %{total}"),
-	NavDiffFmt => ("nav.diff_fmt", "Delta: %{delta}  ·  %{gone} removed", "前回比 %{delta}  ·  消失 %{gone} 件"),
 
-	ViewFusion => ("view.fusion", "Map + List", "マップ＋一覧"),
-	ViewLayers => ("view.layers", "Large Map", "階層マップ大"),
-	ViewRatios => ("view.ratios", "Bars", "割合バー"),
-	ViewDetails => ("view.details", "Top 6", "上位カード"),
-	ViewList => ("view.list", "List Only", "一覧のみ"),
-	TreeExpandHint => ("tree.expand_hint", "Folders  /  + to expand", "フォルダー  /  ＋ で展開"),
 
-	ColName => ("col.name", "Basket [✓]  /  Folder or File", "バスケット [✓]  /  フォルダー・ファイル"),
-	ColLocalShare => ("col.local_share", "Share", "割合"),
+	ColName => ("col.name", "Name", "名前"),
 	ColAllocated => ("col.allocated", "Size", "サイズ"),
-	ColLogical => ("col.logical", "Logical", "実サイズ"),
-	ColItems => ("col.items", "Items", "配下数"),
 	ColAge => ("col.age", "Updated", "更新時期"),
-	ColDelta => ("col.delta", "Change", "増減"),
 	ColVanishedHdr => ("col.vanished_hdr", "Previous name & parent   /   Previous size", "前回の名前・親フォルダー   /   前回のサイズ"),
 
 	BadgeChecked => ("badge.checked", "IN BASKET", "バスケット済"),
 	BadgeMoveChecked => ("badge.move", "MOVE", "退避予定"),
-
-	// Atlas & Horizon Card
-	AtlasFreeTitle => ("atlas.free_title", "Free Space Now", "現在の空き容量"),
-	AtlasTotalTitle => ("atlas.total_title", "Indexed Total", "走査合計"),
-	AtlasAfterFmt => ("atlas.after_fmt", "After Clean: %{after} (+%{gain})", "削除・整理後: %{after} (＋%{gain})"),
-	AtlasShareFmt => ("atlas.share_fmt", "%{pct} of drive free", "ドライブ全体の %{pct} が空き"),
-	AtlasItemsFmt => ("atlas.items_fmt", "%{n} items indexed", "全 %{n} 項目"),
-	AtlasFileFmt => ("atlas.file_fmt", "File  /  %{name}", "ファイル  /  %{name}"),
-	AtlasInParent => ("atlas.in_parent", "Share in Parent", "親フォルダー内"),
-	AtlasInRoot => ("atlas.in_root", "Share of Total", "走査全体に対する割合"),
-	AtlasOpen => ("atlas.open", "Click to Open", "クリックで中を開く"),
-	AtlasLocate => ("atlas.locate", "Show in Folder", "場所を表示"),
-	AtlasNoChildren => ("atlas.no_children", "%{name}  /  No non-empty items inside", "%{name}  /  容量を占める子項目はありません"),
-	AtlasTopFmt => ("atlas.top_fmt", "Largest %{n} inside %{name}  (Click any card to drill down)", "%{name} の中で大きい上位 %{n} 件 （カードを押すと中へ進めます）"),
-	AtlasRankFmt => ("atlas.rank_fmt", "#%{r}", "%{r}位"),
-	AtlasSubtreeFmt => ("atlas.subtree_fmt", "Size Map › %{name}  (● = Selected)", "サイズマップ › %{name}  （●＝選択中）"),
 
 	// Always-Visible Persistent Bottom Basket & Recovery Gauge Dock
 	DockSelectedHeadFmt => ("dock.sel_head", "Cleanup Basket:  %{n} item(s)   ·   %{gain}", "お掃除バスケット:  %{n} 件   ·   %{gain}"),
 	DockSelectedSubVolFmt => ("dock.sel_sub_vol", "Free space:   now %{free}   ──▶   once all of it is gone %{after}", "空き容量:   現在 %{free}   ──▶   すべて手放した後 %{after}"),
 	DockSelectedSubNoVolFmt => ("dock.sel_sub_novol", "Indexed Total %{total}   ·    Nothing is deleted until you execute in Step 3 Basket", "走査合計 %{total}   ·   ③ お掃除バスケットで実行するまで実際のファイルは一切消えません"),
 	DockBtnClear => ("dock.btn_clear", "Empty Basket", "空に戻す"),
-	DockBtnReview => ("dock.btn_review", "Add More", "← 探すのを続ける"),
 	DockIdleGuideFmt => ("dock.idle_guide", "Free now: %{free} / %{total}   ·   Check [✓] items to put them in the Basket. Nothing moves until step 3.", "現在の空き %{free} / %{total}   ·   [✓] を入れるとバスケットに入ります。③ で決めるまで、何も動きません。"),
 
 	// Direct Context Actions when 0 items are in Basket in Explorer Mode
-	InspOpen => ("insp.open", "Open ↵", "中を開く ↵"),
-	InspInspectVhdx => ("insp.inspect_vhdx", "Open VHDX ↵", "VHDX解剖 ↵"),
-	InspRevealOs => ("insp.reveal_os", "Explorer", "実場所を開く"),
-	InspCopyPath => ("insp.copy_path", "Copy Path", "パスコピー"),
-	InspDeleteNow => ("insp.delete_now", "+ Add to Basket", "＋ バスケットへ入れる"),
-	InspMoveDrive => ("insp.move_drive", "Move to Drive", "別ドライブ退避で追加"),
-	InspUncheck => ("insp.uncheck", "✓ In Basket", "✓ バスケットから外す"),
-	InspStageScope => ("insp.stage_scope", "Pick Level…", "段階を選んで追加…"),
-	InspLocked => ("insp.locked", "Protected", "保護領域"),
 	InspWslCopyCmd => ("insp.wsl_cmd", "Copy WSL Cmd", "WSLコマンド"),
 	InspVhdxCompactCmd => ("insp.vhdx_cmd", "Copy Cmd", "手順コピー"),
 	InspEmpty => ("insp.empty", "Pick items with [✓] or Space, then check and move them in the Basket.", "左の [✓] や Space キーで選び、③ バスケットで確かめてから動かします。"),
-	InspMetricsFmt => ("insp.metrics_fmt", "[%{state}]  %{alloc}  (%{p_pct} here / %{r_pct} total · %{items} items)   —   %{basis}", "【%{state}】 %{alloc} （この場所の %{p_pct} / 全体の %{r_pct} ・ 配下 %{items} 件）  —  %{basis}"),
 	InspWslGuestExplain => ("insp.wsl_explain", "Inside WSL2 (.vhdx) — add to Basket [✓] to clean it through WSL (`wsl.exe`).", "WSL2 (.vhdx) 内のデータです。[✓] でバスケットに入れると `wsl.exe` 経由で整理できます。"),
 	InspVhdxSlackExplain => ("insp.slack_explain", "Unused slack inside WSL2 `.vhdx` — add to Basket or click [Shrink VHDX Now] to reclaim host disk space in place!", "WSL2 内で削除済みなのに Windows 側で未回収の余白です。バスケット追加または「今すぐVHDX圧縮」でその場で回収できます！"),
 
@@ -214,12 +152,7 @@ messages! {
 	StateLink => ("state.link", "Shortcut / Junction", "リンク（追跡なし）"),
 	StateCloud => ("state.cloud", "Cloud Only (0 B)", "クラウド上のみ"),
 	StateHidden => ("state.hidden", "Private", "非表示保護"),
-	StateProtected => ("state.protected", "Protected", "システム・Git保護"),
-	StateCache => ("state.cache", "Safe to Rebuild", "再生成できるキャッシュ"),
 	StateVhdxSlack => ("state.vhdx_slack", "Reclaimable VHDX Slack", "回収できるVHDX余白"),
-	StateWslGuest => ("state.wsl_guest", "Inside WSL2 Linux", "WSL2 仮想ディスク内"),
-	StateCold => ("state.cold", "Long-Unused Data", "長期未使用データ"),
-	StateRegular => ("state.regular", "User Files", "通常データ"),
 
 	AgeAfterScan => ("age.after", "Just now", "記録直後"),
 	AgeUnder24h => ("age.24h", "Today (Active)", "今日 (使用中)"),
@@ -228,18 +161,9 @@ messages! {
 	AgeDaysColdFmt => ("age.cold_fmt", "%{d}d ago (Idle)", "%{d}日前 (放置)"),
 
 	// P1: Inclusive Visual Stacked Bar for Rust `target/` Cleanup
-	P1TitleFmt => ("p1.title_fmt", "Rust Build Cache Cleanup Level   ·   %{path}  (Total %{total})", "Rust ビルドキャッシュの削除範囲選択   ·   %{path}  （全体 %{total}）"),
-	P1Subtitle => ("p1.subtitle", "Each level includes the previous one (Level 1 ⊂ Level 2 ⊂ Level 3). Amber = selected to delete, Blue = kept on disk.", "右のレベルほど前の範囲を含んで広がります（レベル1 ⊂ レベル2 ⊂ レベル3）。琥珀色＝削除対象、青色＝手元に温存する範囲です。"),
-	P1Seg1Label => ("p1.seg1", "Incremental", "① 増分キャッシュ"),
-	P1Seg2Label => ("p1.seg2", "+ Intermediates", "＋② 途中の物"),
-	P1Seg3Label => ("p1.seg3", "+ Programs", "＋③ 実行ファイル"),
 	OldBuildsSearching => ("old.searching", "…", "調査中"),
 	OldBuildsReasonFmt => ("old.reason", "%{n} versions of crates that no recent build uses", "最近のビルドが使っていない、部品の古い版 %{n} 個"),
 	TagOldBuilds => ("tag.old", "Old versions", "古い版だけ"),
-	P1Lvl1Desc => ("p1.lvl1_desc", "Keeps all binaries & `deps`.\nFastest next rebuild.", "実行バイナリと外部 `deps` を温存。\n再ビルド時間はほぼ増えません。"),
-	P1Lvl2Desc => ("p1.lvl2_desc", "Built programs still start.\nThe next build starts from scratch.", "ビルド済みのアプリは、そのまま起動できます。\n次のビルドは最初からになります。"),
-	P1Lvl3Desc => ("p1.lvl3_desc", "Removes all Cargo output (incl. `release`).\nOther files in `target` are kept.", "`release` も含め、cargo の生成物をすべて整理。\n`target` に置いたほかのファイルは残します。"),
-	P1StageBtnFmt => ("p1.stage_btn_fmt", "+ Add %{size} to Basket", "＋ この範囲（%{size}）をバスケットへ追加"),
 
 	// Step 3 Workspace: Cleanup Basket & Liberation Studio (`③ お掃除バスケット`)
 	ConfirmTitleFmt => ("cfm.title_fmt", "Cleanup Basket  ·  %{n} item(s), %{size}", "お掃除バスケット  ·  %{n} 件（%{size}）"),
@@ -289,17 +213,16 @@ messages! {
 
 	// Progress, Hints & Status Notices (calm, minimal)
 	FooterHintMain => ("footer.main", "Nothing is deleted until you execute in Step 3 Basket.", "③ バスケットで実行するまで実際のファイルは消えません。"),
+	FooterHintList => ("footer.list", "↑ ↓ select  ·  ← → fold and unfold  ·  Space puts it in the Basket  ·  Esc goes back", "↑ ↓ で選ぶ  ·  ← → で閉じる・開く  ·  Space でバスケットに出し入れ  ·  Esc で戻る"),
 	FooterHintSearch => ("footer.search", "Space checks for Basket  ·  Enter opens  ·  Esc clears search", "Space でバスケット追加  ·  Enter で開く  ·  Esc で解除"),
 	FooterHintMissing => ("footer.missing", "Click a row to open its surviving parent folder  ·  Esc returns", "行クリックで親フォルダーへ移動  ·  Esc で戻ります"),
 
 	// Step 1 Right Detail Inspector (Zero-Modal!)
-	DetailInBasketBadge => ("det.in_basket", "In Basket ✓", "バスケット追加済 ✓"),
 
 	// Right-Click Context Menu
 	CtxAddBasket => ("ctx.add", "Add to Basket", "バスケットへ追加"),
 	CtxRemoveBasket => ("ctx.remove", "Remove from Basket", "バスケットから外す"),
 	CtxMoveDrive => ("ctx.move", "Move to Another Drive", "別ドライブ退避で追加"),
-	CtxRustLevels => ("ctx.levels", "Choose Scope (4 Levels)", "4段階の範囲を選ぶ"),
 	CtxCompactVhdx => ("ctx.compact", "Shrink VHDX Now…", "今すぐ VHDX 圧縮…"),
 	CtxEmptyBin => ("ctx.empty_bin", "Empty Recycle Bin…", "ごみ箱を空にする…"),
 	CtxOpenFolder => ("ctx.open", "Open Inside", "中を開く"),
@@ -439,6 +362,21 @@ messages! {
 	ReliefConfirmFmt => ("relief.cfm", "Permanently delete these %{n} place(s)?", "次の %{n} か所を、完全に削除しますか？"),
 	ReliefConfirmDesc => ("relief.cfm_desc", "This cannot be undone. Anything being built or changed since the scan stays.", "元には戻せません。ビルド中の物と、走査の後に変わった物は残します。"),
 	ReliefScrollFmt => ("relief.scroll", "%{from}–%{to} of %{n} · scroll to see the rest", "%{n} か所のうち %{from}〜%{to} · ホイールで続きを見る"),
+	ListFolders => ("list.folders", "Folders", "フォルダー"),
+	ListFiles => ("list.files", "Largest Files", "大きいファイル"),
+	ListGone => ("list.gone", "What Went Away", "消えた物"),
+	ListTotalsFmt => ("list.totals", "%{root}   %{used} listed  ·  %{free} free", "%{root}   一覧の合計 %{used}  ·  空き %{free}"),
+	ListFilesFmt => ("list.files_n", "The %{n} largest files, wherever they are", "フォルダーをまたいで、大きいファイル %{n} 件"),
+	ListFoundFmt => ("list.found", "%{n} found for \"%{q}\"", "「%{q}」で %{n} 件見つかりました"),
+	ListGrewFmt => ("list.grew", "Change in %{age}", "%{age}の増減"),
+	ListTidyKey => ("list.tidy", "Can be tidied up", "片付けられる量"),
+	ListPutInBtn => ("list.put_in", "Put in Basket", "バスケットに入れる"),
+	ListTakeOutBtn => ("list.take_out", "Take out of Basket", "バスケットから出す"),
+	ListMoreBtn => ("list.more", "More…", "ほかの操作"),
+	ListShrinkBtn => ("list.shrink", "See How to Shrink It", "縮め方を見る"),
+	ListVhdxStory => ("list.vhdx", "A WSL disk. It can be shrunk without deleting anything in it.", "WSL のディスクです。中身を消さずに、空いた分だけ縮められます。"),
+	ListPickHint => ("list.pick", "Select a row to see what can be done with it.", "行を選ぶと、できることがここに出ます。"),
+	CtxOnDisc => ("ctx.disc", "Show on the Disc", "円盤で中を見る"),
 	DiscTitleFmt => ("disc.title", "%{name} takes up the most space", "%{name} が、いちばん場所を使っています"),
 	DiscInsideFmt => ("disc.inside", "%{name} is the largest part of %{root}", "%{root} の中では、%{name} がいちばん大きい"),
 	DiscNothing => ("disc.nothing", "Nothing here takes up space", "ここに場所を使う物はありません"),

@@ -86,8 +86,8 @@ impl App {
 
 	fn handle_key_event(&mut self, event: &KeyEvent) {
 		use Action::{
-			Back, Close, CloseContextMenu, Copy, DirectDeleteSingle, Find, Fold, LaunchVolume, Load, Locate, Open, Row, Save,
-			ShowLocations, Submit, ToggleCheck, Up,
+			Back, Close, CloseContextMenu, Copy, DirectDeleteSingle, Find, LaunchVolume, Load, Open, Row, Save, ShowLocations, Submit,
+			ToggleCheck, Up,
 		};
 		let k = &event.logical_key;
 		let s = &mut self.state;
@@ -188,8 +188,8 @@ impl App {
 
 		if s.active_tab == WorkspaceTab::Disk && s.data.is_some() {
 			match k {
-				Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => s.scroll(0, 1),
-				Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => s.scroll(0, -1),
+				Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => s.scroll(1),
+				Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => s.scroll(-1),
 				Key::Named(NamedKey::Enter) => {
 					if let Some(n) = s.disc.picked() {
 						s.act(Action::DiscOpen(n), &self.proxy);
@@ -209,41 +209,34 @@ impl App {
 		}
 
 		match k {
-			Key::Named(NamedKey::Backspace) if !s.history.is_empty() => s.act(Back, &self.proxy),
 			Key::Named(NamedKey::ArrowLeft) if self.mods.alt_key() => s.act(Back, &self.proxy),
 			Key::Named(NamedKey::Backspace | NamedKey::Escape) => s.act(Up, &self.proxy),
-			Key::Character(ch) if !s.missing && s.query.is_empty() => match ch.as_str() {
-				"0" => s.set_view(super::View::Fusion),
-				"1" => s.set_view(super::View::Layers),
-				"2" => s.set_view(super::View::Bars),
-				"3" => s.set_view(super::View::Lens),
-				"4" => s.act(Fold, &self.proxy),
-				_ => (),
+			Key::Named(key) if s.listing == Listing::Gone => match key {
+				NamedKey::PageDown => s.scroll(s.page.cast_signed()),
+				NamedKey::PageUp => s.scroll(-s.page.cast_signed()),
+				NamedKey::ArrowDown => s.scroll(1),
+				NamedKey::ArrowUp => s.scroll(-1),
+				_ => {}
 			},
-			Key::Named(_) if s.missing => (),
+			Key::Named(NamedKey::ArrowLeft) => s.step_level(false),
+			Key::Named(NamedKey::ArrowRight) => s.step_level(true),
 			Key::Named(NamedKey::Space) => {
-				if let (Some(d), Some(id)) = (&s.data, s.selected) {
-					let caps = s.capabilities(d, id);
-					if caps.can_stage_delete || caps.is_staged || caps.is_partial || caps.can_empty_recycle_bin {
-						s.act(ToggleCheck(id), &self.proxy);
-					}
+				if let (Some(d), Some(id)) = (&s.data, s.selected)
+					&& s.may_check(d, id)
+				{
+					s.act(ToggleCheck(id), &self.proxy);
 				}
 			}
 			Key::Named(NamedKey::Delete) => {
-				if let (Some(d), Some(id)) = (&s.data, s.selected) {
-					let caps = s.capabilities(d, id);
-					if caps.can_stage_delete || caps.is_staged || caps.is_partial || caps.can_empty_recycle_bin {
-						s.act(DirectDeleteSingle(id), &self.proxy);
-					}
+				if let (Some(d), Some(id)) = (&s.data, s.selected)
+					&& s.may_check(d, id)
+				{
+					s.act(DirectDeleteSingle(id), &self.proxy);
 				}
 			}
 			Key::Named(NamedKey::Enter) => {
-				if let (Some(d), Some(id)) = (&s.data, s.selected) {
-					if d.dir(id) || d.is_unexpanded_vhdx(id) {
-						s.act(Open(id), &self.proxy);
-					} else {
-						s.act(Locate, &self.proxy);
-					}
+				if let Some(id) = s.selected {
+					s.act(Open(id), &self.proxy);
 				} else if s.data.is_none() {
 					s.act(LaunchVolume(0), &self.proxy);
 				}
@@ -367,7 +360,6 @@ impl ApplicationHandler<Answer> for App {
 			return;
 		};
 		let scale = w.scale_factor() as f32;
-		let logical_w = w.inner_size().width as f32 / scale;
 		let (x, y) = self.mouse;
 		match event {
 			WindowEvent::RedrawRequested => {
@@ -403,7 +395,6 @@ impl ApplicationHandler<Answer> for App {
 			WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
 				let s = &mut self.state;
 				s.drag = None;
-				s.dragging_split = false;
 				s.press = None;
 				s.click = None;
 				s.hover = None;
@@ -413,10 +404,8 @@ impl ApplicationHandler<Answer> for App {
 				let new = (position.x as f32 / scale, position.y as f32 / scale);
 				self.mouse = new;
 				let s = &mut self.state;
-				if s.dragging_split {
-					s.split_ratio = (new.0 / logical_w.max(600.)).clamp(0.18, 0.42);
-				} else if let Some((k, off)) = s.drag {
-					s.drag_to(k, new.1 - off);
+				if let Some(off) = s.drag {
+					s.drag_to(new.1 - off);
 				} else {
 					let hot = s.hit(new.0, new.1);
 					if s.hover == hot {
@@ -434,21 +423,15 @@ impl ApplicationHandler<Answer> for App {
 				let hit = s.hit(x, y);
 				if state == ElementState::Pressed {
 					s.press = hit;
-					if hit == Some(Action::DragSplit) {
-						s.dragging_split = true;
-					} else if let Some(Action::Track(k)) = hit
-						&& let Some((r, h)) = s.tracks[k]
+					if hit == Some(Action::Track)
+						&& let Some((r, h)) = s.track
 					{
-						let top = r.y + (r.h - h) * s.offset[k] as f32 / (s.count(k).saturating_sub(s.pages(k)).max(1)) as f32;
+						let top = r.y + (r.h - h) * s.offset as f32 / (s.count().saturating_sub(s.page).max(1)) as f32;
 						let off = if (top..top + h).contains(&y) { y - top } else { h / 2. };
-						s.drag = Some((k, off));
-						s.drag_to(k, y - off);
+						s.drag = Some(off);
+						s.drag_to(y - off);
 					}
 				} else {
-					if s.dragging_split {
-						s.dragging_split = false;
-						s.persist_settings();
-					}
 					s.drag = None;
 					if let Some(a) = s.press.take()
 						&& Some(a) == hit
@@ -485,7 +468,7 @@ impl ApplicationHandler<Answer> for App {
 				if s.modal == ModalKind::None
 					&& s.active_tab == WorkspaceTab::Explorer
 					&& s.data.is_some()
-					&& (y < draw::TOP || y >= draw::TOP + s.pages(usize::from(x >= s.split)) as f32 * draw::ROW)
+					&& (y < draw::TOP || y >= draw::TOP + s.page as f32 * draw::ROW)
 				{
 					return;
 				}
@@ -497,8 +480,7 @@ impl ApplicationHandler<Answer> for App {
 				self.remainder -= n;
 				s.press = None;
 				s.click = None;
-				let pane = usize::from(x >= s.split);
-				s.scroll(pane, -n as isize);
+				s.scroll(-n as isize);
 			}
 			WindowEvent::KeyboardInput {
 				event,
@@ -525,7 +507,6 @@ impl ApplicationHandler<Answer> for App {
 			WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
 				let s = &mut self.state;
 				s.drag = None;
-				s.dragging_split = false;
 				s.press = None;
 				s.click = None;
 			}

@@ -177,9 +177,11 @@ fn the_cause_is_what_grew_most_since_an_older_record() {
 	for node in [d.t.first_child[inc.0 as usize], inc, d.t.parent[inc.0 as usize], target, Id(0)] {
 		old.allocated_bytes[node.0 as usize] -= 200_000_000;
 	}
-	let cause = find_cause(&d, &old, 0, &Meter::default()).unwrap();
+	let (compared, cause) = find_cause(&d, &old, 0, &Meter::default()).unwrap();
+	assert_eq!(compared.delta(target), 200_000_000);
+	let cause = cause.unwrap();
 	assert_eq!((cause.name.as_str(), cause.grown, cause.age_secs), ("target", 200_000_000, 86_400));
-	assert!(find_cause(&d, &d.t, 0, &Meter::default()).is_none());
+	assert_eq!(find_cause(&d, &d.t, 0, &Meter::default()).unwrap().1, None);
 }
 
 #[test]
@@ -202,7 +204,7 @@ fn the_named_cause_is_the_part_that_stands_out() {
 	let m = Meter::default();
 	let headline = |grown: &[u64]| {
 		let new = Data::new(scan(200, &sizes(grown)), None, &m).unwrap();
-		find_cause(&new, &scan(100, &sizes(&[0; 8])), 0, &m).unwrap()
+		find_cause(&new, &scan(100, &sizes(&[0; 8])), 0, &m).unwrap().1.unwrap()
 	};
 	// Eight folders grew. Listing them all says "work"; the headline names the one that matters.
 	let cause = headline(&[40, 5, 5, 5, 5, 5, 5, 5]);
@@ -234,16 +236,6 @@ fn a_thinned_out_record_is_replaced_by_its_neighbor() {
 	assert_eq!(s.records.len(), 2);
 	std::fs::remove_dir_all(&dir).unwrap();
 	assert_eq!(s.living_record(0), None);
-}
-
-#[test]
-fn equal_sizes_share_rank() {
-	let leaders = [Id(2), Id(1), Id(0), Id(3), Id(4), Id(5)];
-	let sizes = [40, 50, 50, 30, 20, 10];
-	assert_eq!(
-		std::array::from_fn::<_, 6, _>(|i| atlas::place(&leaders, &sizes, i)),
-		[1, 1, 3, 4, 5, 6]
-	);
 }
 
 #[test]
@@ -326,7 +318,6 @@ fn persistence_round_trip_and_unknown_keys() {
 		exclude_dot_dirs: false,
 		keep_records: false,
 		fast_drive_scan: false,
-		split_ratio: 0.31,
 		win_width: Some(1500.0),
 		win_height: Some(900.0),
 		win_x: Some(40),
@@ -348,7 +339,6 @@ fn persistence_round_trip_and_unknown_keys() {
 	assert!(!loaded.prefer_direct_delete);
 	assert!(!loaded.exclude_dot_dirs);
 	assert!(!loaded.keep_records && !loaded.fast_drive_scan);
-	assert!((loaded.split_ratio - 0.31).abs() < 0.001);
 	assert_eq!(loaded.win_width, Some(1500.0));
 	assert_eq!(loaded.win_height, Some(900.0));
 	assert_eq!(loaded.win_x, Some(40));
@@ -582,7 +572,7 @@ fn a_new_scan_keeps_the_place_and_the_basket() {
 		assert_eq!(staged.is_ok(), node != bin, "the recycle bin is protected");
 	}
 	s.active_tab = WorkspaceTab::Explorer;
-	s.go(target, None);
+	s.show_in_folders(target);
 	s.disc.open(target);
 
 	// The same folder scanned again: numbering differs, `incremental` grew, and the virtual disk is gone.
@@ -613,8 +603,8 @@ fn a_new_scan_keeps_the_place_and_the_basket() {
 	assert!(!s.is_occupied());
 	assert!(!s.adopt_fresh());
 	assert_eq!(
-		(s.active_tab, s.root, s.disc.root()),
-		(WorkspaceTab::Explorer, new_target, new_target)
+		(s.active_tab, s.selected, s.disc.root()),
+		(WorkspaceTab::Explorer, Some(new_target), new_target)
 	);
 	let own: Vec<_> = s.basket.items().iter().map(|i| (i.node, i.reclaimable_bytes)).collect();
 	assert_eq!(own, [(new_inc, 300_003_328)]);
@@ -706,6 +696,9 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 		old.allocated_bytes[node.0 as usize] -= 200_000_000;
 	}
 	let compared = Arc::new(d.with_earlier(&old, &Meter::default()).unwrap());
+	old.add_node(Id(0), "an-old-folder", 5, 5, 0, Flags::IS_DIR);
+	let lost = Arc::new(d.with_earlier(&old, &Meter::default()).unwrap());
+	assert_eq!(lost.vanished.len(), 1);
 	s.records = (1..9)
 		.map(|days| Record {
 			path: PathBuf::from("record.unsnap"),
@@ -728,17 +721,34 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 				s.modal = ModalKind::None;
 				s.context_menu = None;
 
-				// Explorer × 4 views × 3 themes
+				// The list: folded, opened to its last row, the largest files, a search, and what went away
 				s.active_tab = WorkspaceTab::Explorer;
-				for view in [View::Fusion, View::Layers, View::Bars, View::Lens] {
-					s.set_view(view);
-					for theme in 0..3 {
-						s.theme = theme;
+				for (listing, with_growth) in [
+					(Listing::Folders, false),
+					(Listing::Folders, true),
+					(Listing::Files, true),
+					(Listing::Search, true),
+					(Listing::Gone, true),
+				] {
+					s.expanded = if with_growth {
+						(0..d.t.len()).map(|i| Id(i as u32)).collect()
+					} else {
+						HashSet::new()
+					};
+					s.since = with_growth.then(|| lost.clone());
+					s.show_listing(listing);
+					// Every kind of row where space is tightest, one row elsewhere.
+					let all = if win_w < 1100. && dpi < 1.1 { usize::MAX } else { 1 };
+					for selected in s.rows.clone().into_iter().rev().take(all) {
+						s.selected = Some(selected);
+						s.reveal = true;
+						s.theme = selected.0 as usize % 3;
 						let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
 						s.draw(&mut c, win_w, win_h, dpi);
-						assert_hits_valid(&s, win_w, win_h, dpi, &format!("Explorer/{view:?}/t{theme}/p{pref}"));
+						assert_hits_valid(&s, win_w, win_h, dpi, &format!("List/{listing:?}/{selected:?}/p{pref}"));
 					}
 				}
+				s.show_listing(Listing::Folders);
 
 				// Explorer + Context Menu
 				s.theme = 0;
@@ -923,12 +933,30 @@ fn progress_and_real_tree_navigation() {
 	let mut s = State::default();
 	s.finish(Ok(Output::Tree(d.clone())));
 	let n = s.rows.iter().copied().find(|&n| d.dir(n)).unwrap();
-	s.go(n, None);
-	assert!(s.expanded.contains(&Id(0)) && s.expanded.contains(&n));
-	s.go(Id(0), Some(n));
+	let folded = s.rows.len();
+	s.toggle(n);
+	assert_eq!(s.rows.len(), folded + d.t.children_of(n).count());
+	let first = s.rows[s.rows.iter().position(|&r| r == n).unwrap() + 1];
+	assert_eq!(d.t.parent[first.0 as usize], n);
+	// A row inside a folder that closes hands the selection to the folder.
+	s.selected = Some(first);
+	s.toggle(n);
+	assert_eq!((s.rows.len(), s.selected), (folded, Some(n)));
+	s.show_in_folders(first);
+	assert!(s.expanded.contains(&n) && s.selected == Some(first) && s.rows.contains(&first));
+	s.step_level(false);
 	assert_eq!(s.selected, Some(n));
-	assert!(s.expanded.contains(&n));
-	let a = d.rows(Id(0), "*.rs", 0, false, &m).unwrap();
+	s.step_level(true);
+	assert_eq!(s.selected, Some(first));
+
+	s.show_listing(Listing::Files);
+	assert!(s.rows.iter().all(|&n| !d.dir(n)));
+	let bytes = |n: Id| d.t.allocated_bytes[n.0 as usize];
+	assert!(s.rows.windows(2).all(|w| bytes(w[0]) >= bytes(w[1])));
+	assert_eq!(d.largest_files(3, list::BY_SIZE, true), s.rows[..3]);
+	s.leave_list();
+	assert_eq!((s.listing, s.active_tab), (Listing::Folders, WorkspaceTab::Disk));
+	let a = d.search("*.rs", 0, false, &m).unwrap();
 	assert!(a.len() > 1);
 	assert!(a.windows(2).all(|w| d.name(w[0]) <= d.name(w[1])));
 	assert!(
@@ -952,8 +980,9 @@ fn disappearing_items_and_search() {
 	let d = Data::new(Arc::new(t), Some(&old), &m).unwrap();
 	assert_eq!(d.vanished.len(), 1);
 	assert_eq!(d.delta(root), 384);
-	assert_eq!(d.rows(root, ".pdf", 1, true, &m).unwrap(), vec![f]);
-	assert_eq!(d.rows(root, "", 1, true, &m).unwrap(), vec![dir]);
+	assert_eq!(d.search(".pdf", 1, true, &m).unwrap(), vec![f]);
+	assert_eq!(d.open_rows(&HashSet::new(), 1, true), vec![dir]);
+	assert_eq!(d.open_rows(&HashSet::from([dir]), 1, true), vec![dir, f]);
 }
 
 #[test]
@@ -1158,4 +1187,26 @@ fn what_is_left_out_in_bulk_is_said() {
 	s.add_all_safe_to_basket();
 	assert_eq!(s.staged_total_bytes, 2 << 30);
 	let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_virtual_disk_is_shrunk_rather_than_picked_with_one_key() {
+	let (s, _, _, target, _, slack, ..) = build_sample_state();
+	let d = s.data.clone().unwrap();
+	let disk = d.t.parent[slack.0 as usize];
+	assert!(!s.may_check(&d, disk));
+	assert!(s.may_check(&d, target));
+	let step = State::shrink_suggestion(&d, disk).unwrap();
+	assert_eq!(d.insights[step].node, Some(slack));
+	assert_eq!(State::shrink_suggestion(&d, target), None);
+
+	// Not opened yet, it is a plain file.
+	let mut t = ArenaTree::with_capacity(4);
+	let root = t.add_node(Id::NONE, "C:/", 0, 0, 0, Flags::IS_DIR);
+	let file = t.add_node(root, "Ext4.VHDX", 1 << 30, 1 << 30, 0, Flags::default());
+	t.rollup_subtree_sizes();
+	let d = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d.clone())));
+	assert!(!s.may_check(&d, file));
 }

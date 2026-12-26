@@ -18,11 +18,11 @@
 	clippy::wildcard_imports
 )]
 
-mod atlas;
 pub(super) mod data;
 mod disc;
 mod draw;
 mod growth;
+mod list;
 mod overlays;
 mod relief;
 #[cfg(test)]
@@ -31,8 +31,9 @@ mod tidy;
 mod window;
 
 use data::{Data, LauncherInventory, Meter};
+use list::Listing;
 use std::{
-	collections::{HashMap, HashSet, VecDeque},
+	collections::{HashMap, HashSet},
 	fs::File,
 	io::{BufWriter, Write as _},
 	path::{Path, PathBuf},
@@ -131,14 +132,12 @@ pub(super) struct ExecutionReportData {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
 	Back,
-	View(View),
 	Open(Id),
 	Scan,
 	Load,
 	Save,
 	Compare,
 	Find,
-	Missing,
 	SetTheme(usize),
 	SetVisualTier(u8),
 	Lang,
@@ -149,19 +148,14 @@ enum Action {
 	ShowFresh,
 	Up,
 	Copy,
-	RevealOs,
-	Locate,
 	Toggle(Id),
-	Tile(Id),
-	Fold,
-	Go(Id),
 	Row(Id),
 	Sort(usize),
-	Track(usize),
-	DragSplit,
+	Track,
+	List(Listing),
+	ListMenu(Id),
 	Submit,
 	Close,
-	Reset,
 	// 3-Step Flow + Quiet Utilities
 	ShowLocations,
 	ShowDisk,
@@ -231,7 +225,7 @@ enum Output {
 	/// A scan that ran beside the open view. Arrives outside any job.
 	Refreshed(Arc<Meter>, Result<Arc<Data>, String>),
 	/// What grew most, worked out beside the open view. Arrives outside any job.
-	Cause(Arc<Meter>, Option<Cause>),
+	Cause(Arc<Meter>, Option<(Arc<Data>, Option<Cause>)>),
 	/// Old versions below one `target/` of the given tree. Arrives outside any job.
 	OldBuilds(Arc<Data>, Id, OldBuilds),
 	ExpandedVhdx(Arc<Data>, Id),
@@ -309,58 +303,36 @@ struct Cause {
 	record: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum View {
-	#[default]
-	Fusion,
-	Layers,
-	Bars,
-	Lens,
-}
-
-struct Place {
-	root: Id,
-	selected: Option<Id>,
-	offset: [usize; 2],
-	sort: usize,
-	desc: bool,
-	query: String,
-	missing: bool,
-	rows: Vec<Id>,
-}
-
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct State {
-	history: VecDeque<Place>,
-	view: View,
 	click: Option<(Id, Instant, f32, f32)>,
-	tree_page: usize,
-	sync_page: bool,
-	atlas: atlas::Atlas,
 	disc: disc::Disc,
 	relief: relief::Relief,
 
 	data: Option<Arc<Data>>,
-	root: Id,
+	/// The open tree compared with an earlier record, for the list alone.
+	since: Option<Arc<Data>>,
+	listing: Listing,
 	expanded: HashSet<Id>,
-	tree: Vec<(Id, usize)>,
 	rows: Vec<Id>,
+	/// Size of the largest row, which the bars are drawn against.
+	widest: u64,
+	/// What suggestions can tidy up, by the address of the tree it belongs to.
+	tidy_nodes: (usize, Vec<Id>),
+	/// Bring the selected row into view with the next frame.
+	reveal: bool,
 	selected: Option<Id>,
 	sort: usize,
 	desc: bool,
 	query: String,
-	offset: [usize; 2],
+	offset: usize,
 	page: usize,
-	split: f32,
-	split_ratio: f32,
-	dragging_split: bool,
 	theme: usize,
 	os_light: bool,
 	editing: Option<Action>,
 	input: Field,
 	/// Where the edited text goes on, so that the IME can open its candidates there.
 	ime_spot: Option<Bounds>,
-	missing: bool,
 	notice: String,
 	job: Option<Job>,
 	/// Scan running beside the open view, which stays usable.
@@ -374,8 +346,8 @@ pub(super) struct State {
 	hits: Vec<(Bounds, Action)>,
 	hover: Option<Action>,
 	press: Option<Action>,
-	tracks: [Option<(Bounds, f32)>; 2],
-	drag: Option<(usize, f32)>,
+	track: Option<(Bounds, f32)>,
+	drag: Option<f32>,
 	last_scan: Option<PathBuf>,
 
 	// v1.0 Unified Phase, Workspace Tabs, Modals, Context Menu & Persistent History
@@ -442,33 +414,27 @@ pub(super) struct State {
 impl Default for State {
 	fn default() -> Self {
 		Self {
-			atlas: atlas::Atlas::default(),
-			history: VecDeque::new(),
-			view: View::default(),
 			click: None,
-			tree_page: 1,
-			sync_page: false,
 
 			data: None,
-			root: Id(0),
+			since: None,
+			listing: Listing::default(),
 			expanded: HashSet::new(),
-			tree: vec![],
 			rows: vec![],
+			widest: 1,
+			tidy_nodes: (0, vec![]),
+			reveal: false,
 			selected: None,
 			sort: 1,
 			desc: true,
 			query: String::new(),
-			offset: [0, 0],
+			offset: 0,
 			page: 1,
-			split: 0.,
-			split_ratio: 0.255,
-			dragging_split: false,
 			theme: 3,
 			os_light: false,
 			editing: None,
 			input: Field::default(),
 			ime_spot: None,
-			missing: false,
 			notice: i18n::diagnostic_note().unwrap_or_default(),
 			job: None,
 			refresh: None,
@@ -478,7 +444,7 @@ impl Default for State {
 			hits: vec![],
 			hover: None,
 			press: None,
-			tracks: [None, None],
+			track: None,
 			drag: None,
 			last_scan: None,
 
@@ -607,7 +573,6 @@ impl State {
 		self.exclude_dot_dirs = settings.exclude_dot_dirs;
 		self.keep_records = settings.keep_records;
 		self.fast_drive_scan = settings.fast_drive_scan;
-		self.split_ratio = settings.split_ratio.clamp(0.18, 0.42);
 		self.win_geometry = (settings.win_width, settings.win_height, settings.win_x, settings.win_y);
 	}
 
@@ -621,7 +586,6 @@ impl State {
 			exclude_dot_dirs: self.exclude_dot_dirs,
 			keep_records: self.keep_records,
 			fast_drive_scan: self.fast_drive_scan,
-			split_ratio: self.split_ratio.clamp(0.18, 0.42),
 			win_width: self.win_geometry.0,
 			win_height: self.win_geometry.1,
 			win_x: self.win_geometry.2,
@@ -1230,7 +1194,7 @@ impl State {
 		}
 		if let Ok(Output::Cause(meter, cause)) = out {
 			if self.cause_search.as_ref().is_some_and(|m| Arc::ptr_eq(m, &meter)) {
-				self.cause = cause;
+				(self.since, self.cause) = cause.map_or((None, None), |(since, cause)| (Some(since), cause));
 			}
 			return;
 		}
@@ -1253,7 +1217,6 @@ impl State {
 		self.press = None;
 		self.drag = None;
 		self.hover = None;
-		self.dragging_split = false;
 		match out {
 			Ok(Output::ActivateWindow | Output::CustodyDue(_) | Output::Refreshed(..) | Output::Cause(..) | Output::OldBuilds(..)) => {}
 			Ok(Output::HeldRestored(original)) => {
@@ -1565,7 +1528,6 @@ impl State {
 				self.notice = e;
 			}
 			Ok(Output::ExpandedVhdx(data, vhdx_node)) => {
-				atlas::invalidate(&mut self.atlas);
 				self.notice = i18n::fmt(
 					Msg::NoticeScanDoneFmt,
 					&[
@@ -1579,7 +1541,8 @@ impl State {
 				self.active_tab = WorkspaceTab::Explorer;
 				self.modal = ModalKind::None;
 				self.phase = AppPhase::Ready;
-				self.go(vhdx_node, None);
+				self.expanded.insert(vhdx_node);
+				self.show_in_folders(vhdx_node);
 			}
 			Ok(Output::Compared(data)) => {
 				self.data = Some(data);
@@ -1588,11 +1551,7 @@ impl State {
 			}
 			Ok(Output::Tree(data)) => self.open_tree(data, secs),
 			Ok(Output::Rows(v, q, col, desc)) => {
-				if q != self.query {
-					self.remember();
-				}
-				self.missing = false;
-				self.sync_page = true;
+				self.show_listing(Listing::Search);
 				self.rows = v;
 				self.sort = col;
 				self.desc = desc;
@@ -1601,7 +1560,7 @@ impl State {
 					.selected
 					.filter(|n| self.rows.contains(n))
 					.or_else(|| self.rows.first().copied());
-				self.offset[1] = 0;
+				self.refill();
 				self.active_tab = WorkspaceTab::Explorer;
 				self.phase = AppPhase::Ready;
 				self.notice = i18n::fmt(
@@ -1662,18 +1621,12 @@ impl State {
 				],
 			)
 		};
-		self.sort = if data.earlier.is_some() { 5 } else { 1 };
+		self.sort = if data.earlier.is_some() { list::BY_GROWTH } else { list::BY_SIZE };
 		self.desc = true;
-		let folded = self.atlas.folded;
-		self.atlas = atlas::Atlas::default();
 		self.disc = disc::Disc::default();
-		self.atlas.folded = folded;
-		self.root = Id(0);
-		self.query.clear();
-		self.missing = false;
-		self.history.clear();
 		self.click = None;
-		self.sync_page = true;
+		self.since = None;
+		self.selected = None;
 		self.basket = CleanupBasket::new();
 		self.last_exec_errors.clear();
 		self.last_report = None;
@@ -1713,138 +1666,15 @@ impl State {
 		self.note_free_space();
 		self.refresh_basket_visuals();
 		self.expanded.clear();
-		self.offset = [0; 2];
 		if let Some(prop) = self.pending_proposals_path.take()
 			&& let Err(e) = self.load_mcp_proposals_file(&prop)
 		{
 			self.notice = e;
 		}
-		self.go(Id(0), None);
+		self.show_listing(Listing::Folders);
 	}
 
-	fn rebuild(&mut self) {
-		let Some(d) = &self.data else {
-			return;
-		};
-		self.tree.clear();
-		let mut stack = vec![(Id(0), 0)];
-		while let Some((id, depth)) = stack.pop() {
-			self.tree.push((id, depth));
-			if self.expanded.contains(&id) {
-				stack.extend(d.folders(id).into_iter().rev().map(|n| (n, depth + 1)));
-			}
-		}
-		self.clamp();
-	}
-
-	fn remember(&mut self) {
-		let place = Place {
-			root: self.root,
-			selected: self.selected,
-			offset: self.offset,
-			sort: self.sort,
-			desc: self.desc,
-			query: std::mem::take(&mut self.query),
-			missing: self.missing,
-			rows: std::mem::take(&mut self.rows),
-		};
-		self.history.push_back(place);
-		while self.history.len() > 1
-			&& (self.history.len() > 48 || self.history.iter().map(|p| p.rows.capacity()).sum::<usize>() > 8_000_000)
-		{
-			self.history.pop_front();
-		}
-	}
-
-	fn back(&mut self) {
-		if let Some(p) = self.history.pop_back() {
-			self.root = p.root;
-			self.selected = p.selected;
-			self.sort = p.sort;
-			self.desc = p.desc;
-			self.query = p.query;
-			self.rows = p.rows;
-			self.missing = p.missing;
-			self.hover = None;
-			self.click = None;
-			if let Some(d) = &self.data {
-				let mut a = self.root;
-				while a.is_some() {
-					self.expanded.insert(a);
-					a = d.t.parent[a.0 as usize];
-				}
-			}
-			self.rebuild();
-			self.offset = p.offset;
-			self.sync_page = false;
-		}
-	}
-
-	fn go(&mut self, n: Id, focus: Option<Id>) {
-		self.sync_page = true;
-		self.hover = None;
-		self.click = None;
-		if self.data.is_some() && (self.root != n || !self.query.is_empty() || self.missing) {
-			self.remember();
-		}
-		let Some(d) = &self.data else {
-			return;
-		};
-		self.missing = false;
-		self.root = n;
-		self.query.clear();
-		let mut a = n;
-		while a.is_some() {
-			self.expanded.insert(a);
-			a = d.t.parent[a.0 as usize];
-		}
-		self.rows = d
-			.rows(n, "", self.sort, self.desc, &Meter::default())
-			.expect("in-memory local listing");
-		self.selected = focus.filter(|f| self.rows.contains(f)).or_else(|| self.rows.first().copied());
-		self.offset[1] = 0;
-		self.rebuild();
-		self.reveal();
-	}
-
-	fn reveal(&mut self) {
-		for (k, index) in [
-			self.tree.iter().position(|&(id, _)| id == self.root),
-			self.selected.and_then(|n| self.rows.iter().position(|&i| i == n)),
-		]
-		.into_iter()
-		.enumerate()
-		{
-			if let Some(i) = index
-				&& !(self.offset[k]..self.offset[k] + self.pages(k)).contains(&i)
-			{
-				self.offset[k] = i.saturating_sub(2);
-			}
-		}
-		self.clamp();
-	}
-
-	fn count(&self, k: usize) -> usize {
-		if k == 0 {
-			self.tree.len()
-		} else if self.missing {
-			self.data.as_ref().map_or(0, |d| d.vanished.len())
-		} else {
-			self.rows.len()
-		}
-	}
-
-	fn pages(&self, k: usize) -> usize {
-		if k == 0 { self.tree_page } else { self.page }
-	}
-
-	fn clamp(&mut self) {
-		for k in 0..2 {
-			self.offset[k] = self.offset[k].min(self.count(k).saturating_sub(self.pages(k)));
-		}
-	}
-
-	fn scroll(&mut self, k: usize, by: isize) {
+	fn scroll(&mut self, by: isize) {
 		if self.is_busy_executing() || self.context_menu.is_some() {
 			return;
 		}
@@ -1886,8 +1716,7 @@ impl State {
 			WorkspaceTab::Disk => self.disc.step(by.signum()),
 			WorkspaceTab::Settings | WorkspaceTab::Custody => {}
 			WorkspaceTab::Explorer => {
-				self.sync_page = false;
-				self.offset[k.min(1)] = self.offset[k.min(1)].saturating_add_signed(by);
+				self.offset = self.offset.saturating_add_signed(by);
 				self.clamp();
 				self.hover = None;
 			}
@@ -1901,28 +1730,13 @@ impl State {
 		if self.modal == ModalKind::None && self.active_tab == WorkspaceTab::Disk && self.data.is_some() {
 			return self.disc.hit(x, y);
 		}
-		if self.modal == ModalKind::None && self.context_menu.is_none() && self.active_tab == WorkspaceTab::Explorer {
-			let mut best: Option<(f32, Action)> = None;
-			for &(b, a) in self.hits.iter().rev() {
-				if matches!(a, Action::Tile(_)) && y >= b.y && y <= b.bottom() && b.w < 8.0 {
-					let dist = (x - (b.x + b.w * 0.5)).abs();
-					if dist <= 4.0 && best.is_none_or(|(d, _)| dist < d) {
-						best = Some((dist, a));
-					}
-				}
-			}
-			if let Some((_, a)) = best {
-				return Some(a);
-			}
-		}
 		None
 	}
 
-	fn drag_to(&mut self, k: usize, y: f32) {
-		self.sync_page = false;
-		if let Some((r, h)) = self.tracks[k] {
+	fn drag_to(&mut self, y: f32) {
+		if let Some((r, h)) = self.track {
 			let f = ((y - r.y) / (r.h - h).max(1.)).clamp(0., 1.);
-			self.offset[k] = (f * self.count(k).saturating_sub(self.pages(k)) as f32).round() as usize;
+			self.offset = (f * self.count().saturating_sub(self.page) as f32).round() as usize;
 		}
 	}
 
@@ -1935,12 +1749,12 @@ impl State {
 			if v.is_empty() {
 				self.editing = None;
 				self.input.blur();
-				self.go(self.root, None);
+				self.show_listing(Listing::Folders);
 				return;
 			}
 			if let Some(d) = self.data.clone() {
 				let label = i18n::fmt(Msg::NavSearchFmt, &[("q", &v)]);
-				self.start(bus, label, move |m| Ok(Output::Rows(d.rows(Id(0), &v, 1, true, m)?, v, 1, true)));
+				self.start(bus, label, move |m| Ok(Output::Rows(d.search(&v, 1, true, m)?, v, 1, true)));
 			}
 			return;
 		}
@@ -2189,7 +2003,8 @@ impl State {
 
 	/// Names what fills the drive once there is something to warn about. The view never waits for it.
 	fn seek_cause(&mut self, bus: &EventLoopProxy<Answer>) {
-		if self.horizon.is_none() || self.cause_search.is_some() || self.refresh.is_some() || self.fresh.is_some() {
+		let wanted = self.horizon.is_some() || self.active_tab == WorkspaceTab::Explorer;
+		if !wanted || self.cause_search.is_some() || self.refresh.is_some() || self.fresh.is_some() {
 			return;
 		}
 		let Some(d) = self.data.clone().filter(|d| d.earlier.is_none()) else {
@@ -2219,9 +2034,7 @@ impl State {
 			|| self.editing.is_some()
 			|| self.press.is_some()
 			|| self.drag.is_some()
-			|| self.dragging_split
-			|| self.missing
-			|| !self.query.is_empty()
+			|| self.listing != Listing::Folders
 			|| (self.data.as_ref().is_some_and(|d| d.earlier.is_some()) && !self.disc.shows_growth())
 	}
 
@@ -2247,8 +2060,8 @@ impl State {
 			Id(0)
 		};
 		let (tab, sort, desc) = (self.active_tab, self.sort, self.desc);
-		let place = nearest(self.root);
-		let selected = self.selected.and_then(moved);
+		let selected = self.selected.map(nearest);
+		let row = self.offset;
 		let expanded: HashSet<Id> = self.expanded.iter().copied().filter_map(moved).collect();
 		let scopes: HashMap<Id, usize> = self
 			.insight_scope_choice
@@ -2287,8 +2100,9 @@ impl State {
 		self.insights_offset = offset;
 		(self.sort, self.desc) = (sort, desc);
 		self.expanded = expanded;
-		self.go(place, selected);
-		self.history.clear();
+		self.selected = selected;
+		self.show_listing(Listing::Folders);
+		self.offset = row;
 		self.disc.open(disc_root);
 		if let Some(n) = disc_picked {
 			self.disc.pick(n);
@@ -2361,13 +2175,13 @@ impl State {
 			AddAllSafeToBasket, AdoptMcp, AskCompactVhdx, AskEmptyRecycleBin, AskRelease, AskRelief, Back, Cancel, ClearBasket, Close,
 			CloseContextMenu, CloseOverlay, Compare, CompareRecord, ConfirmCompactVhdx, ConfirmEmptyRecycleBin, ConfirmExecClean,
 			ConfirmRelease, ConfirmRelief, Copy, CopyHiberfilOffCmd, CopyVhdxCompactCmd, CopyWslInspectCmd, DirectDeleteSingle, DiscGrowth,
-			DiscList, DiscOpen, DiscPick, DiscReview, DiscUp, DismissMcp, DismissReport, DragSplit, EditArchiveDest, ExportMarkdown,
-			ExportScript, Find, Fold, Go, HurryRefresh, JumpToNode, Lang, LaunchQuick, LaunchVolume, Load, Locate, Missing, Open,
-			OpenHistoryDetailLog, OpenSteam, OpenWindowsStorageSettings, PickInsightScope, Reset, RestoreHeld, RevealHeld, RevealNodeOs,
-			RevealOs, Row, Save, Scan, SelectHistory, SelectInsight, SetDeleteDefault, SetDeleteMethod, SetTheme, SetVisualTier,
-			ShowBasket, ShowCustody, ShowDisk, ShowFresh, ShowHistory, ShowInsights, ShowLocations, ShowSettings, Sort, StageArchive,
-			StageArchiveInsight, StopRefresh, Submit, Tile, Toggle, ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight,
-			ToggleExcludeDotDirs, ToggleFastDriveScan, ToggleKeepRecords, Track, Unpm, Unstage, Up, View,
+			DiscList, DiscOpen, DiscPick, DiscReview, DiscUp, DismissMcp, DismissReport, EditArchiveDest, ExportMarkdown, ExportScript,
+			Find, HurryRefresh, JumpToNode, Lang, LaunchQuick, LaunchVolume, List, ListMenu, Load, Open, OpenHistoryDetailLog, OpenSteam,
+			OpenWindowsStorageSettings, PickInsightScope, RestoreHeld, RevealHeld, RevealNodeOs, Row, Save, Scan, SelectHistory,
+			SelectInsight, SetDeleteDefault, SetDeleteMethod, SetTheme, SetVisualTier, ShowBasket, ShowCustody, ShowDisk, ShowFresh,
+			ShowHistory, ShowInsights, ShowLocations, ShowSettings, Sort, StageArchive, StageArchiveInsight, StopRefresh, Submit, Toggle,
+			ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight, ToggleExcludeDotDirs, ToggleFastDriveScan, ToggleKeepRecords, Track,
+			Unpm, Unstage, Up,
 		};
 		self.notice.clear();
 		if self.job.is_some() && !matches!(a, Cancel | StopRefresh | SetTheme(_) | SetVisualTier(_) | Lang) {
@@ -2423,6 +2237,10 @@ impl State {
 					&& !d.hidden[id.0 as usize]
 					&& d.t.children_of(id).next().is_some()
 				{
+					if self.active_tab != WorkspaceTab::Disk {
+						self.active_tab = WorkspaceTab::Disk;
+						self.disc.show_growth(false);
+					}
 					self.disc.open(id);
 					self.hover = None;
 				}
@@ -2452,9 +2270,9 @@ impl State {
 				self.persist_settings();
 			}
 			DiscList(id) => {
-				if let Some(d) = self.data.clone() {
+				if self.data.is_some() {
 					self.active_tab = WorkspaceTab::Explorer;
-					self.go(d.t.parent[id.0 as usize], Some(id));
+					self.show_in_folders(id);
 				}
 			}
 			ShowCustody => {
@@ -2636,15 +2454,11 @@ impl State {
 				};
 				self.set_input_text(&initial);
 			}
-			Missing => {
-				self.modal = ModalKind::None;
-				self.active_tab = WorkspaceTab::Explorer;
-				self.missing = !self.missing;
-				self.offset[1] = 0;
-			}
-			Up if self.missing => {
-				self.missing = false;
-				self.offset[1] = 0;
+			List(listing) => self.show_listing(listing),
+			ListMenu(node) => {
+				if let Some((r, _)) = self.hits.iter().find(|(_, action)| *action == a) {
+					self.context_menu = Some(ContextMenuState { node, x: r.x, y: r.y });
+				}
 			}
 			Close => {
 				self.input.blur();
@@ -2682,72 +2496,35 @@ impl State {
 			Unpm => match unpm::launch_bundled_manager() {
 				Ok(msg) | Err(msg) => self.notice = msg,
 			},
-			Reset => {
-				self.modal = ModalKind::None;
-				self.active_tab = WorkspaceTab::Explorer;
-				self.expanded.clear();
-				self.go(Id(0), None);
-			}
-			Toggle(n) => {
-				if !self.expanded.remove(&n) {
-					self.expanded.insert(n);
+			Toggle(n) => self.toggle(n),
+			Back => match self.active_tab {
+				WorkspaceTab::Disk => {
+					if let Some(d) = self.data.clone() {
+						self.disc.up(&d);
+						self.hover = None;
+					}
 				}
-				self.rebuild();
-			}
-			Back => self.back(),
-			Open(id) | Tile(id) => self.enter_or_expand(id, bus),
-			View(view) => self.set_view(view),
-			Fold => {
-				self.sync_page = true;
-				self.atlas.folded = true;
-				self.reveal();
-			}
-			Go(n) => {
-				self.modal = ModalKind::None;
-				self.active_tab = WorkspaceTab::Explorer;
-				self.go(n, None);
-			}
+				WorkspaceTab::Explorer => self.leave_list(),
+				_ => {}
+			},
+			Open(id) => self.enter_or_expand(id, bus),
 			JumpToNode(n) => {
 				self.modal = ModalKind::None;
 				self.active_tab = WorkspaceTab::Explorer;
-				if let Some(d) = &self.data {
-					if d.dir(n) {
-						let parent = d.t.parent[n.0 as usize];
-						if parent.is_some() {
-							self.go(parent, Some(n));
-						} else {
-							self.go(n, None);
-						}
-					} else {
-						self.go(d.t.parent[n.0 as usize], Some(n));
-					}
+				if self.data.is_some() {
+					self.show_in_folders(n);
 				}
 			}
 			Row(id) => {
 				self.selected = Some(id);
-				self.reveal_list();
+				self.reveal = true;
 			}
 			Up => {
 				if self.modal != ModalKind::None {
 					self.modal = ModalKind::None;
 					return;
 				}
-				if self.active_tab != WorkspaceTab::Explorer {
-					self.active_tab = WorkspaceTab::Explorer;
-					return;
-				}
-				if let Some(d) = &self.data {
-					if !self.query.is_empty() {
-						self.go(self.root, None);
-					} else if self.root != Id(0) {
-						self.go(d.t.parent[self.root.0 as usize], Some(self.root));
-					}
-				}
-			}
-			Locate => {
-				if let (Some(d), Some(id)) = (&self.data, self.selected) {
-					self.go(d.t.parent[id.0 as usize], Some(id));
-				}
+				self.leave_list();
 			}
 			Copy => {
 				if let (Some(d), Some(id)) = (&self.data, self.selected) {
@@ -2772,17 +2549,6 @@ impl State {
 						self.notice = e;
 					} else {
 						self.notice = i18n::msg(Msg::NoticeOpenedWinStorage).into();
-					}
-				}
-			}
-			RevealOs => {
-				if let (Some(d), Some(id)) = (&self.data, self.selected) {
-					if d.t.is_virtual_guest_node(id) {
-						self.copy_wsl_inspect_cmd(id);
-						return;
-					}
-					if let Err(e) = unpm::reveal_in_file_manager(&d.path(id)) {
-						self.notice = e;
 					}
 				}
 			}
@@ -2961,16 +2727,19 @@ impl State {
 				self.execute_cleanup_batch(bus, self.basket.clone(), direct, self.auto_compact_vhdx);
 			}
 			Sort(i) => {
-				if let Some(d) = self.data.clone() {
-					let desc = if self.sort == i { !self.desc } else { i != 0 };
-					let q = self.query.clone();
-					let root = self.root;
-					self.start(bus, "sort".into(), move |m| {
-						Ok(Output::Rows(d.rows(root, &q, i, desc, m)?, q, i, desc))
-					});
+				let desc = if self.sort == i { !self.desc } else { i != 0 };
+				if self.listing == Listing::Search {
+					if let Some(d) = self.growth_data().or_else(|| self.data.clone()) {
+						let q = self.query.clone();
+						self.start(bus, "sort".into(), move |m| Ok(Output::Rows(d.search(&q, i, desc, m)?, q, i, desc)));
+					}
+				} else {
+					(self.sort, self.desc) = (i, desc);
+					self.refill();
+					self.reveal = true;
 				}
 			}
-			Track(_) | DragSplit => {}
+			Track => {}
 		}
 	}
 
@@ -3407,16 +3176,6 @@ impl State {
 		});
 	}
 
-	fn set_view(&mut self, view: View) {
-		let visible = self
-			.selected
-			.is_some_and(|id| self.rows.iter().skip(self.offset[1]).take(self.page).any(|&n| n == id));
-		self.view = view;
-		self.atlas.folded = false;
-		self.hover = None;
-		self.sync_page = visible;
-	}
-
 	fn pointer_action(&mut self, a: Action, x: f32, y: f32) -> Action {
 		let last = self.click.take();
 		if let Action::Row(n) | Action::DiscPick(n) = a {
@@ -3442,8 +3201,8 @@ impl State {
 			return;
 		};
 		self.hover = None;
-		if d.dir(n) {
-			self.go(n, None);
+		if d.dir(n) && self.listing == Listing::Folders {
+			self.toggle(n);
 		} else if d.is_unexpanded_vhdx(n) {
 			let vhdx_path = PathBuf::from(d.path(n));
 			let label = vhdx_path.display().to_string();
@@ -3469,18 +3228,8 @@ impl State {
 				}
 				Ok(Output::ExpandedVhdx(Arc::new(next_data), n))
 			});
-		} else {
-			self.go(d.t.parent[n.0 as usize], Some(n));
-		}
-	}
-
-	fn reveal_list(&mut self) {
-		if let Some(index) = self.selected.and_then(|id| self.rows.iter().position(|&n| n == id)) {
-			if index < self.offset[1] {
-				self.offset[1] = index;
-			} else if index >= self.offset[1] + self.page {
-				self.offset[1] = (index + 1).saturating_sub(self.page);
-			}
+		} else if self.listing != Listing::Folders {
+			self.show_in_folders(n);
 		}
 	}
 }
@@ -3534,15 +3283,15 @@ fn cause_record(records: &[Record], now: i64) -> Option<usize> {
 		.or_else(|| records.len().checked_sub(1))
 }
 
-fn find_cause(d: &Data, old: &ArenaTree, record: usize, m: &Meter) -> Option<Cause> {
-	let compared = d.with_earlier(old, m).ok()?;
-	let top = growth::main_spot(&compared)?;
-	Some(Cause {
+fn find_cause(d: &Data, old: &ArenaTree, record: usize, m: &Meter) -> Option<(Arc<Data>, Option<Cause>)> {
+	let compared = Arc::new(d.with_earlier(old, m).ok()?);
+	let cause = growth::main_spot(&compared).map(|top| Cause {
 		name: disc::spot_label(&compared, top.node),
 		grown: top.grown,
 		age_secs: d.t.scanned_at_unix_secs - old.scanned_at_unix_secs,
 		record,
-	})
+	});
+	Some((compared, cause))
 }
 
 fn current_unix_secs() -> i64 {

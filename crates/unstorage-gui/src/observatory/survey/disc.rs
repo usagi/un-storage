@@ -234,7 +234,7 @@ fn promoted(d: &Data, root: Id) -> Option<Vec<Id>> {
 }
 
 /// Largest set of nodes the suggestions may tidy up, without overlaps.
-fn tidy_nodes(d: &Data) -> Vec<Id> {
+pub(super) fn tidy_nodes(d: &Data) -> Vec<Id> {
 	let mut nodes: Vec<Id> = Vec::new();
 	for ins in &d.insights {
 		if ins.tier != TrustTier::DirectBasketSafe || ins.kind == InsightKind::SystemRecycleBin {
@@ -254,7 +254,7 @@ fn tidy_nodes(d: &Data) -> Vec<Id> {
 	nodes
 }
 
-fn tidy_bytes(d: &Data, tidy: &[Id], node: Id) -> u64 {
+pub(super) fn tidy_bytes(d: &Data, tidy: &[Id], node: Id) -> u64 {
 	if tidy.iter().any(|&t| d.t.is_ancestor(t, node, true)) {
 		return d.t.allocated_bytes[node.0 as usize];
 	}
@@ -456,7 +456,7 @@ impl Paint {
 	}
 }
 
-fn is_system(d: &Data, n: Id) -> bool {
+pub(super) fn is_system(d: &Data, n: Id) -> bool {
 	let i = n.0 as usize;
 	d.t.flags[i].contains(Flags::IS_MANAGED_APP_BOUNDARY)
 		|| d.t.category[i] == unstorage_core::ReclaimCategory::ProtectedSystemOrVcs
@@ -653,6 +653,8 @@ impl State {
 			return;
 		};
 		if let Some(&index) = self.suggestions_for(&d, node).first() {
+			self.open_tidy_at(&d, index);
+		} else if let Some(index) = Self::shrink_suggestion(&d, node) {
 			self.open_tidy_at(&d, index);
 		}
 	}

@@ -28,7 +28,6 @@ pub(super) struct AppSettings {
 	pub keep_records: bool,
 	/// Ask for administrator approval to read whole NTFS drives from their file table.
 	pub fast_drive_scan: bool,
-	pub split_ratio: f32,
 	pub win_width: Option<f32>,
 	pub win_height: Option<f32>,
 	pub win_x: Option<i32>,
@@ -49,7 +48,6 @@ impl Default for AppSettings {
 			exclude_dot_dirs: true,
 			keep_records: true,
 			fast_drive_scan: true,
-			split_ratio: 0.255,
 			win_width: None,
 			win_height: None,
 			win_x: None,
@@ -173,12 +171,6 @@ pub(super) fn load_settings_from(path: &Path) -> AppSettings {
 	if let Some(v) = val.get("exclude_dot_dirs").and_then(Value::as_bool) {
 		s.exclude_dot_dirs = v;
 	}
-	if let Some(v) = val.get("split_ratio").and_then(Value::as_f64) {
-		#[allow(clippy::cast_possible_truncation)]
-		{
-			s.split_ratio = (v as f32).clamp(0.18, 0.42);
-		}
-	}
 	if let Some(v) = val.get("win_width").and_then(Value::as_f64).filter(|&x| x >= 960.0) {
 		#[allow(clippy::cast_possible_truncation)]
 		{
@@ -222,10 +214,6 @@ pub(super) fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<()
 	map.insert("fast_drive_scan".to_owned(), Value::from(settings.fast_drive_scan));
 	map.insert("keep_records".to_owned(), Value::from(settings.keep_records));
 	map.insert("exclude_dot_dirs".to_owned(), Value::from(settings.exclude_dot_dirs));
-	map.insert(
-		"split_ratio".to_owned(),
-		Value::from(f64::from(settings.split_ratio.clamp(0.18, 0.42))),
-	);
 	if let Some(w) = settings.win_width {
 		map.insert("win_width".to_owned(), Value::from(f64::from(w)));
 	}

@@ -1463,7 +1463,10 @@ impl State {
 		if caps.can_stage_archive {
 			items.push((Action::StageArchive(cm.node), i18n::msg(Msg::CtxMoveDrive), false));
 		}
-		if d.dir(cm.node) || d.is_unexpanded_vhdx(cm.node) {
+		if d.dir(cm.node) && d.t.first_child[cm.node.0 as usize].is_some() {
+			items.push((Action::DiscOpen(cm.node), i18n::msg(Msg::CtxOnDisc), false));
+		}
+		if d.is_unexpanded_vhdx(cm.node) {
 			items.push((Action::Open(cm.node), i18n::msg(Msg::CtxOpenFolder), false));
 		}
 		if caps.can_open_in_os {
