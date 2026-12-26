@@ -94,6 +94,7 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 <summary>When the Drive Will Be Full</summary>
 
 - Below the heading of a drive, the app says roughly when it will be full at the current pace: today or tomorrow, in a few days, in about a week, or in about a month. If it lasts longer, it says nothing.
+- Once the scan is done, it also names the place that grew most since an earlier record. Click the line to open **What Grew**.
 - This is a rough guide. Large downloads and cleanups change it, so it never names a number of days. It goes by the last day or the last 30 days, whichever filled the drive faster.
 - It needs at least half a day of readings, so it may stay silent on the first day.
 - Only the free space and the time are noted when you open the app, in `%LOCALAPPDATA%\UNStorage\free-space.tsv` (GNU/Linux: `$XDG_DATA_HOME/UNStorage/free-space.tsv`). Nothing runs in the background. Clear **Keep every scan** under **History** to stop both the notes and the forecast.

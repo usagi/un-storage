@@ -413,6 +413,7 @@ messages! {
 	HorizonDays => ("horizon.days", "At this pace, the drive is full in a few days.", "この調子だと、数日でいっぱいになります。"),
 	HorizonWeek => ("horizon.week", "At this pace, the drive is full in about a week.", "この調子だと、1 週間ほどでいっぱいになります。"),
 	HorizonMonth => ("horizon.month", "At this pace, the drive is full in about a month.", "この調子だと、1 か月ほどでいっぱいになります。"),
+	HorizonNamedFmt => ("horizon.named", " %{name} grew by %{size} in %{age}.", "%{age}で %{name} が %{size} 増えました。"),
 	HorizonCause => ("horizon.cause", " See What Grew for the cause.", "原因は「増えた所」で分かります。"),
 	ReliefTitleFmt => ("relief.title", "%{drive} has only %{free} left", "%{drive} の空きは、残り %{free} です"),
 	ReliefFirstFmt => ("relief.first", "%{size} can be freed at little cost", "すぐ作り直せる物が %{size} あります"),

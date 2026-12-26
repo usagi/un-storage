@@ -232,6 +232,8 @@ enum Output {
 	Tree(Arc<Data>),
 	/// A scan that ran beside the open view. Arrives outside any job.
 	Refreshed(Arc<Meter>, Result<Arc<Data>, String>),
+	/// What grew most, worked out beside the open view. Arrives outside any job.
+	Cause(Arc<Meter>, Option<Cause>),
 	ExpandedVhdx(Arc<Data>, Id),
 	Compared(Arc<Data>),
 	Rows(Vec<Id>, String, usize, bool),
@@ -282,6 +284,16 @@ struct Job {
 	began: Instant,
 	m: Arc<Meter>,
 	label: String,
+}
+
+/// The place that grew most since an earlier record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Cause {
+	name: String,
+	grown: u64,
+	age_secs: i64,
+	/// Index of that record.
+	record: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -391,6 +403,9 @@ pub(super) struct State {
 	/// Set once the user's own data is loaded.
 	space_log: Option<SpaceLog>,
 	horizon: Option<Horizon>,
+	cause: Option<Cause>,
+	/// The search for `cause` in the open tree, running or done.
+	cause_search: Option<Arc<Meter>>,
 	cached_plan: Option<unstorage_core::plan::ValidatedCleanupPlan>,
 	last_exec_errors: HashMap<Id, String>,
 	archive_dest: Option<PathBuf>,
@@ -485,6 +500,8 @@ impl Default for State {
 			live_vol_total_override: None,
 			space_log: None,
 			horizon: None,
+			cause: None,
+			cause_search: None,
 			cached_plan: None,
 			last_exec_errors: HashMap::new(),
 			archive_dest: None,
@@ -1238,6 +1255,12 @@ impl State {
 			}
 			return;
 		}
+		if let Ok(Output::Cause(meter, cause)) = out {
+			if self.cause_search.as_ref().is_some_and(|m| Arc::ptr_eq(m, &meter)) {
+				self.cause = cause;
+			}
+			return;
+		}
 		if let Ok(Output::Refreshed(meter, result)) = out {
 			self.finish_refresh(&meter, result);
 			return;
@@ -1253,7 +1276,7 @@ impl State {
 		self.hover = None;
 		self.dragging_split = false;
 		match out {
-			Ok(Output::ActivateWindow | Output::CustodyDue(_) | Output::Refreshed(..)) => {}
+			Ok(Output::ActivateWindow | Output::CustodyDue(_) | Output::Refreshed(..) | Output::Cause(..)) => {}
 			Ok(Output::HeldRestored(original)) => {
 				self.refresh_custody();
 				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
@@ -1669,6 +1692,10 @@ impl State {
 		self.live_free_bytes_override = host_space.map(|(_, free)| free);
 		self.live_recycle_bytes = measure_recycle_bin_bytes(Path::new(&data.t.root_path));
 		self.horizon = None;
+		self.cause = None;
+		if let Some(old) = self.cause_search.take() {
+			old.scan.cancelled.store(true, Relaxed);
+		}
 		if self.live_recycle_bytes.is_some_and(|b| b < (16 << 20))
 			&& let Some((rid, _)) = Self::recycle_bin_node(&data)
 		{
@@ -2136,6 +2163,27 @@ impl State {
 		if self.fresh.is_some() && !self.is_occupied() {
 			self.show_fresh(bus);
 		}
+		self.seek_cause(bus);
+	}
+
+	/// Names what fills the drive once there is something to warn about. The view never waits for it.
+	fn seek_cause(&mut self, bus: &EventLoopProxy<Answer>) {
+		if self.horizon.is_none() || self.cause_search.is_some() || self.refresh.is_some() || self.fresh.is_some() {
+			return;
+		}
+		let Some(d) = self.data.clone().filter(|d| d.earlier.is_none()) else {
+			return;
+		};
+		let Some(index) = cause_record(&self.records, d.t.scanned_at_unix_secs) else {
+			return;
+		};
+		let m = Arc::new(Meter::default());
+		self.cause_search = Some(m.clone());
+		let (record, tx) = (self.records[index].clone(), bus.clone());
+		std::thread::spawn(move || {
+			let cause = data::load(&record.path, &m).ok().and_then(|old| find_cause(&d, &old, index, &m));
+			let _ = tx.send_event(Ok(Output::Cause(m, cause)));
+		});
 	}
 
 	fn show_fresh(&mut self, bus: &EventLoopProxy<Answer>) {
@@ -2230,8 +2278,21 @@ impl State {
 		growth && !self.records.is_empty()
 	}
 
+	/// Keeping a new record thins out older ones a moment after they were listed. Then the one closest in time stands in.
+	fn living_record(&mut self, index: usize) -> Option<Record> {
+		let wanted = self.records.get(index)?.clone();
+		if wanted.path.exists() {
+			return Some(wanted);
+		}
+		self.records.retain(|r| r.path.exists());
+		self.records
+			.iter()
+			.min_by_key(|r| (r.scanned_at - wanted.scanned_at).abs())
+			.cloned()
+	}
+
 	fn compare_with_record(&mut self, index: usize, bus: &EventLoopProxy<Answer>) {
-		let (Some(d), Some(record)) = (self.data.clone(), self.records.get(index).cloned()) else {
+		let (Some(d), Some(record)) = (self.data.clone(), self.living_record(index)) else {
 			return;
 		};
 		let label = i18n::msg(Msg::GrowthLoading).to_owned();
@@ -3588,6 +3649,26 @@ fn scan_target(p: &Path, m: &Meter, file_table: FileTableUse, exclude_dot_dirs: 
 		std::thread::spawn(move || store.keep(&t));
 	}
 	Ok(Arc::new(data))
+}
+
+/// The newest record from at least half a day before `now`, so that one task does not stand for the trend; otherwise
+/// the oldest one. `records` are newest first.
+fn cause_record(records: &[Record], now: i64) -> Option<usize> {
+	records
+		.iter()
+		.position(|r| now - r.scanned_at >= 12 * 3600)
+		.or_else(|| records.len().checked_sub(1))
+}
+
+fn find_cause(d: &Data, old: &ArenaTree, record: usize, m: &Meter) -> Option<Cause> {
+	let compared = d.with_earlier(old, m).ok()?;
+	let top = growth::main_spot(&compared)?;
+	Some(Cause {
+		name: disc::spot_label(&compared, top.node),
+		grown: top.grown,
+		age_secs: d.t.scanned_at_unix_secs - old.scanned_at_unix_secs,
+		record,
+	})
 }
 
 fn current_unix_secs() -> i64 {

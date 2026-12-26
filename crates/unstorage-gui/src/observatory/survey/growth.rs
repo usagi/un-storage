@@ -4,7 +4,7 @@ use super::*;
 use unstorage_core::ReclaimCategory;
 
 const MIN_GROWTH: u64 = 16 << 20;
-/// A folder with more grown parts than this is named itself instead of its parts.
+/// At most this many parts of a folder are named instead of the folder.
 const MAX_PARTS: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,19 +43,46 @@ pub(super) fn spots(d: &Data, scope: Id) -> Vec<Spot> {
 	out
 }
 
+/// The one place to name when there is room for a single name: from the top down, for as long as one part stands
+/// out.
+pub(super) fn main_spot(d: &Data) -> Option<Spot> {
+	let mut at = Spot {
+		node: Id(0),
+		grown: grown(d, Id(0)),
+	};
+	while !is_one_thing(d, at.node) {
+		let largest =
+			d.t.children_of(at.node)
+				.map(|node| Spot {
+					node,
+					grown: grown(d, node),
+				})
+				.max_by_key(|s| s.grown);
+		match largest {
+			Some(part) if part.grown >= at.grown / 3 && part.grown > 0 => at = part,
+			_ => break,
+		}
+	}
+	(at.node != Id(0) && at.grown >= MIN_GROWTH).then_some(at)
+}
+
+/// Caches, repositories, and system folders are one thing to a person; their insides only churn.
+fn is_one_thing(d: &Data, n: Id) -> bool {
+	!d.dir(n)
+		|| d.before[n.0 as usize] == 0
+		|| matches!(
+			d.t.category[n.0 as usize],
+			ReclaimCategory::RegenerableCache | ReclaimCategory::ProtectedSystemOrVcs
+		)
+}
+
 fn visit(d: &Data, n: Id, gross: &[u64], floor: u64, out: &mut Vec<Spot>) {
 	let i = n.0 as usize;
 	if gross[i] < floor {
 		return;
 	}
 	let own = grown(d, n);
-	// Caches, repositories, and system folders are one thing to a person; their insides only churn.
-	let whole = !d.dir(n)
-		|| d.before[i] == 0
-		|| matches!(
-			d.t.category[i],
-			ReclaimCategory::RegenerableCache | ReclaimCategory::ProtectedSystemOrVcs
-		);
+	let whole = is_one_thing(d, n);
 	let start = out.len();
 	if !whole {
 		for child in d.t.children_of(n) {
@@ -65,8 +92,13 @@ fn visit(d: &Data, n: Id, gross: &[u64], floor: u64, out: &mut Vec<Spot>) {
 	if own < floor {
 		return;
 	}
-	let explained: u64 = out[start..].iter().map(|s| s.grown).sum();
-	if out.len() - start > MAX_PARTS || explained < own / 10 * 7 {
+	// Of many parts only the largest are worth naming, and only if they tell most of the story.
+	out[start..].sort_unstable_by_key(|s| std::cmp::Reverse(s.grown));
+	let named = (out.len() - start).min(MAX_PARTS);
+	let explained: u64 = out[start..start + named].iter().map(|s| s.grown).sum();
+	if explained >= own / 10 * 7 {
+		out.truncate(start + named);
+	} else {
 		out.truncate(start);
 		out.push(Spot { node: n, grown: own });
 	}

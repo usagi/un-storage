@@ -474,7 +474,7 @@ fn slice_color(d: &Data, paint: &Paint, index: usize, part: Part) -> u32 {
 }
 
 /// `un-app / target` tells more than a bare `target`.
-fn spot_label(d: &Data, n: Id) -> String {
+pub(super) fn spot_label(d: &Data, n: Id) -> String {
 	let parent = d.t.parent[n.0 as usize];
 	if parent.is_some() && parent != Id(0) {
 		format!("{} / {}", d.name(parent), d.name(n))
@@ -731,7 +731,25 @@ impl State {
 					Horizon::Month => Msg::HorizonMonth,
 				};
 				let ink = if horizon <= Horizon::Days { p.rose } else { p.dim };
-				(format!("{}{}", i18n::msg(soon), i18n::msg(Msg::HorizonCause)), ink)
+				let cause = if let Some(cause) = &self.cause {
+					i18n::fmt(
+						Msg::HorizonNamedFmt,
+						&[
+							("age", &age_text(cause.age_secs)),
+							("name", &cause.name),
+							("size", &size(cause.grown)),
+						],
+					)
+				} else {
+					i18n::msg(Msg::HorizonCause).to_owned()
+				};
+				let action = self
+					.cause
+					.as_ref()
+					.map_or(Action::DiscGrowth(true), |c| Action::CompareRecord(c.record));
+				self.hits.push((area(x, 90., title_w, 24.), action));
+				let ink = if self.hover == Some(action) { p.ink } else { ink };
+				(format!("{}{cause}", i18n::msg(soon)), ink)
 			}
 			None => (sub, p.dim),
 		};

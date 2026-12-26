@@ -159,6 +159,84 @@ fn free_space_is_remembered_and_forecast_only_when_records_are_kept() {
 }
 
 #[test]
+fn the_cause_is_what_grew_most_since_an_older_record() {
+	let at = |hours: i64| Record {
+		path: PathBuf::new(),
+		scanned_at: 1_800_000_000 - hours * 3600,
+		allocated_bytes: 0,
+	};
+	let now = 1_800_000_000;
+	assert_eq!(cause_record(&[], now), None);
+	assert_eq!(cause_record(&[at(1), at(3)], now), Some(1));
+	assert_eq!(cause_record(&[at(1), at(13), at(200)], now), Some(1));
+
+	let (s, _, _, target, inc, ..) = build_sample_state();
+	let d = s.data.clone().unwrap();
+	let mut old = (*d.t).clone();
+	old.scanned_at_unix_secs -= 86_400;
+	for node in [d.t.first_child[inc.0 as usize], inc, d.t.parent[inc.0 as usize], target, Id(0)] {
+		old.allocated_bytes[node.0 as usize] -= 200_000_000;
+	}
+	let cause = find_cause(&d, &old, 0, &Meter::default()).unwrap();
+	assert_eq!((cause.name.as_str(), cause.grown, cause.age_secs), ("target", 200_000_000, 86_400));
+	assert!(find_cause(&d, &d.t, 0, &Meter::default()).is_none());
+}
+
+#[test]
+fn the_named_cause_is_the_part_that_stands_out() {
+	let scan = |at: i64, sizes: &[(&str, u64)]| {
+		let mut t = ArenaTree::with_capacity(32);
+		t.root_path = "C:/".into();
+		t.scanned_at_unix_secs = at;
+		let root = t.add_node(Id::NONE, "C:/", 0, 0, at, Flags::IS_DIR);
+		let work = t.add_node(root, "work", 0, 0, at, Flags::IS_DIR);
+		for &(name, gib) in sizes {
+			let dir = t.add_node(work, name, 0, 0, at, Flags::IS_DIR);
+			t.add_node(dir, "data.bin", gib << 30, gib << 30, at, Flags::default());
+		}
+		t.rollup_subtree_sizes();
+		Arc::new(t)
+	};
+	let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+	let sizes = |grown: &[u64]| names.iter().zip(grown).map(|(&n, &g)| (n, 10 + g)).collect::<Vec<_>>();
+	let m = Meter::default();
+	let headline = |grown: &[u64]| {
+		let new = Data::new(scan(200, &sizes(grown)), None, &m).unwrap();
+		find_cause(&new, &scan(100, &sizes(&[0; 8])), 0, &m).unwrap()
+	};
+	// Eight folders grew. Listing them all says "work"; the headline names the one that matters.
+	let cause = headline(&[40, 5, 5, 5, 5, 5, 5, 5]);
+	assert_eq!((cause.name.as_str(), cause.grown), ("a / data.bin", 40 << 30));
+	let even = headline(&[5; 8]);
+	assert_eq!((even.name.as_str(), even.grown), ("work", 40 << 30));
+}
+
+#[test]
+fn a_thinned_out_record_is_replaced_by_its_neighbor() {
+	let dir = std::env::temp_dir().join(format!("unstorage-living-{}", std::process::id()));
+	std::fs::create_dir_all(&dir).unwrap();
+	let records = [300, 200, 100]
+		.map(|at| Record {
+			path: dir.join(at.to_string()),
+			scanned_at: at,
+			allocated_bytes: 0,
+		})
+		.to_vec();
+	let mut s = State {
+		records,
+		..State::default()
+	};
+	for kept in ["300", "100"] {
+		std::fs::write(dir.join(kept), "x").unwrap();
+	}
+	assert_eq!(s.living_record(2).unwrap().scanned_at, 100);
+	assert_eq!(s.living_record(1).unwrap().scanned_at, 300);
+	assert_eq!(s.records.len(), 2);
+	std::fs::remove_dir_all(&dir).unwrap();
+	assert_eq!(s.living_record(0), None);
+}
+
+#[test]
 fn equal_sizes_share_rank() {
 	let leaders = [Id(2), Id(1), Id(0), Id(3), Id(4), Id(5)];
 	let sizes = [40, 50, 50, 30, 20, 10];
@@ -755,6 +833,12 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 
 				// Disk and its confirmation on a drive that is nearly full
 				s.horizon = Some(Horizon::Days);
+				s.cause = Some(Cause {
+					name: "a-project-with-a-long-name / target".into(),
+					grown: 35 << 30,
+					age_secs: 86_400,
+					record: 0,
+				});
 				let free = s.live_free_bytes_override.replace(9 << 30);
 				let total = s.live_vol_total_override.replace(1 << 40);
 				s.data = Some(crowded.clone());
