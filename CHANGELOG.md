@@ -6,6 +6,7 @@ All notable changes to **U.N. Storage** are documented in this file.
 
 - **Exact sizes**: fast scans of NTFS drives count what compressed files really occupy and count files with several names once.
 - **What Grew**: records measured in different ways are compared on equal terms.
+- **Command line on Windows**: terminals wait for `unstorage` to finish and get its exit code. Ctrl+C stops the work, too.
 - **Cleanup reports**: the freed amount no longer includes files that stay under another name.
 
 ## [0.3.0] - 2026-12-26

@@ -47,12 +47,29 @@ fn verify_startup_transaction_clean() -> Result<(), Box<dyn std::error::Error>> 
 	Ok(())
 }
 
+/// Ends this program when the terminal program that waits for it is gone.
+fn follow_terminal() {
+	if env::var_os("UNSTORAGE_LIFELINE").is_some() {
+		std::thread::spawn(|| {
+			let _ = io::copy(&mut io::stdin(), &mut io::sink());
+			std::process::exit(130);
+		});
+	}
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	verify_startup_transaction_clean()?;
 	let args: Vec<String> = env::args().skip(1).collect();
 	if args.iter().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help")) {
 		print_usage();
 		return Ok(());
+	}
+	#[cfg(windows)]
+	let own_copy = args.first().is_some_and(|a| a == unstorage_scan::FILE_TABLE_COMMAND);
+	#[cfg(not(windows))]
+	let own_copy = false;
+	if !own_copy {
+		follow_terminal();
 	}
 	match args.first().map(String::as_str) {
 		#[cfg(feature = "desktop")]

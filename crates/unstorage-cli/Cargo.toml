@@ -12,12 +12,19 @@ publish = false
 name = "unstorage"
 path = "src/main.rs"
 
+# Released as `unstorage.com` next to `unstorage.exe`.
+[[bin]]
+name = "unstorage-console"
+path = "src/console.rs"
+required-features = ["console"]
+
 [lints]
 workspace = true
 
 [features]
 default = ["desktop"]
 desktop = ["unstorage-gui/observatory"]
+console = []
 
 [dependencies]
 unstorage-core.workspace = true

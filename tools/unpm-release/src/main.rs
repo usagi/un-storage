@@ -18,6 +18,7 @@ const PRODUCT_ID: &str = "un-storage";
 const REPOSITORY: &str = "usagi/un-storage";
 const WINDOWS_FILES: &[&str] = &[
 	"unstorage.exe",
+	"unstorage.com",
 	"LICENSE",
 	"LICENSE.unuit",
 	"THIRD_PARTY_NOTICES.md",

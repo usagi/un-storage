@@ -66,6 +66,9 @@ fn main() {
 		.expect("Windows SDK rc.exe required to compile EXE resource");
 	assert!(status.success(), "rc.exe failed compiling unstorage resource");
 	println!("cargo:rustc-link-arg-bin=unstorage={}", resource.display());
+	if env::var_os("CARGO_FEATURE_CONSOLE").is_some() {
+		println!("cargo:rustc-link-arg-bin=unstorage-console={}", resource.display());
+	}
 }
 
 fn resolve_rc_exe() -> PathBuf {

@@ -116,7 +116,9 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 <details>
 <summary>CLI Commands and .unsnap Snapshot Diffing</summary>
 
-The `unstorage` CLI provides headless scanning, snapshot diffing, and streaming exports:
+The `unstorage` CLI provides headless scanning, snapshot diffing, and streaming exports.
+
+On Windows, type `.\unstorage` in the extracted folder, or add the folder to PATH and type `unstorage`. The `unstorage.com` file next to the app waits for the command and returns its result. If you type the name with `.exe`, the terminal goes on without waiting.
 
 ```sh
 # Scan a directory and save a compact .unsnap snapshot

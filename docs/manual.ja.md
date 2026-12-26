@@ -117,6 +117,8 @@ Rust `target/` は 3 段階から選べます。
 
 `unstorage` CLI からデスクトップ UI なしで高速走査・スナップショット保存・時点差分・ストリーミング出力を行えます。
 
+Windows では、展開したフォルダーで `.\unstorage` と打つか、フォルダーを PATH に加えて `unstorage` と打ちます。隣の `unstorage.com` が、終わりを待って結果を返します。`.exe` まで付けて打つと、端末は終わりを待たずに先へ進みます。
+
 ```sh
 # ディレクトリを走査して圧縮スナップショット (.unsnap) を保存
 unstorage scan C:\workspace --save before.unsnap
