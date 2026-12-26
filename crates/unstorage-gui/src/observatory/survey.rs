@@ -1973,7 +1973,12 @@ impl State {
 	fn open_last_record(&mut self, bus: &EventLoopProxy<Answer>) {
 		if let Some(record) = RecordStore::for_user().and_then(|s| s.latest()) {
 			// Nobody asked for this scan, so no approval dialog may appear.
-			self.open_record(record, FileTableUse::WhenAllowed, bus);
+			let file_table = if self.fast_drive_scan {
+				FileTableUse::WithoutAsking
+			} else {
+				FileTableUse::Never
+			};
+			self.open_record(record, file_table, bus);
 		}
 	}
 

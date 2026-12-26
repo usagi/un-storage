@@ -94,6 +94,8 @@ pub enum FileTableUse {
 	/// Only when the program already has the rights.
 	#[default]
 	WhenAllowed,
+	/// Also when this computer is set up to grant the rights without a dialog. Never makes one appear.
+	WithoutAsking,
 	/// Show the Windows approval dialog when needed. Declining it falls back to walking the directories.
 	AskForApproval,
 	/// Like [`Self::AskForApproval`], but fails instead of walking the directories.

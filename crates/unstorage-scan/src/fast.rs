@@ -56,10 +56,13 @@ fn scan_here(letter: char, cold_policy: ColdDataPolicy, progress: &ScanProgress)
 /// Returns `Interrupted` on cancellation. Any other error means the caller should walk the directories instead.
 pub(crate) fn scan(letter: char, usage: FileTableUse, cold_policy: ColdDataPolicy, progress: &ScanProgress) -> io::Result<ArenaTree> {
 	match scan_here(letter, cold_policy, progress) {
-		Err(e) if e.kind() == io::ErrorKind::PermissionDenied && matches!(usage, FileTableUse::AskForApproval | FileTableUse::Require) => {}
+		Err(e) if e.kind() == io::ErrorKind::PermissionDenied => match usage {
+			FileTableUse::AskForApproval | FileTableUse::Require => progress.set_stage(ScanStage::WaitingForApproval),
+			FileTableUse::WithoutAsking if elevates_silently() => progress.set_stage(ScanStage::ReadingFileTable),
+			_ => return Err(e),
+		},
 		done => return done,
 	}
-	progress.set_stage(ScanStage::WaitingForApproval);
 	let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
 	listener.set_nonblocking(true)?;
 	let key = new_key();
@@ -97,6 +100,37 @@ pub(crate) fn scan(letter: char, usage: FileTableUse, cold_policy: ColdDataPolic
 			}
 		}
 	}
+}
+
+/// Whether Windows grants this user administrator rights without showing anything. Any doubt counts as no.
+fn elevates_silently() -> bool {
+	const POLICY: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+	let run = |program: &str, args: &[&str]| {
+		let system = std::env::var_os("SystemRoot")?;
+		let out = Command::new(Path::new(&system).join("System32").join(program))
+			.args(args)
+			.creation_flags(CREATE_NO_WINDOW)
+			.stdin(Stdio::null())
+			.output()
+			.ok()?;
+		out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+	};
+	run("reg.exe", &["query", POLICY]).is_some_and(|policy| grants_without_dialog(&policy))
+		&& run("whoami.exe", &["/groups", "/fo", "csv", "/nh"]).is_some_and(|groups| groups.contains("\"S-1-5-32-544\""))
+}
+
+/// Reads the output of `reg query` for the approval settings. A missing value means the Windows default, which asks.
+fn grants_without_dialog(policy: &str) -> bool {
+	let value = |name: &str| {
+		policy.lines().find_map(|line| {
+			let mut parts = line.split_whitespace();
+			(parts.next()? == name && parts.next()? == "REG_DWORD")
+				.then(|| u32::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok())
+				.flatten()
+		})
+	};
+	// Mode 2 is administrator protection, which asks no matter what the other setting says.
+	value("ConsentPromptBehaviorAdmin") == Some(0) && value("TypeOfAdminApprovalMode") != Some(2)
 }
 
 fn launch(letter: char, port: u16, key: &str) -> io::Result<std::process::Child> {
@@ -293,6 +327,27 @@ mod tests {
 		assert_eq!(drive_letter("D:"), Some('D'));
 		for other in ["", "C", "C:\\Users", "\\\\server\\share", "/", "あ:\\", "1:\\"] {
 			assert_eq!(drive_letter(other), None, "{other}");
+		}
+	}
+
+	#[test]
+	fn only_a_computer_that_never_asks_counts_as_silent() {
+		let policy = |admin: &str, mode: &str| {
+			format!(
+				"\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\r\n    ConsentPromptBehaviorUser    REG_DWORD    0x0\r\n    EnableLUA    REG_DWORD    0x1\r\n{admin}{mode}"
+			)
+		};
+		let admin = |v: u32| format!("    ConsentPromptBehaviorAdmin    REG_DWORD    0x{v:x}\r\n");
+		let mode = |v: u32| format!("    TypeOfAdminApprovalMode    REG_DWORD    0x{v:x}\r\n");
+		assert!(grants_without_dialog(&policy(&admin(0), &mode(1))));
+		assert!(grants_without_dialog(&policy(&admin(0), "")));
+		for asks in [
+			policy(&admin(5), &mode(1)),
+			policy(&admin(0), &mode(2)),
+			policy("", ""),
+			String::new(),
+		] {
+			assert!(!grants_without_dialog(&asks), "{asks}");
 		}
 	}
 
