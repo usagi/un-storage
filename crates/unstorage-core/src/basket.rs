@@ -3,7 +3,8 @@
 
 use crate::cargo_output::analyze_cargo_output;
 use crate::discovery::may_hold_user_files;
-use crate::temp::{idle_temp_parts, removable_bytes};
+use crate::place::is_fixed_place;
+use crate::temp::{TEMP_IDLE_SECS, idle_temp_parts, removable_bytes, temp_inside};
 use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId, ReclaimCategory};
 
 const TEMP_IN_USE: &str = "Refusing: these temporary files were used within the last 7 days.";
@@ -95,6 +96,9 @@ impl CleanupBasket {
 			return Err("Refusing to stage unreadable (access-denied) node.");
 		}
 
+		if matches!(candidate.action, PlannedAction::MoveToTrash | PlannedAction::MoveToArchive { .. }) {
+			check_whole(tree, candidate.node)?;
+		}
 		if matches!(candidate.action, PlannedAction::MoveToTrash | PlannedAction::MoveToArchive { .. })
 			&& let Some(parts) = idle_temp_parts(tree, candidate.node)
 		{
@@ -218,6 +222,26 @@ impl CleanupBasket {
 
 		out
 	}
+}
+
+/// Whether `node` may go as a whole, judged by where it really lies rather than by where the scan began.
+///
+/// # Errors
+/// Returns why it has to stay.
+pub fn check_whole(tree: &ArenaTree, node: NodeId) -> Result<(), &'static str> {
+	if tree.is_virtual_guest_node(node) {
+		return Ok(());
+	}
+	let path = tree.node_path(node);
+	if is_fixed_place(&path) {
+		return Err("Refusing: this folder holds the system's or a user's own things as a whole.");
+	}
+	if let Some(temp) = temp_inside(&path).and_then(|t| tree.resolve_subpath(&t))
+		&& tree.mtime_unix_secs[temp.0 as usize] > tree.scanned_at_unix_secs - TEMP_IDLE_SECS
+	{
+		return Err(TEMP_IN_USE);
+	}
+	Ok(())
 }
 
 /// Accepts an external proposal only when the scan proves that the item can be made again.

@@ -76,7 +76,7 @@ messages! {
 
 	Cat0Recycle => ("cat.0_recycle", "Recycle Bin", "ごみ箱 ($Recycle.Bin)"),
 	TidyTitle => ("tidy.title", "What can go", "片付けられる物"),
-	TidySub => ("tidy.sub", "Largest first. The number is what goes into the Basket.", "大きい順です。数字は、選ぶとバスケットに入る量です。"),
+	TidySub => ("tidy.sub", "Sorted by how much could go at most. The number is what goes into the Basket.", "減らせる量の大きい順です。右の数字は、選ぶとバスケットに入る量です。"),
 	TidyPickAll => ("tidy.pick_all", "Pick What Apps Create Again", "作り直せる物をまとめて選ぶ"),
 	TidyEmpty => ("tidy.empty", "Nothing to tidy up was found here.", "ここには、片付けられる物が見つかりませんでした。"),
 	TidyRemake => ("tidy.remake", "Apps create these again", "作り直せる物"),
@@ -371,6 +371,9 @@ messages! {
 	ListGrewFmt => ("list.grew", "Change in %{age}", "%{age}の増減"),
 	ListTidyKey => ("list.tidy", "Can be tidied up", "片付けられる量"),
 	ListPutInBtn => ("list.put_in", "Put in Basket", "バスケットに入れる"),
+	ListPutPartsBtn => ("list.put_parts", "Put What Can Go in Basket", "片付けられる物を入れる"),
+	CtxAddWhole => ("ctx.add_whole", "Add the Whole Folder", "フォルダーごとバスケットへ"),
+	NoticeMovesElsewhere => ("notice.moves_elsewhere", "Part of it is set to move to another drive, so the range was not changed. Take it out of the Basket first.", "別のドライブへ移す物が入っているので、範囲は変えていません。先にバスケットから出してください。"),
 	ListTakeOutBtn => ("list.take_out", "Take out of Basket", "バスケットから出す"),
 	ListMoreBtn => ("list.more", "More…", "ほかの操作"),
 	ListShrinkBtn => ("list.shrink", "See How to Shrink It", "縮め方を見る"),

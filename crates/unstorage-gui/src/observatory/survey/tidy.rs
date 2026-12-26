@@ -176,7 +176,6 @@ impl State {
 		if pick.bytes() == 0 {
 			return Err(i18n::msg(Msg::NoticeNoCargoOutput).to_owned());
 		}
-		self.unstage_overlapping(d, target);
 		let live = !d.t.root_path.is_empty() && Path::new(&d.t.root_path).exists();
 		let old = pick.old.folders.into_iter().map(|(node, bytes, versions)| {
 			let reason = i18n::fmt(Msg::OldBuildsReasonFmt, &[("n", &disc::grouped(versions))]);
@@ -190,8 +189,13 @@ impl State {
 				let bytes = d.t.allocated_bytes[n.0 as usize];
 				(n, PlannedAction::MoveToTrash, bytes, pick.reason.to_owned())
 			});
+		let items: Vec<_> = old.chain(whole).collect();
+		if items.is_empty() {
+			return Err(i18n::msg(Msg::NoticeNoCargoOutput).to_owned());
+		}
+		self.unstage_overlapping(d, target);
 		let mut staged = 0_u64;
-		for (node, action, reclaimable_bytes, reason) in old.chain(whole) {
+		for (node, action, reclaimable_bytes, reason) in items {
 			let candidate = StagedCandidate {
 				node,
 				action,
@@ -213,6 +217,14 @@ impl State {
 		let Some(d) = self.data.clone() else {
 			return;
 		};
+		// A part on its way to another drive was chosen on purpose and is not swapped for something else.
+		if self.basket.items().iter().any(|c| {
+			matches!(c.action, PlannedAction::MoveToArchive { .. })
+				&& (d.t.is_ancestor(target, c.node, true) || d.t.is_ancestor(c.node, target, true))
+		}) {
+			i18n::msg(Msg::NoticeMovesElsewhere).clone_into(&mut self.notice);
+			return;
+		}
 		self.insight_scope_choice.insert(target, scope.min(SCOPES - 1));
 		if self.is_target_or_branch_checked(target)
 			&& let Err(e) = self.stage_rust(&d, target, scope.min(SCOPES - 1))
@@ -279,26 +291,41 @@ impl State {
 		let Some(d) = self.data.clone() else {
 			return;
 		};
+		let (added, left) = self.stage_remakes(&d, None);
+		self.tell_what_was_added(added, left);
+	}
+
+	/// A project in use without old versions or incremental caches: the next level costs a full build, so it takes a choice.
+	pub(super) fn scope_is_costly(&self, plan: &RustTargetTrimPlan) -> bool {
+		!plan.is_idle() && !self.insight_scope_choice.contains_key(&plan.target_node) && self.rust_scope(plan) >= 2
+	}
+
+	/// Puts what apps create again into the Basket, below `inside` or everywhere. Returns the bytes and how many were left out.
+	pub(super) fn stage_remakes(&mut self, d: &Data, inside: Option<Id>) -> (u64, usize) {
 		let (mut added, mut left) = (0_u64, 0_usize);
-		for ins in d.insights.iter().filter(|i| section_of(&d, i) == Section::Remake) {
-			let Some(node) = ins.node else {
+		for ins in d.insights.iter().filter(|i| section_of(d, i) == Section::Remake) {
+			let Some(node) = ins.node.filter(|&n| inside.is_none_or(|top| d.t.is_ancestor(top, n, false))) else {
 				continue;
 			};
 			// What is in the Basket already was chosen on purpose, maybe with a narrower scope.
-			if self.is_target_or_branch_checked(node) || !self.can_check_node(&d, node) {
+			if self.is_target_or_branch_checked(node) || !self.can_check_node(d, node) {
 				continue;
 			}
 			if !d.t.is_virtual_guest_node(node) && !Path::new(&d.path(node)).exists() {
 				continue;
 			}
-			let plan = self.rust_plan_of(&d, ins);
-			if Self::is_in_use(&d, ins) || plan.is_some_and(|p| self.scope_is_pending(&d, &p)) {
+			let plan = self.rust_plan_of(d, ins);
+			if Self::is_in_use(d, ins) || plan.is_some_and(|p| self.scope_is_pending(d, &p) || self.scope_is_costly(&p)) {
 				left += 1;
-			} else if let Ok(bytes) = self.stage_single_for_delete(&d, node) {
+			} else if let Ok(bytes) = self.stage_single_for_delete(d, node) {
 				added = added.saturating_add(bytes);
 			}
 		}
 		self.refresh_basket_visuals();
+		(added, left)
+	}
+
+	pub(super) fn tell_what_was_added(&mut self, added: u64, left: usize) {
 		self.notice = match (added, left) {
 			(0, 0) => i18n::msg(Msg::NoticeNothingToAdd).to_owned(),
 			(_, 0) => i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))]),

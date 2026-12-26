@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use unstorage_core::{
-	ArenaTree, CUSTODY_DIR_NAME, ClassificationEvidence, CleanupBasket, NodeFlags, PlannedAction, analyze_cargo_output, format_bytes,
+	ArenaTree, CUSTODY_DIR_NAME, CleanupBasket, NodeFlags, PlannedAction, foreign_in_build, format_bytes,
 	plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath},
 };
 
 use crate::archive::copy_and_verify;
 use crate::custody::CustodyStore;
-use crate::disposal::{Part, current_unix_secs, plan_disposal, remove_unit};
+use crate::disposal::{Part, check_move, plan_disposal, remove_unit};
 use crate::volumes::{query_volume_identity, query_volume_space};
 
 /// Controls live disk preflight validation strictness.
@@ -147,14 +147,19 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 			});
 		}
 
-		if matches!(cand.action, PlannedAction::MoveToTrash)
-			&& tree.evidence.get(idx).is_some_and(|e| {
-				matches!(
-					e,
-					ClassificationEvidence::RustCargoTarget | ClassificationEvidence::CachedirTagBuildOutput
-				)
-			}) {
-			let foreign = analyze_cargo_output(tree, cand.node).foreign_nodes();
+		if !tree.is_virtual_guest_node(cand.node)
+			&& !matches!(cand.action, PlannedAction::CompactVhdxSlack)
+			&& let Err(message) = refuse_protected_path(Path::new(&src_str))
+		{
+			issues.push(PlanIssue {
+				severity: PlanIssueSeverity::Blocker,
+				kind: PlanIssueKind::ProtectedSubtree,
+				message,
+			});
+		}
+
+		if matches!(cand.action, PlannedAction::MoveToTrash) {
+			let foreign = foreign_in_build(tree, cand.node);
 			if !foreign.is_empty() {
 				let bytes = foreign
 					.iter()
@@ -435,7 +440,7 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 						let clean_rel = guest_path.trim_start_matches('/').replace('/', std::path::MAIN_SEPARATOR_STR);
 						let unc_src = PathBuf::from(format!(r"\\wsl.localhost\{distro}\{clean_rel}"));
 						let dst_path = Path::new(destination_root).join("WSL2").join(&distro).join(&clean_rel);
-						move_wsl_unc_to_archive(&unc_src, &dst_path, &distro, &guest_path)?;
+						move_wsl_unc_to_archive(&unc_src, &dst_path, &guest_path)?;
 						succeeded_count += 1;
 						archive_moved_bytes = archive_moved_bytes.saturating_add(item.projected_bytes);
 						outcomes.push(ItemOutcome::MovedToArchive {
@@ -539,7 +544,10 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 			},
 			PlannedAction::MoveToArchive { destination_root } => {
 				let dst_path = Path::new(destination_root).join(&item.relative_path);
-				match move_path_to_archive(&src_path, &dst_path) {
+				let moved = refuse_protected_path(&src_path)
+					.and_then(|()| check_move(&src_path, plan.scanned_at_unix_secs))
+					.and_then(|_building_waits| move_path_to_archive(&src_path, &dst_path));
+				match moved {
 					Ok(()) => {
 						succeeded_count += 1;
 						archive_moved_bytes = archive_moved_bytes.saturating_add(item.projected_bytes);
@@ -815,49 +823,39 @@ pub fn validate_wsl_guest_delete_path(guest_path: &str) -> Result<(), String> {
 	Ok(())
 }
 
-/// `(BasePath, DistributionName)` of every registered WSL2 distribution, paths normalized to lowercase with `/`.
+/// `(disk image, DistributionName)` of every WSL2 distribution registered right now.
 #[cfg(windows)]
-fn registered_wsl_distros() -> &'static [(String, String)] {
+fn registered_wsl_distros() -> Vec<(String, String)> {
 	use std::os::windows::process::CommandExt;
 	use std::process::Command;
-	use std::sync::OnceLock;
 	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-	static LXSS_CACHE: OnceLock<Vec<(String, String)>> = OnceLock::new();
-	LXSS_CACHE.get_or_init(|| {
-		let mut list = Vec::new();
-		let Ok(out) = Command::new("reg")
-			.args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss", "/s"])
-			.creation_flags(CREATE_NO_WINDOW)
-			.output()
-		else {
-			return list;
+	Command::new("reg")
+		.args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss", "/s"])
+		.creation_flags(CREATE_NO_WINDOW)
+		.output()
+		.map_or_else(|_| Vec::new(), |out| parse_wsl_registrations(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Disk images are full paths in lowercase with `/`. A folder may hold other images, such as a copy made by the user.
+#[cfg(any(windows, test))]
+fn parse_wsl_registrations(reg_output: &str) -> Vec<(String, String)> {
+	let mut list = Vec::new();
+	for key in reg_output.split("HKEY_") {
+		let value = |name: &str| {
+			key.lines().find_map(|line| {
+				let (found, value) = line.split_once("REG_SZ")?;
+				(found.trim() == name).then(|| value.trim())
+			})
 		};
-		let text = String::from_utf8_lossy(&out.stdout);
-		let mut cur_name: Option<String> = None;
-		let mut cur_base: Option<String> = None;
-		for line in text.lines() {
-			let t = line.trim();
-			if t.starts_with("HKEY_") {
-				if let (Some(n), Some(b)) = (cur_name.take(), cur_base.take()) {
-					list.push((b, n));
-				}
-			} else if let Some(rest) = t.strip_prefix("DistributionName") {
-				if let Some((_, val)) = rest.trim().split_once("REG_SZ") {
-					cur_name = Some(val.trim().to_owned());
-				}
-			} else if let Some(rest) = t.strip_prefix("BasePath")
-				&& let Some((_, val)) = rest.trim().split_once("REG_SZ")
-			{
-				let clean = val.trim().trim_start_matches(r"\\?\").replace('\\', "/").to_ascii_lowercase();
-				cur_base = Some(clean);
-			}
-		}
-		if let (Some(n), Some(b)) = (cur_name, cur_base) {
-			list.push((b, n));
-		}
-		list
-	})
+		let (Some(name), Some(base)) = (value("DistributionName"), value("BasePath")) else {
+			continue;
+		};
+		let folder = base.trim_start_matches(r"\\?\").replace('\\', "/");
+		let disk = format!("{}/{}", folder.trim_end_matches('/'), value("VhdFileName").unwrap_or("ext4.vhdx"));
+		list.push((disk.to_ascii_lowercase(), name.to_owned()));
+	}
+	list
 }
 
 /// Names of the distributions running right now.
@@ -875,18 +873,20 @@ fn running_wsl_distros() -> Result<Vec<String>, String> {
 		.map_err(|e| format!("failed to launch wsl.exe: {e}"))?;
 	// Without running distributions this prints a localized sentence, so only registered names count.
 	let listed = String::from_utf8_lossy(&out.stdout);
+	let registered = registered_wsl_distros();
 	Ok(listed
 		.lines()
 		.map(str::trim)
-		.filter(|line| registered_wsl_distros().iter().any(|(_, name)| name == line))
+		.filter(|line| registered.iter().any(|(_, name)| name == line))
 		.map(str::to_owned)
 		.collect())
 }
 
 /// Stops `distro` and waits until nothing holds its disk any more.
 ///
-/// All distributions share one virtual machine, which keeps every disk it has opened until it ends. While another
-/// distribution runs, the disk therefore cannot be released, and that distribution is left alone.
+/// All distributions share one virtual machine, which keeps every disk it has opened until it ends. It ends by itself
+/// a minute after the last distribution. It is never shut down from here, because that would take every other
+/// distribution with it, including one that could not be seen or has just started.
 #[cfg(windows)]
 fn release_wsl_disk(distro: &str, vhdx: &Path) -> Result<(), String> {
 	use std::os::windows::fs::OpenOptionsExt;
@@ -894,6 +894,7 @@ fn release_wsl_disk(distro: &str, vhdx: &Path) -> Result<(), String> {
 	use std::process::Command;
 	use std::time::{Duration, Instant};
 	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+	const PATIENCE: Duration = Duration::from_secs(100);
 
 	let wsl = |args: &[&str]| Command::new("wsl.exe").args(args).creation_flags(CREATE_NO_WINDOW).output();
 	let others = |running: Vec<String>| running.into_iter().filter(|name| name != distro).collect::<Vec<_>>();
@@ -909,22 +910,20 @@ fn release_wsl_disk(distro: &str, vhdx: &Path) -> Result<(), String> {
 	}
 	let _ = wsl(&["-d", distro, "-u", "root", "--exec", "fstrim", "/"]);
 	let _ = wsl(&["--terminate", distro]);
-	// Something may have started meanwhile. Only an idle virtual machine is ended.
-	let busy = others(running_wsl_distros()?);
-	if !busy.is_empty() {
-		return refuse(&busy);
-	}
-	let _ = wsl(&["--shutdown"]);
-
 	let started = Instant::now();
 	loop {
 		if fs::OpenOptions::new().read(true).write(true).share_mode(0).open(vhdx).is_ok() {
 			return Ok(());
 		}
-		if started.elapsed() > Duration::from_secs(20) {
-			return Err("仮想ディスクがまだ使われているため、圧縮できません。少し待ってから試してください".to_owned());
+		if started.elapsed() > PATIENCE {
+			let busy = others(running_wsl_distros()?);
+			return if busy.is_empty() {
+				Err("仮想ディスクがまだ使われているため、圧縮できません。WSL をすべて終えてから試してください".to_owned())
+			} else {
+				refuse(&busy)
+			};
 		}
-		std::thread::sleep(Duration::from_millis(300));
+		std::thread::sleep(Duration::from_millis(500));
 	}
 }
 
@@ -942,7 +941,7 @@ pub fn resolve_wsl_distro_for_vhdx(vhdx_path: &Path) -> Result<String, String> {
 			.trim_start_matches(r"\\?\")
 			.replace('\\', "/")
 			.to_ascii_lowercase();
-		if let Some(distro) = match_wsl_distro(mappings, &norm_vhdx)? {
+		if let Some(distro) = match_wsl_distro(&mappings, &norm_vhdx)? {
 			return Ok(distro);
 		}
 		Err(format!(
@@ -959,14 +958,10 @@ pub fn resolve_wsl_distro_for_vhdx(vhdx_path: &Path) -> Result<String, String> {
 	}
 }
 
-/// Finds the distribution whose registered `BasePath` is exactly the directory containing `vhdx` (both normalized to
-/// lowercase with `/`). A prefix comparison would confuse `.../Ubuntu` with `.../Ubuntu-22.04`.
+/// Finds the distribution that runs from exactly the disk image `vhdx`.
 #[cfg(any(windows, test))]
 fn match_wsl_distro(mappings: &[(String, String)], vhdx: &str) -> Result<Option<String>, String> {
-	let Some((folder, _)) = vhdx.rsplit_once('/') else {
-		return Ok(None);
-	};
-	let mut hits = mappings.iter().filter(|(base, _)| base.trim_end_matches('/') == folder);
+	let mut hits = mappings.iter().filter(|(disk, _)| disk == vhdx);
 	match (hits.next(), hits.next()) {
 		(Some((_, a)), Some((_, b))) => Err(format!("`{vhdx}` に WSL 環境が複数（{a}、{b}）見つかったため、何もしていません")),
 		(hit, _) => Ok(hit.map(|(_, name)| name.clone())),
@@ -1107,17 +1102,15 @@ mv -- "$TARGET" "$TRASH/files/$NAME""#;
 	}
 }
 
-fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, distro: &str, guest_path: &str) -> Result<(), String> {
+fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, guest_path: &str) -> Result<(), String> {
 	validate_wsl_guest_delete_path(guest_path)?;
-	if dst_path.exists() {
+	if fs::symlink_metadata(dst_path).is_ok() {
 		return Err(format!("destination `{}` already exists", dst_path.display()));
 	}
-	let copy_started = current_unix_secs();
 	if let Some(parent) = dst_path.parent() {
 		fs::create_dir_all(parent).map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
 	}
-	copy_and_verify(unc_src, dst_path)?;
-	delete_wsl_guest_path_guarded(distro, guest_path, copy_started, true)
+	move_by_copy(unc_src, dst_path)
 }
 
 /// Outcome of compacting (shrinking) a `.vhdx` virtual disk file on the Windows host.
@@ -1361,8 +1354,8 @@ pub(crate) fn refuse_protected_path(target: &Path) -> Result<(), String> {
 	if normals.len() == 1 && !matches!(first_low.as_str(), "amd" | "nvidia" | "intel") {
 		return Err(format!("refusing direct delete on top-level directory `{}`", target.display()));
 	}
-	if normals.len() <= 2 && matches!(first_low.as_str(), "users" | "home") {
-		return Err(format!("refusing direct delete on user home root `{}`", target.display()));
+	if unstorage_core::is_fixed_place(&target.to_string_lossy()) {
+		return Err(format!("refusing cleanup of a home folder as a whole `{}`", target.display()));
 	}
 	Ok(())
 }
@@ -1377,6 +1370,7 @@ pub fn move_path_to_system_trash(target: &Path, scanned_at_unix_secs: i64) -> Re
 }
 
 fn trash_part(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<RemovalReport, String> {
+	refuse_protected_path(target)?;
 	let mut plan = plan_disposal(target, scanned_at_unix_secs, part)?;
 	let mut report = RemovalReport {
 		bytes: plan.bytes,
@@ -1413,7 +1407,11 @@ fn trash_part(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<Re
 		let trash_root = resolve_unix_trash_dir(target)?;
 		plan.inner_locks.clear();
 		for unit in &plan.units {
-			report.trash_info_path = Some(move_to_freedesktop_trash_dir(unit, &trash_root, current_unix_secs())?);
+			report.trash_info_path = Some(move_to_freedesktop_trash_dir(
+				unit,
+				&trash_root,
+				crate::disposal::current_unix_secs(),
+			)?);
 		}
 	}
 	Ok(report)
@@ -1561,7 +1559,7 @@ pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_s
 /// # Errors
 /// Returns an error if `destination` already exists or if copying/renaming fails (leaving `source` intact).
 pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<(), String> {
-	if destination.exists() {
+	if fs::symlink_metadata(destination).is_ok() {
 		return Err(format!(
 			"archive destination `{}` already exists; refusing overwrite",
 			destination.display()
@@ -1580,10 +1578,14 @@ pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<(), Str
 		return Ok(());
 	}
 
+	move_by_copy(source, destination)
+}
+
+fn move_by_copy(source: &Path, destination: &Path) -> Result<(), String> {
 	let left = copy_and_verify(source, destination)?.remove_original();
 	if left > 0 {
 		return Err(format!(
-			"`{}` へ写しましたが、使用中か新しくできた物があるため、元の {left} 件は残しました",
+			"`{}` へ写しましたが、使用中か、写した後に変わった物があるため、元の {left} 件は残しました",
 			destination.display()
 		));
 	}
@@ -1786,15 +1788,31 @@ mod tests {
 	#[test]
 	fn wsl_distro_is_matched_by_exact_folder() {
 		let map = [
-			("c:/wsl/ubuntu".to_owned(), "Ubuntu".to_owned()),
-			("c:/wsl/ubuntu-22.04".to_owned(), "Ubuntu-22.04".to_owned()),
+			("c:/wsl/ubuntu/ext4.vhdx".to_owned(), "Ubuntu".to_owned()),
+			("c:/wsl/ubuntu-22.04/ext4.vhdx".to_owned(), "Ubuntu-22.04".to_owned()),
 		];
 		let find = |p: &str| match_wsl_distro(&map, p).unwrap();
 		assert_eq!(find("c:/wsl/ubuntu-22.04/ext4.vhdx").as_deref(), Some("Ubuntu-22.04"));
 		assert_eq!(find("c:/wsl/ubuntu/ext4.vhdx").as_deref(), Some("Ubuntu"));
 		assert_eq!(find("c:/wsl/ubuntu-24.04/ext4.vhdx"), None);
-		let twice = [map[0].clone(), ("c:/wsl/ubuntu/".to_owned(), "Copy".to_owned())];
+		// A copy next to the disk belongs to nobody.
+		assert_eq!(find("c:/wsl/ubuntu/ext4-backup.vhdx"), None);
+		let twice = [map[0].clone(), ("c:/wsl/ubuntu/ext4.vhdx".to_owned(), "Copy".to_owned())];
 		assert!(match_wsl_distro(&twice, "c:/wsl/ubuntu/ext4.vhdx").is_err());
+	}
+
+	#[test]
+	fn a_registration_names_its_disk_image() {
+		let text = "HKEY_CURRENT_USER\\X\\{1}\r\n    DistributionName    REG_SZ    My Linux\r\n    BasePath    REG_SZ    \\\\?\\C:\\WSL\\One\r\n\
+			HKEY_CURRENT_USER\\X\\{2}\r\n    VhdFileName    REG_SZ    data.vhdx\r\n    DistributionName    REG_SZ    Two\r\n    BasePath    REG_SZ    D:\\Two\r\n\
+			HKEY_CURRENT_USER\\X\\{3}\r\n    BasePath    REG_SZ    D:\\Nameless\r\n";
+		assert_eq!(
+			parse_wsl_registrations(text),
+			[
+				("c:/wsl/one/ext4.vhdx".to_owned(), "My Linux".to_owned()),
+				("d:/two/data.vhdx".to_owned(), "Two".to_owned())
+			]
+		);
 	}
 
 	#[test]

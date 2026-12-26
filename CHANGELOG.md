@@ -7,7 +7,15 @@ All notable changes to **U.N. Storage** are documented in this file.
 - **The list** is one table that opens in place, with what can be tidied up, the size, and the change since an earlier record in each row. The separate tree, map and view modes are gone.
 - **Largest Files** lists up to 1,000 of the largest files, wherever they are.
 - **Temporary files** used in the last seven days stay, whichever folder inside `Temp` you pick. Before, the rule held only for `Temp` as a whole. The sizes shown are now what can really go.
-- **Tidy Up** is one list, largest first, instead of seven categories. A row shows one number: what goes into the Basket. Rust `target/` folders say what happens after each choice, and changing it updates the Basket at once.
+- **Folders that hold other things, too**: the list puts only the parts that can be tidied up into the Basket. Before, Space took the whole folder, source code included. Taking everything is now a choice of its own.
+- **The same protection from everywhere**: home folders, `AppData`, and `Documents` cannot be picked as a whole, wherever the scan began. Files of your own in a Rust `target/` also stay when a folder inside it is picked, and a running build is noticed from any depth.
+- **Seven-day custody** notices when a held file was replaced, even by an older or smaller one.
+- **Linux**: items on another drive are held on that drive.
+- **WSL2**: a disk is matched to its distribution by its full path, and its files are read from that distribution, never from the default one. Compacting no longer shuts down WSL as a whole.
+- **Moving to another drive**: a file that changes after it was copied stays where it was.
+- **Saved scripts** leave temporary files alone, because only the app can tell what is in use.
+- **Changing how far a `target/` is cleaned** no longer drops a part you had set to move to another drive.
+- **Tidy Up** is one list, sorted by how much can go, instead of seven categories. A row shows one number: what goes into the Basket. Rust `target/` folders say what happens after each choice, and changing it updates the Basket at once.
 - **What Grew** leads straight to the cleanup: choose how far to clean where you noticed the growth, then check it in the Basket.
 - **Picking in bulk** takes only old versions from Rust projects in use, or their incremental caches if there are none, and says how many places were left out.
 - **Steam games** are listed only when they are in the place you scanned.

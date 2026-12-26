@@ -9,7 +9,7 @@ U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scope
 1. **Launch and choose a target**  
    Extract the Windows ZIP and run `unstorage.exe` (no extra runtime required). Pick a drive, folder, WSL2 `ext4.vhdx` image, or saved `.unsnap` snapshot to start inspecting.
 2. **Look at the disc, then pick what to tidy up**  
-   **1. Disk** shows what takes up space. Gold is free space and the green rim is what can be tidied up. Click to select, double-click or press Enter to look inside, and press Esc or the center of the disc to go back. **Review What Can Go** opens **2. Tidy Up**, a list of what can go, largest first. Check only the rows you want to clean. The number on a row is what goes into the Basket. For a Rust `target/`, **How Far…** offers four choices. Dot-folders (`.target`, `.cargo/registry`, `.venv`, `.cache`, etc.) are excluded from auto-suggestions by default.
+   **1. Disk** shows what takes up space. Gold is free space and the green rim is what can be tidied up. Click to select, double-click or press Enter to look inside, and press Esc or the center of the disc to go back. **Review What Can Go** opens **2. Tidy Up**, a list of what can go, sorted by how much could go at most. Check only the rows you want to clean. The number on a row is what goes into the Basket. For a Rust `target/`, **How Far…** offers four choices. Dot-folders (`.target`, `.cargo/registry`, `.venv`, `.cache`, etc.) are excluded from auto-suggestions by default.
 3. **Check Before → After free space and execute**  
    Open **3. Basket** to review the projected host drive recovery and action mode (held for 7 days by default; permanent delete, cross-drive archive move, or WSL2 `.vhdx` compaction). Every item is written to a log of the run, which you can open later from **History**.
 
@@ -26,7 +26,7 @@ U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scope
 No. U.N. Storage never reads the contents of your files (with three exceptions: the structure of `.vhdx` disks, the notes Cargo keeps in a Rust `target/`, and the lists of games Steam keeps) and always protects OS roots, `.git`, `.svn`, `.hg`, `.target`, and shared `.cargo/registry` storage. In addition, dot-folder exclusion from auto-suggestions is ON by default (toggleable in **Settings**; hard protections for `.target` and `.cargo/registry` always remain active). Inside `target/`, anything Cargo did not demonstrably create (exports, images, logs) is kept. Items that changed after the scan or contain a `.git` directory are kept whole. Items are held for 7 days by default, so you can restore them from **In Custody**.
 
 **Q2. Why didn't Windows free space grow immediately after cleaning files inside WSL2 `.vhdx`?**  
-Dynamic `.vhdx` images do not shrink automatically when guest files are deleted. Turn on **Also shrink the WSL2 virtual disk (.vhdx) afterwards** in **3. Basket** (it stops that distribution), or run **Compact VHDX Now** on the unreclaimed slack item to execute `fstrim` and optimize the disk image.
+Dynamic `.vhdx` images do not shrink automatically when guest files are deleted. Turn on **Also shrink the WSL2 virtual disk (.vhdx) afterwards** in **3. Basket** (it stops that distribution and waits about a minute until WSL lets go of the disk), or run **Compact VHDX Now** on the unreclaimed slack item to execute `fstrim` and optimize the disk image.
 
 **Q3. Can I audit every single path that was processed after a cleanup run?**  
 Yes. Each run writes a JSONL log, item by item as it goes, with every item's `status`, `action`, `path`, `bytes`, and any `error` to `%LOCALAPPDATA%\UNStorage\runs\run-<timestamp>.jsonl` (or `$XDG_DATA_HOME/UNStorage/runs/` on GNU/Linux). Click **Open Full Log ↗** in the **History** tab at any time. If you close the window during a cleanup, it closes once the current item is done and leaves the rest untouched. Even after a power cut, the next start shows in **History** how far the run came. If the drive is too full to write the log, the cleanup goes on and the app tells you.
@@ -40,7 +40,7 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 
 `Temp` also holds what running apps are working on. So whatever you pick inside it, anything used in the last seven days stays. The size shown is only what can really go. Items marked **Used lately** cannot be picked. The row appears only when at least 16 MiB can go.
 
-A folder that holds nothing but folders is judged one by one, down to three levels below `Temp`. A folder with files in it stays whole if anything in it was used lately.
+A folder that holds nothing but folders is judged one by one, down to three levels below `Temp`. A folder with files in it stays whole if anything in it was used lately, and no part of it can be picked.
 
 </details>
 
@@ -52,6 +52,7 @@ Press **As a List** on the Disk screen to see the same place as a table.
 - **Folders**: press the mark on the left, or double-click, to open a folder in place. The green part is what can be tidied up. With an earlier record, a column shows the change. Press a heading to sort.
 - **Largest Files**: up to 1,000 of the largest files, wherever they are. Double-click one to see it among its folders.
 - **The panel below**: what the selected item is and what you can do next. **More…** has the rest: open its location, copy its path, move it to another drive. A right-click opens the same menu.
+- **Folders that hold other things, too**: **Put What Can Go in Basket** and Space take only the parts that can be tidied up. Source code and photos stay. To take the folder with everything in it, choose **Add the Whole Folder** under **More…**.
 - **Keys**: ↑ ↓ select, ← → fold and unfold, Space puts an item in the Basket or takes it out, Esc goes back to the disc.
 
 A WSL disk (`.vhdx`) does not go into the Basket with Space or the button, because deleting it would lose everything in it.
@@ -61,7 +62,7 @@ A WSL disk (`.vhdx`) does not go into the Basket with Space or the button, becau
 <details>
 <summary>The Tidy Up List and How Far to Clean Rust target/</summary>
 
-The list has three parts, each with the largest items first. The button on the right of a row shows its choices or contents, and why it is listed.
+The list has three parts, each sorted by how much could go at most. The button on the right of a row shows its choices or contents, and why it is listed.
 
 - **Apps create these again**: temporary files, GPU shader caches, Rust `target/`, and package/build caches. **Pick What Apps Create Again** takes each row as it is shown. For a `target/` built within the last 7 days that means old versions only, or the incremental caches if there are none; built programs stay. Other caches used within the last 7 days are left out, and the line at the bottom says how many.
 - **Check these yourself (never picked in bulk)**: `Downloads` installers, archives with extracted sibling folders, scattered document bundles, `Documents` game captures, and oversized `AppData` save warnings.

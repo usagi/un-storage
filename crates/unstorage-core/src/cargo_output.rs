@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use crate::{ArenaTree, NodeFlags, NodeId};
+use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId};
 
 const MAX_CONTAINER_DEPTH: u8 = 6;
 /// Smaller debug symbols and link libraries are not worth a line of their own in the Basket.
@@ -102,6 +102,29 @@ pub fn analyze_cargo_output(tree: &ArenaTree, root: NodeId) -> CargoOutput {
 		visit_container(tree, root, "", 0, &mut out);
 	}
 	out
+}
+
+/// Entries strictly below `node` that Cargo did not create, when `node` is a build directory or part of one.
+/// Taking `node` as a whole would take them along.
+#[must_use]
+pub fn foreign_in_build(tree: &ArenaTree, node: NodeId) -> Vec<NodeId> {
+	let mut root = node;
+	while !matches!(
+		tree.evidence[root.0 as usize],
+		ClassificationEvidence::RustCargoTarget | ClassificationEvidence::CachedirTagBuildOutput
+	) {
+		root = tree.parent[root.0 as usize];
+		if !root.is_some() {
+			if !is_profile(tree, node) {
+				return Vec::new();
+			}
+			root = node;
+			break;
+		}
+	}
+	let mut foreign = analyze_cargo_output(tree, root).foreign_nodes();
+	foreign.retain(|&n| tree.is_ancestor(node, n, false));
+	foreign
 }
 
 fn visit_container(tree: &ArenaTree, dir: NodeId, prefix: &str, depth: u8, out: &mut CargoOutput) {

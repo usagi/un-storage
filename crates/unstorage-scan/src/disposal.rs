@@ -3,12 +3,13 @@
 //! An item is inspected completely before anything is touched. If any entry changed after the scan, belongs to a
 //! repository, or cannot be inspected, the whole item stays exactly where it is.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use unstorage_core::{CUSTODY_DIR_NAME, TEMP_IDLE_SECS, is_temp_shelf, temp_depth};
+use unstorage_core::{CUSTODY_DIR_NAME, TEMP_IDLE_SECS, is_repository_mark, is_temp_shelf, temp_depth, temp_inside};
 
 use crate::archive::device;
 use crate::executor::is_symlink_or_reparse;
@@ -25,6 +26,16 @@ pub enum KeepReason {
 	BuildRunning(PathBuf),
 	OtherFileSystem(PathBuf),
 	Unreadable(PathBuf),
+}
+
+impl KeepReason {
+	/// Among temporary files, a change means use within the last days rather than after the scan.
+	fn while_in_temp(self) -> Self {
+		match self {
+			Self::ChangedSinceScan(p) => Self::RecentlyUsed(p),
+			other => other,
+		}
+	}
 }
 
 impl fmt::Display for KeepReason {
@@ -74,10 +85,8 @@ pub(crate) enum Part {
 }
 
 fn plan_old_builds(target: &Path, scanned_at_unix_secs: i64) -> Result<Disposal, String> {
-	let (build_locks, inner_locks) = hold_build_locks(target).map_err(|r| r.to_string())?;
 	let mut plan = Disposal {
-		build_locks,
-		inner_locks,
+		build_locks: hold_locks_around(target).map_err(|r| r.to_string())?,
 		..Disposal::default()
 	};
 	for folder in find_old_builds(target)? {
@@ -112,23 +121,23 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 		.map_or_else(String::new, |n| n.to_string_lossy().to_ascii_lowercase());
 	// Other folders of that name follow the same rule, but nothing is known about what lies in them.
 	let in_temp = temp_depth(&target.to_string_lossy()).or_else(|| (meta.is_dir() && matches!(name.as_str(), "temp" | "tmp")).then_some(0));
-	let cutoff = if in_temp.is_some() {
-		current_unix_secs().saturating_sub(TEMP_IDLE_SECS).min(scanned_at_unix_secs)
-	} else {
-		scanned_at_unix_secs
-	};
+	// Counted back from the scan, so that waiting never adds anything to what the user has seen.
+	let idle_since = scanned_at_unix_secs.min(current_unix_secs()).saturating_sub(TEMP_IDLE_SECS);
+	let cutoff = if in_temp.is_some() { idle_since } else { scanned_at_unix_secs };
 	if part == Part::OldBuilds {
 		return plan_old_builds(target, cutoff);
 	}
 	let mut plan = Disposal::default();
+	if let Some(temp) = temp_inside(&target.to_string_lossy()) {
+		inspect(Path::new(&temp), idle_since, true).map_err(|r| r.while_in_temp().to_string())?;
+	}
 	if let Some(depth) = in_temp {
+		keep_whole_folders_together(target, depth, cutoff).map_err(|r| r.to_string())?;
 		take_idle(target, depth, cutoff, &mut plan);
 		return plan.or_reason();
 	}
 	if !(meta.is_dir() && is_shared_container(&name)) {
-		(plan.build_locks, plan.inner_locks) = hold_build_locks(target).map_err(|r| r.to_string())?;
-		plan.bytes = inspect(target, cutoff, false).map_err(|r| r.to_string())?;
-		plan.units.push(target.to_path_buf());
+		take(target, cutoff, &mut plan).map_err(|r| r.to_string())?;
 		return Ok(plan);
 	}
 	let entries = fs::read_dir(target).map_err(|e| format!("cannot read `{}`: {e}", target.display()))?;
@@ -147,8 +156,9 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 
 /// Adds `path` as one unit if nothing speaks against it.
 fn take(path: &Path, cutoff_unix_secs: i64, plan: &mut Disposal) -> Result<(), KeepReason> {
-	let (around, inside) = hold_build_locks(path)?;
-	let bytes = inspect(path, cutoff_unix_secs, false)?;
+	let around = hold_locks_around(path)?;
+	let mut inside = Vec::new();
+	let bytes = inspect_holding(path, cutoff_unix_secs, false, Some(&mut inside))?;
 	plan.build_locks.extend(around);
 	plan.inner_locks.extend(inside);
 	plan.bytes = plan.bytes.saturating_add(bytes);
@@ -163,76 +173,103 @@ fn take_idle(path: &Path, depth: usize, cutoff_unix_secs: i64, plan: &mut Dispos
 	} else {
 		match take(path, cutoff_unix_secs, plan) {
 			Ok(()) => return,
-			Err(KeepReason::ChangedSinceScan(p)) => KeepReason::RecentlyUsed(p),
-			Err(reason) => reason,
+			Err(reason) => reason.while_in_temp(),
 		}
 	};
-	let is_folder = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_symlink_or_reparse(&m));
-	let entries: Option<Vec<fs::DirEntry>> = (is_folder && !matches!(reason, KeepReason::BuildRunning(_)))
-		.then(|| fs::read_dir(path).ok()?.collect::<Result<_, _>>().ok())
-		.flatten();
-	let named: Vec<(String, bool)> = entries
-		.iter()
-		.flatten()
-		.map(|e| {
-			let folder = e.metadata().is_ok_and(|m| m.is_dir() && !is_symlink_or_reparse(&m));
-			(e.file_name().to_string_lossy().into_owned(), folder)
-		})
-		.collect();
-	match entries {
-		Some(entries) if is_temp_shelf(depth, named.iter().map(|(name, folder)| (name.as_str(), *folder))) => {
-			for entry in entries {
-				take_idle(&entry.path(), depth + 1, cutoff_unix_secs, plan);
+	let named = named_entries(path).filter(|_| !matches!(reason, KeepReason::BuildRunning(_)));
+	match named {
+		Some(named) if is_shelf(depth, &named) => {
+			for (name, _) in named {
+				take_idle(&path.join(name), depth + 1, cutoff_unix_secs, plan);
 			}
 		}
 		_ => plan.kept.push(reason),
 	}
 }
 
-/// Refuses `target` while Cargo builds in it or around it. Returns the locks around and inside it, now held by us.
-fn hold_build_locks(target: &Path) -> Result<(Vec<File>, Vec<File>), KeepReason> {
-	const LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
-	/// `target/<triple>/<profile>/<part>` is the deepest item, `target/` the highest.
-	const LEVELS: usize = 2;
-	let try_lock = |dir: &Path| {
-		let mut held = Vec::new();
-		for name in LOCKS {
-			let Ok(file) = File::options().read(true).write(true).open(dir.join(name)) else {
-				continue;
-			};
-			match file.try_lock() {
-				Ok(()) => held.push(file),
-				Err(TryLockError::WouldBlock) => return Err(KeepReason::BuildRunning(dir.to_path_buf())),
-				// Drives without file locks cannot tell; Cargo builds there without them, too.
-				Err(TryLockError::Error(_)) => {}
-			}
-		}
-		Ok(held)
-	};
-	let mut inner = Vec::new();
-	let mut inside = vec![target.to_path_buf()];
-	for level in 0..=LEVELS {
-		let mut next = Vec::new();
-		for dir in &inside {
-			inner.extend(try_lock(dir)?);
-			if level < LEVELS && (level == 0 || !dir.join(LOCKS[0]).exists()) {
-				let below = fs::read_dir(dir).into_iter().flatten().flatten();
-				next.extend(below.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
-			}
-		}
-		inside = next;
+/// Names in the folder `path` and whether each is a real folder. `None` for anything that is not a readable folder.
+fn named_entries(path: &Path) -> Option<Vec<(OsString, bool)>> {
+	let is_folder = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !is_symlink_or_reparse(&m));
+	if !is_folder(path) {
+		return None;
 	}
+	let entries: Vec<fs::DirEntry> = fs::read_dir(path).ok()?.collect::<Result<_, _>>().ok()?;
+	Some(entries.iter().map(|e| (e.file_name(), is_folder(&e.path()))).collect())
+}
+
+fn is_shelf(depth: usize, named: &[(OsString, bool)]) -> bool {
+	let entries: Vec<_> = named.iter().map(|(name, folder)| (name.to_string_lossy(), *folder)).collect();
+	is_temp_shelf(depth, entries.iter().map(|(name, folder)| (name.as_ref(), *folder)))
+}
+
+/// Refuses a part of a folder for temporary files that has to stay in one piece, whichever part was picked.
+/// `depth` counts the levels between `target` and the system's folder.
+fn keep_whole_folders_together(target: &Path, depth: usize, cutoff_unix_secs: i64) -> Result<(), KeepReason> {
+	for (around, depth) in target.ancestors().skip(1).zip((1..depth).rev()) {
+		let named = named_entries(around).ok_or_else(|| KeepReason::Unreadable(around.to_path_buf()))?;
+		if named.iter().any(|(name, _)| is_repository_mark(&name.to_string_lossy())) {
+			return Err(KeepReason::RepositoryInside(around.to_path_buf()));
+		}
+		if !is_shelf(depth, &named) {
+			inspect(around, cutoff_unix_secs, true).map_err(KeepReason::while_in_temp)?;
+		}
+	}
+	Ok(())
+}
+
+/// Makes sure that `source` may leave for another drive as a whole. The returned locks keep builds waiting meanwhile.
+pub(crate) fn check_move(source: &Path, scanned_at_unix_secs: i64) -> Result<Vec<File>, String> {
+	let path = source.to_string_lossy();
+	if temp_depth(&path).is_some() || temp_inside(&path).is_some() {
+		let plan = plan_disposal(source, scanned_at_unix_secs, Part::Whole)?;
+		if plan.units != [source] {
+			return Err(KeepReason::RecentlyUsed(source.to_path_buf()).to_string());
+		}
+	}
+	let around = hold_locks_around(source).map_err(|r| r.to_string())?;
+	// Locks inside are given back at once: a locked file cannot be copied.
+	inspect_holding(source, i64::MAX, true, Some(&mut Vec::new())).map_err(|r| r.to_string())?;
+	Ok(around)
+}
+
+const BUILD_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
+/// Takes one of Cargo's locks. `None` when it does not exist or the drive knows no locks.
+fn try_build_lock(lock: &Path) -> Result<Option<File>, KeepReason> {
+	let Ok(file) = File::options().read(true).write(true).open(lock) else {
+		return Ok(None);
+	};
+	match file.try_lock() {
+		Ok(()) => Ok(Some(file)),
+		Err(TryLockError::WouldBlock) => Err(KeepReason::BuildRunning(lock.parent().unwrap_or(lock).to_path_buf())),
+		// Drives without file locks cannot tell; Cargo builds there without them, too.
+		Err(TryLockError::Error(_)) => Ok(None),
+	}
+}
+
+/// Refuses `target` while Cargo builds around it. Locks further in are taken by [`inspect_holding`] on its way.
+fn hold_locks_around(target: &Path) -> Result<Vec<File>, KeepReason> {
+	/// `target/<triple>/<profile>/incremental/<crate>/<session>/<file>` lies four levels below its lock.
+	const LEVELS: usize = 8;
 	let mut held = Vec::new();
 	for dir in target.ancestors().skip(1).take(LEVELS) {
-		held.extend(try_lock(dir)?);
+		for name in BUILD_LOCKS {
+			held.extend(try_build_lock(&dir.join(name))?);
+		}
 	}
-	Ok((held, inner))
+	Ok(held)
 }
 
 /// Returns the logical size of `path` when nothing under it is newer than `cutoff`, foreign to cleanup, or unreadable.
 pub(crate) fn inspect(path: &Path, cutoff_unix_secs: i64, allow_repositories: bool) -> Result<u64, KeepReason> {
 	let meta = fs::symlink_metadata(path).map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
-	inspect_on(path, &meta, device(&meta), cutoff_unix_secs, allow_repositories)
+	inspect_on(path, &meta, device(&meta), cutoff_unix_secs, allow_repositories, None)
+}
+
+/// Like [`inspect`], but refuses folders in which Cargo is building. Its locks are added to `held`.
+fn inspect_holding(path: &Path, cutoff_unix_secs: i64, allow_repositories: bool, held: Option<&mut Vec<File>>) -> Result<u64, KeepReason> {
+	let meta = fs::symlink_metadata(path).map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
+	inspect_on(path, &meta, device(&meta), cutoff_unix_secs, allow_repositories, held)
 }
 
 fn inspect_on(
@@ -241,6 +278,7 @@ fn inspect_on(
 	home: Option<u64>,
 	cutoff_unix_secs: i64,
 	allow_repositories: bool,
+	mut held: Option<&mut Vec<File>>,
 ) -> Result<u64, KeepReason> {
 	if device(meta) != home {
 		return Err(KeepReason::OtherFileSystem(path.to_path_buf()));
@@ -248,12 +286,14 @@ fn inspect_on(
 	if path.file_name().is_some_and(|n| n == CUSTODY_DIR_NAME) {
 		return Err(KeepReason::CustodyInside(path.to_path_buf()));
 	}
-	if !allow_repositories
-		&& path
-			.file_name()
-			.is_some_and(|n| [".git", ".svn", ".hg"].iter().any(|v| n.eq_ignore_ascii_case(v)))
-	{
+	if !allow_repositories && path.file_name().is_some_and(|n| is_repository_mark(&n.to_string_lossy())) {
 		return Err(KeepReason::RepositoryInside(path.to_path_buf()));
+	}
+	if let Some(held) = held.as_deref_mut()
+		&& meta.is_file()
+		&& path.file_name().is_some_and(|n| BUILD_LOCKS.iter().any(|lock| n == *lock))
+	{
+		held.extend(try_build_lock(path)?);
 	}
 	if newest_unix_secs(meta) > cutoff_unix_secs {
 		return Err(KeepReason::ChangedSinceScan(path.to_path_buf()));
@@ -272,7 +312,14 @@ fn inspect_on(
 		let entry = entry.map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
 		let inner = entry.path();
 		let meta = fs::symlink_metadata(&inner).map_err(|_| KeepReason::Unreadable(inner.clone()))?;
-		total = total.saturating_add(inspect_on(&inner, &meta, home, cutoff_unix_secs, allow_repositories)?);
+		total = total.saturating_add(inspect_on(
+			&inner,
+			&meta,
+			home,
+			cutoff_unix_secs,
+			allow_repositories,
+			held.as_deref_mut(),
+		)?);
 	}
 	Ok(total)
 }
@@ -537,6 +584,52 @@ mod tests {
 			assert_eq!(plan.units, [sessions.join("done")]);
 			assert!(matches!(&plan.kept[..], [KeepReason::RecentlyUsed(_)]));
 		}
+	}
+
+	#[test]
+	fn a_folder_that_stays_in_one_piece_keeps_every_part_of_it() {
+		let fx = Fixture::new("temp-piece");
+		let temp = fx.0.join("AppData").join("Local").join("Temp");
+		let (app, data) = (temp.join("app"), temp.join("app").join("data"));
+		fs::create_dir_all(&data).unwrap();
+		fs::write(data.join("old.bin"), "12345").unwrap();
+		let later = current_unix_secs() + 5;
+		// Nothing but folders in `app`: each of them is judged on its own.
+		keep_whole_folders_together(&data, 2, later).unwrap();
+		// A file next to them ties them together, as long as anything in `app` is in use.
+		fs::write(app.join("lock"), "live").unwrap();
+		let used = SystemTime::now() + std::time::Duration::from_secs(3600);
+		let lock = File::options().write(true).open(app.join("lock")).unwrap();
+		lock.set_modified(used).unwrap();
+		for (picked, depth) in [(&data, 2), (&data.join("old.bin"), 3)] {
+			let kept = keep_whole_folders_together(picked, depth, later).unwrap_err();
+			assert_eq!(kept, KeepReason::RecentlyUsed(app.join("lock")));
+		}
+		keep_whole_folders_together(&data, 2, later + 7200).unwrap();
+		fs::create_dir(app.join(".git")).unwrap();
+		assert!(matches!(
+			keep_whole_folders_together(&data, 2, later + 7200),
+			Err(KeepReason::RepositoryInside(_))
+		));
+	}
+
+	#[test]
+	fn a_build_is_noticed_from_far_below_and_far_above() {
+		let fx = Fixture::new("far-lock");
+		let project = fx.0.join("app");
+		let profile = project.join("target").join("x86_64-unknown-linux-gnu").join("debug");
+		let deep = profile.join("incremental").join("app-1").join("s-1");
+		fs::create_dir_all(&deep).unwrap();
+		fs::write(deep.join("a.bin"), "12345").unwrap();
+		let lock = File::create(profile.join(".cargo-lock")).unwrap();
+		lock.lock().unwrap();
+		let later = current_unix_secs() + 5;
+		for picked in [&deep.join("a.bin"), &deep, &project] {
+			assert!(plan_disposal(picked, later, Part::Whole).unwrap_err().contains("ビルド中"));
+			assert!(check_move(picked, later).unwrap_err().contains("ビルド中"));
+		}
+		lock.unlock().unwrap();
+		assert!(plan_disposal(&project, later, Part::Whole).is_ok());
 	}
 
 	#[cfg(windows)]

@@ -17,6 +17,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use unstorage_core::{ArenaTree, ClassificationEvidence, ColdDataPolicy, NodeFlags, NodeId, ReclaimCategory};
 
 use crate::VhdxSlackSummary;
+use crate::executor::resolve_wsl_distro_for_vhdx;
 use crate::ext4::{Ext4Error, mount_ext4_into_arena, read_ext4_superblock, scan_ext4_standalone};
 use crate::vhdx::{VhdxError, VhdxGeometry, VhdxImage};
 
@@ -156,7 +157,7 @@ pub fn inspect_vhdx_slack_fast(path: &Path, distro_hint: Option<&str>) -> Result
 			})
 		}
 		Err(VhdxError::LockedByRunningVm(_)) => {
-			let (used, _, _) = query_wsl_df_bytes(distro_hint)?;
+			let (used, _, _) = query_wsl_df_bytes(&owner_of(path, distro_hint)?)?;
 			Ok(VhdxSlackSummary {
 				host_allocated_bytes: host_bytes,
 				guest_used_bytes: Some(used),
@@ -203,7 +204,7 @@ pub fn inspect_vhdx(path: &Path, distro_hint: Option<&str>) -> Result<VhdxInspec
 				guest_tree,
 			})
 		}
-		Err(VhdxError::LockedByRunningVm(_)) => inspect_via_wsl_pipe(path, host_bytes, distro_hint, now_unix, started),
+		Err(VhdxError::LockedByRunningVm(_)) => inspect_via_wsl_pipe(path, host_bytes, &owner_of(path, distro_hint)?, now_unix, started),
 		Err(other) => Err(VhdxInspectError::from(other)),
 	}
 }
@@ -333,14 +334,27 @@ fn graft_subtree(dest: &mut ArenaTree, dest_parent: NodeId, mount_name: &str, sr
 	}
 }
 
+/// The distribution that runs from the locked disk `path`. Asking the default one instead would show the files of one
+/// distribution and later clean up another.
+fn owner_of(path: &Path, distro_hint: Option<&str>) -> Result<String, VhdxInspectError> {
+	let owner = resolve_wsl_distro_for_vhdx(path).map_err(VhdxInspectError::WslFallbackFailed)?;
+	match distro_hint {
+		Some(asked) if asked != owner => Err(VhdxInspectError::WslFallbackFailed(format!(
+			"`{}` belongs to `{owner}`, not `{asked}`",
+			path.display()
+		))),
+		_ => Ok(owner),
+	}
+}
+
 fn inspect_via_wsl_pipe(
 	path: &Path,
 	host_bytes: u64,
-	distro_hint: Option<&str>,
+	distro: &str,
 	now_unix: i64,
 	started: Instant,
 ) -> Result<VhdxInspectionReport, VhdxInspectError> {
-	let (guest_used, guest_total, guest_free) = query_wsl_df_bytes(distro_hint)?;
+	let (guest_used, guest_total, guest_free) = query_wsl_df_bytes(distro)?;
 
 	let mut cmd = Command::new("wsl.exe");
 	#[cfg(windows)]
@@ -348,9 +362,7 @@ fn inspect_via_wsl_pipe(
 		use std::os::windows::process::CommandExt;
 		cmd.creation_flags(0x0800_0000);
 	}
-	if let Some(d) = distro_hint {
-		cmd.args(["-d", d]);
-	}
+	cmd.args(["-d", distro]);
 	cmd.args([
 		"-u",
 		"root",
@@ -482,16 +494,14 @@ fn parse_wsl_find_line(
 	}
 }
 
-fn query_wsl_df_bytes(distro_hint: Option<&str>) -> Result<(u64, u64, u64), VhdxInspectError> {
+fn query_wsl_df_bytes(distro: &str) -> Result<(u64, u64, u64), VhdxInspectError> {
 	let mut cmd = Command::new("wsl.exe");
 	#[cfg(windows)]
 	{
 		use std::os::windows::process::CommandExt;
 		cmd.creation_flags(0x0800_0000);
 	}
-	if let Some(d) = distro_hint {
-		cmd.args(["-d", d]);
-	}
+	cmd.args(["-d", distro]);
 	cmd.args(["--exec", "df", "-B1", "--output=size,used,avail", "/"]);
 	let out = cmd
 		.output()

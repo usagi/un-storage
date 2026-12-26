@@ -93,9 +93,13 @@ impl VerifiedCopy {
 		}
 	}
 
-	/// Removes the original, item by item and only what was copied. Returns how many entries had to stay.
+	/// Removes the original, item by item and only what was copied and is still the same. Returns how many had to stay.
 	pub(crate) fn remove_original(&self) -> usize {
-		self.copied.iter().filter(|c| remove(&c.source, c.file.is_some()).is_err()).count()
+		let is_copied = |c: &Copied| c.file.is_none() || stat(&c.source).and_then(|m| state(&m)).ok() == c.file;
+		self.copied
+			.iter()
+			.filter(|c| !is_copied(c) || remove(&c.source, c.file.is_some()).is_err())
+			.count()
 	}
 }
 
@@ -137,6 +141,22 @@ pub(crate) const fn device(_: &fs::Metadata) -> Option<u64> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn what_changed_after_it_was_copied_stays() {
+		let base = crate::test_dir().join(format!("unstorage_late_change_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&base);
+		let (from, to) = (base.join("from"), base.join("to"));
+		fs::create_dir_all(&from).unwrap();
+		fs::write(from.join("a.txt"), "a").unwrap();
+		fs::write(from.join("b.txt"), "b").unwrap();
+		let copy = copy_and_verify(&from, &to).unwrap();
+		fs::write(from.join("b.txt"), "newer").unwrap();
+		assert_eq!(copy.remove_original(), 2);
+		assert!(!from.join("a.txt").exists());
+		assert_eq!(fs::read_to_string(from.join("b.txt")).unwrap(), "newer");
+		fs::remove_dir_all(&base).unwrap();
+	}
 
 	struct Folder(PathBuf);
 

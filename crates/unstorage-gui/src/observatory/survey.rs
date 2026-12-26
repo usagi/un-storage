@@ -46,7 +46,7 @@ use std::{
 use unstorage_core::{
 	ArenaTree, ClassificationEvidence, CleanupBasket, DiscoveryInsight, ExportFilter, FreeSpace, Horizon, InsightKind, NodeFlags as Flags,
 	NodeId as Id, PlannedAction, ReclaimCategory, StagedCandidate, TrustTier, analyze_cargo_output, export_markdown_report, forecast,
-	format_bytes as size, idle_temp_parts, split_virtual_guest_path,
+	foreign_in_build, format_bytes as size, idle_temp_parts, is_fixed_place, split_virtual_guest_path, temp_inside,
 };
 use unstorage_scan::{
 	CustodyEntry, CustodyStore, ExecutionMode, FileTableUse, ItemOutcome, PreflightOptions, ReleaseReport, ScanOptions, ScanProgress,
@@ -189,6 +189,8 @@ enum Action {
 	StageArchiveInsight(usize),
 	AddAllSafeToBasket,
 	ToggleCheck(Id),
+	/// A folder with everything in it, though only parts of it can be tidied up.
+	StageWhole(Id),
 	DirectDeleteSingle(Id),
 	StageArchive(Id),
 	RevealNodeOs(Id),
@@ -882,55 +884,8 @@ impl State {
 		if matches!(name_low.as_str(), "[rootfs]" | "[ext4-fs-metadata]") {
 			return true;
 		}
-		let parent = d.t.parent.get(idx).copied().unwrap_or(Id::NONE);
-		if parent == Id(0)
-			&& matches!(
-				name_low.as_str(),
-				"users"
-					| "program files"
-					| "program files (x86)"
-					| "programdata"
-					| "perflogs"
-					| "documents and settings"
-					| "config.msi"
-					| "home"
-					| "usr"
-					| "var"
-					| "etc"
-					| "opt"
-					| "lib"
-					| "lib64"
-					| "bin"
-					| "sbin"
-			) {
-			return true;
-		}
-		if parent.is_some() {
-			let p_low = d.t.node_name(parent).to_ascii_lowercase();
-			let gp = d.t.parent.get(parent.0 as usize).copied().unwrap_or(Id::NONE);
-			// Protect `C:\Users\<user>` / `/home/<user>` home root directories themselves
-			if gp == Id(0) && matches!(p_low.as_str(), "users" | "home") {
-				return true;
-			}
-			// Protect top-level profile pillars (`AppData`, `Local`, `Roaming`, `LocalLow`, `Desktop`, `Documents`) from whole-folder check
-			let ggp = if gp.is_some() {
-				d.t.parent.get(gp.0 as usize).copied().unwrap_or(Id::NONE)
-			} else {
-				Id::NONE
-			};
-			if ggp == Id(0)
-				&& matches!(d.t.node_name(gp).to_ascii_lowercase().as_str(), "users" | "home")
-				&& matches!(
-					name_low.as_str(),
-					"appdata" | "desktop" | "documents" | "pictures" | "music" | "videos"
-				) {
-				return true;
-			}
-			if p_low == "appdata" && matches!(name_low.as_str(), "local" | "roaming" | "locallow") {
-				return true;
-			}
-		}
-		false
+		// Judged by the real path: a scan that began at `Users` or deeper must not lose the protection.
+		is_fixed_place(&d.path(id))
 	}
 
 	pub(super) fn can_check_node(&self, d: &Data, id: Id) -> bool {
@@ -1031,6 +986,38 @@ impl State {
 		self.refresh_basket_visuals();
 	}
 
+	/// What `id` as a folder of other things offers: its parts that can go, not the folder itself.
+	pub(super) fn has_parts_to_tidy(&self, d: &Data, id: Id) -> bool {
+		d.dir(id)
+			&& !Self::is_rust_surgical(d, id)
+			&& (!foreign_in_build(&d.t, id).is_empty()
+				|| self.suggestions_for(d, id).iter().any(|&i| {
+					let inside = d.insights[i].node;
+					inside.is_some_and(|n| d.t.is_ancestor(id, n, false)) && self.insight_can_be_checked(d, &d.insights[i])
+				}))
+	}
+
+	fn stage_whole(&mut self, d: &Data, id: Id) {
+		self.notice = match self.stage_single_for_delete(d, id) {
+			Ok(_) => i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))]),
+			Err(e) => e,
+		};
+	}
+
+	/// Puts the parts of `id` that can go into the Basket. Everything else in it stays.
+	fn stage_parts(&mut self, d: &Data, id: Id) {
+		if foreign_in_build(&d.t, id).is_empty() {
+			let (added, left) = self.stage_remakes(d, Some(id));
+			self.tell_what_was_added(added, left);
+			return;
+		}
+		let mut added = 0_u64;
+		for node in disc::tidy_nodes(d).into_iter().filter(|&n| d.t.is_ancestor(id, n, false)) {
+			added = added.saturating_add(self.stage_single_for_delete(d, node).unwrap_or(0));
+		}
+		self.tell_what_was_added(added, 0);
+	}
+
 	fn stage_single_for_delete(&mut self, d: &Data, id: Id) -> Result<u64, String> {
 		if Self::is_vhdx_slack_node(d, id) {
 			let idx = id.0 as usize;
@@ -1071,7 +1058,10 @@ impl State {
 					proposed_by_mcp: false,
 				},
 			)
-			.map_err(str::to_owned)?;
+			.map_err(|e| {
+				let in_use = d.removable(id) == 0 || temp_inside(&d.path(id)).is_some();
+				if in_use { i18n::msg(Msg::TempInUse) } else { e }.to_owned()
+			})?;
 		self.refresh_basket_visuals();
 		Ok(bytes)
 	}
@@ -2011,6 +2001,10 @@ impl State {
 				let picked = self.disc.picked().map_or_default(|n| self.suggestions_for(&d, n));
 				picked.into_iter().find_map(wanted)
 			}
+			WorkspaceTab::Explorer => {
+				let picked = self.selected.map_or_default(|n| self.suggestions_for(&d, n));
+				picked.into_iter().find_map(wanted)
+			}
 			_ => None,
 		};
 		let Some(target) = target else {
@@ -2105,7 +2099,11 @@ impl State {
 			let kept = moved(item.node).is_some_and(|node| {
 				let candidate = StagedCandidate {
 					node,
-					reclaimable_bytes: new.t.allocated_bytes[node.0 as usize],
+					reclaimable_bytes: match item.action {
+						// Which versions are old is looked up again later; until then the amount stays as it was shown.
+						PlannedAction::RemoveOldBuilds => item.reclaimable_bytes.min(new.t.allocated_bytes[node.0 as usize]),
+						_ => new.removable(node),
+					},
 					..item.clone()
 				};
 				// An adopted suggestion was accepted by the user already.
@@ -2202,9 +2200,9 @@ impl State {
 			Find, HurryRefresh, JumpToNode, Lang, LaunchQuick, LaunchVolume, List, ListMenu, Load, Open, OpenHistoryDetailLog, OpenSteam,
 			OpenWindowsStorageSettings, PickInsightScope, RestoreHeld, RevealHeld, RevealNodeOs, Row, Save, Scan, SelectHistory,
 			SelectInsight, SetDeleteDefault, SetDeleteMethod, SetTheme, SetVisualTier, ShowBasket, ShowCustody, ShowDisk, ShowFresh,
-			ShowHistory, ShowInsights, ShowLocations, ShowSettings, Sort, StageArchive, StageArchiveInsight, StopRefresh, Submit, Toggle,
-			ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight, ToggleExcludeDotDirs, ToggleFastDriveScan, ToggleKeepRecords, Track,
-			Unpm, Unstage, Up,
+			ShowHistory, ShowInsights, ShowLocations, ShowSettings, Sort, StageArchive, StageArchiveInsight, StageWhole, StopRefresh,
+			Submit, Toggle, ToggleAutoShrinkVhdx, ToggleCheck, ToggleCheckInsight, ToggleExcludeDotDirs, ToggleFastDriveScan,
+			ToggleKeepRecords, Track, Unpm, Unstage, Up,
 		};
 		self.notice.clear();
 		if self.job.is_some() && !matches!(a, Cancel | StopRefresh | SetTheme(_) | SetVisualTier(_) | Lang) {
@@ -2607,13 +2605,17 @@ impl State {
 						self.unstage_overlapping(&d, id);
 						self.notice = i18n::msg(Msg::NoticeUnchecked).into();
 					}
+				} else if caps.can_stage_delete && self.has_parts_to_tidy(&d, id) {
+					self.stage_parts(&d, id);
 				} else if caps.can_stage_delete {
-					match self.stage_single_for_delete(&d, id) {
-						Ok(_) => {
-							self.notice = i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))]);
-						}
-						Err(e) => self.notice = e,
-					}
+					self.stage_whole(&d, id);
+				}
+			}
+			StageWhole(id) => {
+				if let Some(d) = self.data.clone()
+					&& self.capabilities(&d, id).can_stage_delete
+				{
+					self.stage_whole(&d, id);
 				}
 			}
 			StageArchive(id) => {

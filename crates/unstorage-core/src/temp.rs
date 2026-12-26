@@ -4,6 +4,7 @@
 
 use std::sync::OnceLock;
 
+use crate::place::parts;
 use crate::{ArenaTree, NodeFlags, NodeId};
 
 /// How long something in a folder for temporary files has to lie untouched.
@@ -11,10 +12,6 @@ pub const TEMP_IDLE_SECS: i64 = 7 * 86_400;
 
 /// How far below the folder a part may be judged on its own. Below that, apps would lose pieces of what they use.
 pub const TEMP_PART_LEVELS: usize = 3;
-
-fn parts(path: &str) -> Vec<&str> {
-	path.split(['/', '\\']).filter(|p| !p.is_empty()).collect()
-}
 
 fn configured_temp() -> &'static [String] {
 	static TEMP: OnceLock<Vec<String>> = OnceLock::new();
@@ -43,15 +40,28 @@ pub fn temp_depth(path: &str) -> Option<usize> {
 		.map(|n| all.len() - n)
 }
 
+/// The system's folder for temporary files when it lies somewhere below `path`.
+#[must_use]
+pub fn temp_inside(path: &str) -> Option<String> {
+	let same = |a: &str, b: &str| {
+		if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+	};
+	let (configured, outer) = (configured_temp(), parts(path));
+	(!outer.is_empty() && outer.len() < configured.len() && outer.iter().zip(configured).all(|(a, b)| same(a, b)))
+		.then(|| std::env::temp_dir().to_string_lossy().into_owned())
+}
+
+/// Whether `name` marks its folder as a repository.
+#[must_use]
+pub fn is_repository_mark(name: &str) -> bool {
+	[".git", ".svn", ".hg"].iter().any(|v| name.eq_ignore_ascii_case(v))
+}
+
 /// Whether the folder at `depth` is only a shelf for others, so that each of them can be judged on its own.
 ///
 /// `children` gives the name of each entry and whether it is a real folder.
 pub fn is_temp_shelf<'a>(depth: usize, children: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
-	depth == 0
-		|| depth < TEMP_PART_LEVELS
-			&& children
-				.into_iter()
-				.all(|(name, folder)| folder && ![".git", ".svn", ".hg"].iter().any(|v| name.eq_ignore_ascii_case(v)))
+	depth == 0 || depth < TEMP_PART_LEVELS && children.into_iter().all(|(name, folder)| folder && !is_repository_mark(name))
 }
 
 /// The parts of `node` that were untouched for a week when the scan ran. `None` when `node` holds no temporary files.
@@ -64,19 +74,37 @@ pub fn idle_temp_parts(tree: &ArenaTree, node: NodeId) -> Option<Vec<NodeId>> {
 	}
 	let depth = temp_depth(&tree.node_path(node))?;
 	let cutoff = tree.scanned_at_unix_secs - TEMP_IDLE_SECS;
+	let is_folder = |n: NodeId| {
+		let flags = tree.flags[n.0 as usize];
+		flags.contains(NodeFlags::IS_DIR) && !flags.contains(NodeFlags::IS_SYMLINK_OR_JUNCTION)
+	};
+	let is_idle = |n: NodeId| {
+		let touched = tree.mtime_unix_secs[n.0 as usize];
+		touched > 0 && touched <= cutoff
+	};
+	let is_shelf = |n: NodeId, depth: usize| is_temp_shelf(depth, tree.children_of(n).map(|c| (tree.node_name(c), is_folder(c))));
+
+	// A folder that has to stay in one piece keeps everything in it, whichever part was picked.
+	let mut around = node;
+	for depth in (1..depth).rev() {
+		around = tree.parent[around.0 as usize];
+		if !around.is_some() {
+			break;
+		}
+		let is_repository = tree.children_of(around).any(|c| is_repository_mark(tree.node_name(c)));
+		if is_repository || !(is_idle(around) || is_shelf(around, depth)) {
+			return Some(Vec::new());
+		}
+	}
+
 	let mut found = Vec::new();
 	let mut open = vec![(node, depth)];
 	while let Some((node, depth)) = open.pop() {
-		let touched = tree.mtime_unix_secs[node.0 as usize];
-		if depth > 0 && touched > 0 && touched <= cutoff {
+		if depth > 0 && is_idle(node) {
 			found.push(node);
 			continue;
 		}
-		let is_folder = |n: NodeId| {
-			let flags = tree.flags[n.0 as usize];
-			flags.contains(NodeFlags::IS_DIR) && !flags.contains(NodeFlags::IS_SYMLINK_OR_JUNCTION)
-		};
-		if is_folder(node) && is_temp_shelf(depth, tree.children_of(node).map(|c| (tree.node_name(c), is_folder(c)))) {
+		if is_folder(node) && is_shelf(node, depth) {
 			open.extend(tree.children_of(node).map(|c| (c, depth + 1)));
 		}
 	}

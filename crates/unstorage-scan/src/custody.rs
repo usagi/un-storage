@@ -31,6 +31,8 @@ pub struct CustodyEntry {
 	pub kept: bool,
 	/// Original path of each payload slot, by slot number.
 	units: Vec<PathBuf>,
+	/// Digest of names, sizes, and dates in the payload. Entries held by earlier versions have none.
+	seal: Option<u64>,
 }
 
 impl CustodyEntry {
@@ -64,8 +66,11 @@ impl CustodyEntry {
 		Some(self.slot(index).join(self.units.get(index)?.file_name()?))
 	}
 
-	/// Something was written into the item after it was held. Unreadable parts count as changed.
+	/// Something in the item is not as it was when it was held. Unreadable parts count as changed.
 	fn changed(&self) -> bool {
+		if self.seal.is_some() {
+			return self.digest() != self.seal;
+		}
 		let mut bytes = 0_u64;
 		let mut open: Vec<PathBuf> = self.present().into_iter().map(|(_, stored, _)| stored).collect();
 		while let Some(path) = open.pop() {
@@ -87,6 +92,49 @@ impl CustodyEntry {
 		}
 		// Older files that were moved in keep their dates, but not the total.
 		bytes > self.bytes
+	}
+
+	/// Names, sizes, and dates of everything held. `None` when a part cannot be read.
+	fn digest(&self) -> Option<u64> {
+		// FNV-1a: the value is kept on disk, so it must stay the same in every version.
+		let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+		let mut add = |bytes: &[u8]| {
+			for &b in bytes.iter().chain(&[0xff]) {
+				hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+			}
+		};
+		for i in 0..self.units.len() {
+			let mut open = vec![self.stored(i)?];
+			while let Some(path) = open.pop() {
+				let Ok(meta) = fs::symlink_metadata(&path) else {
+					// A slot that went back or never came is empty. Anything else has to be readable.
+					if path == self.stored(i)? {
+						continue;
+					}
+					return None;
+				};
+				add(path.strip_prefix(&self.dir).ok()?.as_os_str().as_encoded_bytes());
+				if meta.is_dir() && !is_symlink_or_reparse(&meta) {
+					let mut inside: Vec<PathBuf> = fs::read_dir(&path)
+						.ok()?
+						.map(|e| e.map(|e| e.path()))
+						.collect::<std::io::Result<_>>()
+						.ok()?;
+					inside.sort();
+					open.extend(inside);
+				} else {
+					// Dates of folders change when a part in use is released later, so only files carry one.
+					let modified = meta
+						.modified()
+						.ok()?
+						.duration_since(std::time::UNIX_EPOCH)
+						.map_or(0, |d| d.as_nanos());
+					add(&meta.len().to_le_bytes());
+					add(&modified.to_le_bytes());
+				}
+			}
+		}
+		Some(hash)
 	}
 
 	fn keep(&mut self) {
@@ -177,12 +225,15 @@ impl CustodyStore {
 			bytes: plan.bytes,
 			units: std::mem::take(&mut plan.units),
 			kept: false,
+			seal: None,
 		};
 		if let Err(e) = write_record(&entry).and_then(|()| self.remember_root(&root)) {
 			discard_empty_entry(&entry);
 			return Err(e);
 		}
 
+		// Windows cannot rename a folder with an open file in it.
+		#[cfg(windows)]
 		plan.inner_locks.clear();
 		let mut first_error = None;
 		let mut locked_count = 0_usize;
@@ -212,9 +263,10 @@ impl CustodyStore {
 				.iter()
 				.map(|(_, stored, _)| inspect(stored, i64::MAX, true).unwrap_or(0))
 				.sum();
-			// The first record already names every origin, so a failed rewrite only leaves a stale size.
-			let _ = write_record(&entry);
 		}
+		entry.seal = entry.digest();
+		// The first record already names every origin. Without the digest, dates and the total size have to do.
+		let _ = write_record(&entry);
 		Ok(HoldReport {
 			entry,
 			locked_count,
@@ -297,6 +349,10 @@ impl CustodyStore {
 		if entry.present().is_empty() {
 			discard_empty_entry(entry);
 			report.released.push(entry.original.clone());
+		} else {
+			let mut rest = entry.clone();
+			rest.seal = rest.digest();
+			let _ = write_record(&rest);
 		}
 		Ok(report)
 	}
@@ -341,10 +397,36 @@ impl CustodyStore {
 		Ok(PathBuf::from(format!(r"{drive}:\")).join(CUSTODY_DIR_NAME).join(user))
 	}
 
+	/// Renaming works only within one file system, so items elsewhere are held at the top of their own.
 	#[cfg(not(windows))]
-	#[allow(clippy::unnecessary_wraps)]
-	fn root_for(&self, _target: &Path) -> Result<PathBuf, String> {
-		Ok(self.home_root())
+	fn root_for(&self, target: &Path) -> Result<PathBuf, String> {
+		use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+		let nearest = |p: &Path| p.ancestors().find_map(|a| fs::metadata(a).ok());
+		let home = nearest(&self.home).ok_or("預かり場所のあるドライブを確かめられません")?;
+		let device = fs::symlink_metadata(target)
+			.map_err(|e| format!("`{}` を確かめられません: {e}", target.display()))?
+			.dev();
+		if device == home.dev() {
+			return Ok(self.home_root());
+		}
+		let top = target
+			.ancestors()
+			.take_while(|a| fs::symlink_metadata(a).is_ok_and(|m| m.dev() == device))
+			.last()
+			.ok_or_else(|| format!("`{}` のあるドライブを確かめられません", target.display()))?;
+		// Nobody else may look into it or put anything there, even at the top of a shared `/tmp`.
+		let root = top.join(format!("{CUSTODY_DIR_NAME}-{}", home.uid())).join(CUSTODY_DIR_NAME);
+		let own = root.parent().unwrap_or(&root);
+		let _ = fs::DirBuilder::new().mode(0o700).create(own);
+		let is_private = fs::symlink_metadata(own).is_ok_and(|m| m.is_dir() && m.uid() == home.uid() && m.mode() & 0o077 == 0);
+		if is_private {
+			Ok(root)
+		} else {
+			Err(format!(
+				"`{}` に預かり場所を作れないため、動かしていません。別ドライブへ移すか、完全に削除してください",
+				top.display()
+			))
+		}
 	}
 
 	fn known_roots(&self) -> Vec<PathBuf> {
@@ -428,6 +510,7 @@ fn write_record(entry: &CustodyEntry) -> Result<(), String> {
 		"bytes": entry.bytes,
 		"units": units,
 		"kept": entry.kept,
+		"seal": entry.seal.map(|s| format!("{s:016x}")),
 	});
 	let partial = entry.dir.join("custody.json.tmp");
 	let written = fs::File::create(&partial)
@@ -465,6 +548,10 @@ fn read_record(dir: &Path) -> Option<CustodyEntry> {
 		bytes: record.get("bytes")?.as_u64()?,
 		kept: record.get("kept").and_then(Value::as_bool).unwrap_or(false),
 		units,
+		seal: record
+			.get("seal")
+			.and_then(Value::as_str)
+			.and_then(|s| u64::from_str_radix(s, 16).ok()),
 	})
 }
 
@@ -548,6 +635,20 @@ mod tests {
 		assert_eq!(fx.store.release_due(now + LATER), ReleaseReport::default());
 		// The user may still let it go.
 		assert_eq!(fx.store.release(&fx.store.entries()[0]).unwrap().released.len(), 1);
+	}
+
+	#[test]
+	fn an_older_file_put_in_the_place_of_another_is_noticed() {
+		let fx = Fixture::new("swapped");
+		fx.hold();
+		let entry = fx.store.entries().remove(0);
+		assert!(!entry.changed());
+		let file = entry.present()[0].1.join("deep").join("a.bin");
+		fs::write(&file, "mine").unwrap();
+		let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+		fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+		assert_eq!(fx.store.release_due(current_unix_secs() + 8 * 86_400), ReleaseReport::default());
+		assert!(fx.store.entries()[0].kept && file.exists());
 	}
 
 	#[test]

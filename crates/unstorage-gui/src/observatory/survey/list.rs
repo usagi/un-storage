@@ -560,10 +560,12 @@ impl State {
 			if self.may_check(d, n) && !caps.can_empty_recycle_bin {
 				let label = if caps.is_staged || caps.is_partial {
 					Msg::ListTakeOutBtn
+				} else if self.has_parts_to_tidy(d, n) {
+					Msg::ListPutPartsBtn
 				} else {
 					Msg::ListPutInBtn
 				};
-				let r = place(166.);
+				let r = place(190.);
 				draw_button(self, c, r, Action::ToggleCheck(n), i18n::msg(label), false, p);
 			}
 			if let Some((action, label)) = self.list_step(d, n) {

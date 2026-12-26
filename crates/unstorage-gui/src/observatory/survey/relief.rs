@@ -126,7 +126,7 @@ impl State {
 		let (x, tw) = (box_r.x + 22., modal_w - 44.);
 		let title = i18n::fmt(Msg::ReliefConfirmFmt, &[("n", &plan.nodes.len().to_string())]);
 		text(c, x, box_r.y + 16., tw, 15., p.ink, title, 0.);
-		let size_of = |n: Id| d.t.allocated_bytes[n.0 as usize];
+		let size_of = |n: Id| d.removable(n);
 		let mut y = box_r.y + 48.;
 		for &n in &plan.nodes[first..last] {
 			let path = fit_path_middle(c, &d.path(n), 12., tw - 110.);
@@ -187,7 +187,7 @@ impl State {
 			let candidate = StagedCandidate {
 				node,
 				action: PlannedAction::MoveToTrash,
-				reclaimable_bytes: d.t.allocated_bytes[node.0 as usize],
+				reclaimable_bytes: d.removable(node),
 				reason: Self::describe_node_reason(d, node),
 				proposed_by_mcp: false,
 			};

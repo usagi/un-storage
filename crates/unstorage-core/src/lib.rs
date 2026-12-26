@@ -11,13 +11,16 @@ pub mod discovery;
 pub mod ecosystem;
 pub mod export;
 pub mod forecast;
+pub mod place;
 pub mod plan;
 pub mod relief;
 pub mod snapshot;
 pub mod temp;
 
-pub use basket::{CleanupBasket, PlannedAction, RecoveryBreakdown, StagedCandidate, check_external_proposal, proposable_nodes};
-pub use cargo_output::{CargoOutput, CargoProfile, analyze_cargo_output};
+pub use basket::{
+	CleanupBasket, PlannedAction, RecoveryBreakdown, StagedCandidate, check_external_proposal, check_whole, proposable_nodes,
+};
+pub use cargo_output::{CargoOutput, CargoProfile, analyze_cargo_output, foreign_in_build};
 pub use diff::{DiffEntry, DiffKind, DiffOptions, SnapshotDiff, diff_trees};
 pub use discovery::{
 	DiscoveryInsight, DiscoveryOptions, InsightKind, KeptProfileReason, RustTargetTrimPlan, TrustTier, analyze_rust_target_trim,
@@ -28,10 +31,11 @@ pub use ecosystem::{
 };
 pub use export::{ExportFilter, export_jsonl, export_markdown_report, export_streaming_csv, format_bytes};
 pub use forecast::{FreeSpace, Horizon, forecast};
+pub use place::is_fixed_place;
 pub use plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath};
 pub use relief::{ReliefPlan, ReliefStep, is_low_on_space, plan_relief};
 pub use snapshot::{SnapshotError, load_unsnap, load_unsnap_from_file, save_unsnap, save_unsnap_to_file};
-pub use temp::{TEMP_IDLE_SECS, idle_temp_parts, is_temp_shelf, removable_bytes, temp_depth};
+pub use temp::{TEMP_IDLE_SECS, idle_temp_parts, is_repository_mark, is_temp_shelf, removable_bytes, temp_depth, temp_inside};
 
 /// Folder holding items in seven-day custody. Classified as protected wherever it appears.
 pub const CUSTODY_DIR_NAME: &str = "UNStorage-Custody";
@@ -779,7 +783,9 @@ impl ArenaTree {
 		let mut out = if self.root_path.is_empty() {
 			self.node_name(chain[0]).to_owned()
 		} else {
-			self.root_path.trim_end_matches(['/', '\\']).to_owned()
+			let trimmed = self.root_path.trim_end_matches(['/', '\\']);
+			// The root of a file system is nothing but its separator.
+			if trimmed.is_empty() { "/" } else { trimmed }.to_owned()
 		};
 		for &part in chain.iter().skip(1) {
 			if !out.is_empty() && !out.ends_with(['/', '\\']) {

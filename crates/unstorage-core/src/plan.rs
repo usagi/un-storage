@@ -11,7 +11,7 @@
 
 use std::fmt::Write as _;
 
-use crate::{NodeId, PlannedAction, format_bytes};
+use crate::{NodeId, PlannedAction, format_bytes, temp_depth};
 
 /// Severity of a preflight finding on a staged cleanup candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,6 +84,13 @@ impl ValidatedPlanItem {
 	}
 }
 
+impl ValidatedPlanItem {
+	/// Only the app can tell what is in use among temporary files, so a script never touches them.
+	fn keeps_rules_of_its_own(&self) -> bool {
+		temp_depth(&self.source_path).is_some() && matches!(self.action, PlannedAction::MoveToTrash | PlannedAction::MoveToArchive { .. })
+	}
+}
+
 /// Complete preflight-checked execution plan derived from a [`crate::CleanupBasket`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedCleanupPlan {
@@ -138,6 +145,11 @@ impl ValidatedCleanupPlan {
 					format_bytes(item.projected_bytes),
 					reasons.join("; ")
 				);
+				continue;
+			}
+
+			if item.keeps_rules_of_its_own() {
+				let _ = writeln!(out, "# [IN THE APP ONLY] {}", item.source_path);
 				continue;
 			}
 
@@ -226,6 +238,11 @@ impl ValidatedCleanupPlan {
 					format_bytes(item.projected_bytes),
 					reasons.join("; ")
 				);
+				continue;
+			}
+
+			if item.keeps_rules_of_its_own() {
+				let _ = writeln!(out, "# [IN THE APP ONLY] {}", item.source_path);
 				continue;
 			}
 

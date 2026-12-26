@@ -1260,3 +1260,163 @@ fn temporary_files_in_use_can_be_seen_but_not_picked() {
 	s.cleaned_nodes.extend(idle_temp_parts(&d.t, tool).unwrap());
 	assert!(s.is_used_up(&d, tool) && !s.is_node_cleaned(live) && !s.is_used_up(&d, temp));
 }
+
+const GIB: u64 = 1 << 30;
+const SCANNED: i64 = 1_800_000_000;
+const LONG_AGO: i64 = SCANNED - 30 * 86_400;
+
+/// Adds `path` below the root, with folders as needed. A path that ends in `/` is a folder.
+fn put(t: &mut ArenaTree, path: &str, bytes: u64, at: i64) -> Id {
+	let mut node = Id(0);
+	let names: Vec<&str> = path.split('/').collect();
+	for (i, name) in names.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
+		let known = t.children_of(node).find(|&c| t.node_name(c) == *name);
+		let last = i + 1 == names.len();
+		let (size, flags) = if last { (bytes, Flags::default()) } else { (0, Flags::IS_DIR) };
+		node = known.unwrap_or_else(|| t.add_node(node, name, size, size, at, flags));
+	}
+	node
+}
+
+fn opened(root: &str, build: impl FnOnce(&mut ArenaTree)) -> (Arc<Data>, State) {
+	let mut t = ArenaTree::with_capacity(32);
+	t.root_path = root.into();
+	t.scanned_at_unix_secs = SCANNED;
+	t.add_node(Id::NONE, root, 0, 0, LONG_AGO, Flags::IS_DIR);
+	build(&mut t);
+	t.rollup_subtree_sizes();
+	t.refine_semantic_categories(SCANNED, ColdDataPolicy::default());
+	let d = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d.clone())));
+	(d, s)
+}
+
+#[test]
+fn homes_are_protected_wherever_the_scan_began() {
+	for (root, below) in [("C:/", "Users/someone/"), ("C:/Users", "someone/"), ("C:/Users/someone", "")] {
+		let (d, s) = opened(root, |t| {
+			for name in ["AppData", "Documents", "Desktop"] {
+				put(t, &format!("{below}{name}/inner/a.bin"), 9, LONG_AGO);
+			}
+		});
+		for name in ["AppData", "Documents", "Desktop"] {
+			let node = d.t.resolve_subpath(&format!("{below}{name}")).unwrap();
+			assert!(!s.may_check(&d, node), "{root} {name}");
+		}
+		assert!(s.may_check(&d, d.t.resolve_subpath(&format!("{below}Documents/inner")).unwrap()));
+	}
+}
+
+#[test]
+fn a_folder_of_other_things_gives_only_what_can_go() {
+	let (d, mut s) = opened("C:/", |t| {
+		put(t, "work/app/Cargo.toml", 4096, LONG_AGO);
+		put(t, "work/app/src/mine.psd", 5 * GIB, LONG_AGO);
+		put(t, "work/app/target/debug/.cargo-lock", 0, LONG_AGO);
+		put(t, "work/app/target/debug/deps/a.rlib", 3 * GIB, LONG_AGO);
+		put(t, "work/app/target/debug/my-save.dat", GIB, LONG_AGO);
+	});
+	let at = |p: &str| d.t.resolve_subpath(p).unwrap();
+	let deps = at("work/app/target/debug/deps");
+
+	// What somebody put next to Cargo's own files stays, also when the profile is picked.
+	let debug = at("work/app/target/debug");
+	assert!(s.has_parts_to_tidy(&d, debug));
+	s.stage_parts(&d, debug);
+	assert_eq!(s.basket.items().iter().map(|i| i.node).collect::<Vec<_>>(), [deps]);
+
+	// Taking the whole profile by force is refused before anything runs.
+	let mut whole = CleanupBasket::new();
+	let candidate = StagedCandidate {
+		node: debug,
+		action: PlannedAction::MoveToTrash,
+		reclaimable_bytes: 1,
+		reason: String::new(),
+		proposed_by_mcp: false,
+	};
+	whole.stage(&d.t, candidate).unwrap();
+	let plan = preflight_cleanup_basket(&d.t, &whole, PreflightOptions::default());
+	assert!(!plan.items[0].is_executable());
+
+	// The project itself holds the source, so only the build output goes.
+	s.basket = CleanupBasket::new();
+	s.refresh_basket_visuals();
+	let app = at("work/app");
+	assert!(s.has_parts_to_tidy(&d, app) && !s.has_parts_to_tidy(&d, at("work/app/src")));
+	let (added, _) = s.stage_remakes(&d, Some(app));
+	assert!(added <= 3 * GIB, "{added}");
+	assert!(
+		s.basket
+			.items()
+			.iter()
+			.all(|i| i.node != app && !d.t.is_ancestor(i.node, at("work/app/src"), true))
+	);
+	// All of it can still be chosen on purpose.
+	s.stage_whole(&d, app);
+	assert_eq!(s.basket.items().iter().map(|i| i.node).collect::<Vec<_>>(), [app]);
+}
+
+#[test]
+fn a_busy_folder_for_temporary_files_keeps_every_part() {
+	let (d, mut s) = opened("C:/Users/someone/AppData/Local", |t| {
+		put(t, "Temp/app/lock", 1, SCANNED - 60);
+		put(t, "Temp/app/data/old.bin", GIB, LONG_AGO);
+		put(t, "Temp/done/a.bin", GIB, LONG_AGO);
+	});
+	let at = |p: &str| d.t.resolve_subpath(p).unwrap();
+	for busy in ["Temp/app", "Temp/app/data", "Temp/app/data/old.bin"] {
+		assert!(!s.may_check(&d, at(busy)), "{busy}");
+		assert!(s.stage_single_for_delete(&d, at(busy)).is_err(), "{busy}");
+	}
+	s.stage_single_for_delete(&d, at("Temp")).unwrap();
+	let plan = preflight_cleanup_basket(&d.t, &s.basket, PreflightOptions::default());
+	assert_eq!(plan.items[0].projected_bytes, GIB);
+	let mut found = plan;
+	found.items[0].issues.clear();
+	for script in [found.render_powershell_script(false), found.render_posix_sh_script(false)] {
+		assert!(script.contains("[IN THE APP ONLY]"));
+		assert!(!script.contains("DeleteDirectory(") && !script.contains("gio trash --"), "{script}");
+	}
+}
+
+#[test]
+fn a_project_in_use_is_not_taken_in_bulk_when_only_a_full_build_would_bring_it_back() {
+	let (d, mut s) = opened("C:/", |t| {
+		put(t, "work/app/Cargo.toml", 4096, SCANNED);
+		put(t, "work/app/target/debug/.cargo-lock", 0, SCANNED);
+		put(t, "work/app/target/debug/deps/a.rlib", 3 * GIB, SCANNED);
+	});
+	let target = d.t.resolve_subpath("work/app/target").unwrap();
+	let deps = d.t.resolve_subpath("work/app/target/debug/deps").unwrap();
+	s.old_builds.insert(target, Some(OldBuilds::default()));
+	let plan = tidy::trim_plan(&d, target);
+	assert!(!s.scope_is_pending(&d, &plan) && s.scope_is_costly(&plan));
+	assert_eq!(s.stage_remakes(&d, None).0, 0);
+
+	// A part that moves to another drive is not swapped for a level of the same project.
+	let action = PlannedAction::MoveToArchive {
+		destination_root: "D:/archive".into(),
+	};
+	let candidate = StagedCandidate {
+		node: deps,
+		action: action.clone(),
+		reclaimable_bytes: 3 * GIB,
+		reason: String::new(),
+		proposed_by_mcp: false,
+	};
+	s.basket.stage(&d.t, candidate).unwrap();
+	s.refresh_basket_visuals();
+	s.pick_scope(target, 2);
+	assert_eq!(s.basket.items().iter().map(|i| &i.action).collect::<Vec<_>>(), [&action]);
+	assert_eq!(s.notice, i18n::msg(Msg::NoticeMovesElsewhere));
+}
+
+#[test]
+fn paths_below_the_root_of_a_file_system_stay_absolute() {
+	let mut t = ArenaTree::with_capacity(4);
+	t.root_path = "/".into();
+	let root = t.add_node(Id::NONE, "/", 0, 0, LONG_AGO, Flags::IS_DIR);
+	let file = put(&mut t, "srv/x", 1, LONG_AGO);
+	assert_eq!((t.node_path(root), t.node_path(file)), ("/".to_owned(), "/srv/x".to_owned()));
+}

@@ -12,7 +12,7 @@ use super::super::i18n::{self, Msg};
 use super::super::persistence::format_timestamp_compact;
 use super::draw::{Palette, disk_icon, draw_button, draw_checkbox, draw_glass_surface, draw_mint_cta, fit_path_middle, text};
 use super::*;
-use unstorage_core::PlannedAction;
+use unstorage_core::{PlannedAction, foreign_in_build};
 use unstorage_scan::{VolumeBackingKind, parse_wsl_virtual_target};
 use unuit_canvas::{PixelGrid, Prepared, mix_rgb};
 
@@ -1458,7 +1458,12 @@ impl State {
 		if caps.is_staged || caps.is_partial {
 			items.push((Action::ToggleCheck(cm.node), i18n::msg(Msg::CtxRemoveBasket), false));
 		} else if caps.can_stage_delete {
-			items.push((Action::ToggleCheck(cm.node), i18n::msg(Msg::CtxAddBasket), true));
+			let parts = self.has_parts_to_tidy(&d, cm.node);
+			let label = if parts { Msg::ListPutPartsBtn } else { Msg::CtxAddBasket };
+			items.push((Action::ToggleCheck(cm.node), i18n::msg(label), true));
+			if parts && foreign_in_build(&d.t, cm.node).is_empty() {
+				items.push((Action::StageWhole(cm.node), i18n::msg(Msg::CtxAddWhole), false));
+			}
 		}
 		if caps.can_stage_archive {
 			items.push((Action::StageArchive(cm.node), i18n::msg(Msg::CtxMoveDrive), false));
