@@ -201,7 +201,7 @@ messages! {
 
 	// Confirm VHDX Shrink Modal & Executing Progress Modal
 	VhdxModalTitleFmt => ("vhdx.modal_title", "Shrink WSL2 Virtual Disk (.vhdx) Now?   (Reclaim ~%{size})", "WSL2 仮想ディスク (.vhdx) を今すぐ圧縮して空きを回復しますか？ （見込み ＋%{size}）"),
-	VhdxModalDesc => ("vhdx.modal_desc", "Runs `fstrim /`, stops this WSL distribution, and shrinks the `.vhdx` file via Optimize-VHD / diskpart (administrator approval required). Save your work inside it first. While another distribution is running, nothing is stopped and shrinking has to wait.", "`fstrim /` のあと、この WSL 環境を止めて仮想ディスクを縮めます（管理者の許可が必要です）。中の作業は先に保存してください。ほかの WSL 環境が動いている間は、何も止めずにお知らせします。"),
+	VhdxModalDesc => ("vhdx.modal_desc", "Runs `fstrim /`, stops this WSL distribution, and shrinks the `.vhdx` file via Optimize-VHD / diskpart (administrator approval required). Save your work inside it first. It takes a minute or two, mostly waiting for WSL to let go of the disk. While another distribution is running, nothing is stopped and shrinking has to wait.", "`fstrim /` のあと、この WSL 環境を止めて仮想ディスクを縮めます（管理者の許可が必要です）。中の作業は先に保存してください。ほかの WSL 環境が動いている間は、何も止めずにお知らせします。WSL がディスクを手放すのを待つため、1〜2 分かかります。"),
 	VhdxModalExecFmt => ("vhdx.modal_exec", "Shrink VHDX (+%{size})", "今すぐVHDXを圧縮 (＋%{size})"),
 	ExecModalTitle => ("exec.modal_title", "Tidying up…", "バスケットの中身を整理しています…"),
 	ExecModalSub => ("exec.modal_sub", "Safely cleaning selected items & updating live drive free space. Please wait a moment.", "選択された項目を安全に整理し、ドライブの空き容量を回復しています。完了までそのままお待ちください。"),
