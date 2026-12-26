@@ -122,6 +122,7 @@ pub(super) struct ExecutionReportData {
 	pub freed_bytes: u64,
 	pub trash_bytes: u64,
 	pub held_bytes: u64,
+	pub archive_bytes: u64,
 	pub free_before: Option<u64>,
 	pub free_after: Option<u64>,
 	pub vhdx_before: Option<u64>,
@@ -502,6 +503,69 @@ impl Default for State {
 			cache_atmosphere: true,
 			atmo_cache: Vec::new(),
 			atmo_key: (0, 0, 0, 0),
+		}
+	}
+}
+
+/// What became of the items of one run, amounts first. Every amount is named, because only removed bytes are free space.
+struct RunAmounts {
+	freed: u64,
+	held: u64,
+	archived: u64,
+	/// Only items inside WSL2 go to a Trash, that of their distribution.
+	wsl_trash: u64,
+}
+
+impl RunAmounts {
+	fn parts(&self) -> Vec<String> {
+		[
+			(Msg::ReportFreedFmt, self.freed),
+			(Msg::ReportHeldFmt, self.held),
+			(Msg::ReportArchivedFmt, self.archived),
+			(Msg::ReportWslTrashFmt, self.wsl_trash),
+		]
+		.into_iter()
+		.filter(|(_, bytes)| *bytes > 0)
+		.map(|(msg, bytes)| i18n::fmt(msg, &[("size", &size(bytes))]))
+		.collect()
+	}
+
+	fn headline(&self, ok: usize, kept: usize) -> String {
+		let mut parts = self.parts();
+		if ok == 0 && parts.is_empty() {
+			return i18n::fmt(Msg::ReportFailedFmt, &[("fail", &kept.to_string())]);
+		}
+		let start = if ok > 0 {
+			i18n::fmt(Msg::ReportDoneFmt, &[("ok", &ok.to_string())])
+		} else {
+			i18n::msg(Msg::ReportPartlyDone).to_owned()
+		};
+		parts.insert(0, start);
+		if kept > 0 {
+			parts.push(i18n::fmt(Msg::ReportKeptFmt, &[("fail", &kept.to_string())]));
+		}
+		parts.join("  ·  ")
+	}
+}
+
+impl From<&ExecutionReportData> for RunAmounts {
+	fn from(r: &ExecutionReportData) -> Self {
+		Self {
+			freed: r.freed_bytes,
+			held: r.held_bytes,
+			archived: r.archive_bytes,
+			wsl_trash: r.trash_bytes,
+		}
+	}
+}
+
+impl From<&ExecutionLogEntry> for RunAmounts {
+	fn from(r: &ExecutionLogEntry) -> Self {
+		Self {
+			freed: r.freed_bytes,
+			held: r.held_bytes,
+			archived: r.archive_bytes,
+			wsl_trash: r.trash_bytes,
 		}
 	}
 }
@@ -1336,6 +1400,7 @@ impl State {
 					freed_bytes: freed_delta,
 					trash_bytes: 0,
 					held_bytes: 0,
+					archive_bytes: 0,
 					free_before,
 					free_after: new_volume_free,
 					vhdx_before: None,
@@ -1407,6 +1472,7 @@ impl State {
 					freed_bytes: reclaimed_bytes,
 					trash_bytes: 0,
 					held_bytes: 0,
+					archive_bytes: 0,
 					free_before,
 					free_after: new_volume_free,
 					vhdx_before: Some(before_bytes),
@@ -1515,6 +1581,7 @@ impl State {
 					freed_bytes: direct_freed_bytes,
 					trash_bytes,
 					held_bytes,
+					archive_bytes,
 					free_before,
 					free_after: new_volume_free,
 					vhdx_before,
@@ -1531,24 +1598,18 @@ impl State {
 					self.basket_offset = 0;
 					self.phase = AppPhase::ExecutionReport;
 				}
-				if ok == 0 && untouched > 0 && direct_freed_bytes + held_bytes + trash_bytes + archive_bytes == 0 {
-					let detail = first_err.unwrap_or_default();
-					self.notice = if detail.is_empty() {
-						i18n::fmt(Msg::ReportFailedFmt, &[("fail", &untouched.to_string())])
-					} else {
-						format!("{}: {detail}", i18n::fmt(Msg::ReportFailedFmt, &[("fail", &untouched.to_string())]))
-					};
-				} else {
-					self.notice = i18n::fmt(
-						Msg::NoticeExecDoneFmt,
-						&[
-							("ok", &ok.to_string()),
-							("freed", &size(direct_freed_bytes)),
-							("held", &size(held_bytes.saturating_add(trash_bytes))),
-							("arch", &size(archive_bytes)),
-							("untouched", &untouched.to_string()),
-						],
-					);
+				let amounts = RunAmounts {
+					freed: direct_freed_bytes,
+					held: held_bytes,
+					archived: archive_bytes,
+					wsl_trash: trash_bytes,
+				};
+				self.notice = amounts.headline(ok, untouched);
+				if ok == 0
+					&& amounts.parts().is_empty()
+					&& let Some(detail) = first_err
+				{
+					self.notice = format!("{}: {detail}", self.notice);
 				}
 			}
 			_ if cancelled => {
@@ -2999,7 +3060,7 @@ impl State {
 					unconfirmed_mcp_proposal_count: 0,
 				};
 				log.begin(&item.source_path);
-				let sum = execute_cleanup_plan_deferred_trim(&single_plan, mode);
+				let sum = execute_cleanup_plan_deferred_trim(&single_plan, &d.t, mode);
 				ok += sum.succeeded_count;
 				untouched += sum.failed_untouched_count + sum.skipped_blocked_count;
 				direct_freed_bytes = direct_freed_bytes.saturating_add(sum.direct_freed_bytes);
@@ -3015,6 +3076,7 @@ impl State {
 					ok = ok.saturating_sub(1);
 					untouched += 1;
 				}
+				let status = if left > 0 { "partial" } else { "ok" };
 				for outcome in sum.outcomes {
 					match outcome {
 						ItemOutcome::DeletedDirectly {
@@ -3024,7 +3086,7 @@ impl State {
 							kept_count,
 						} => {
 							log.push(&ExecutedItemLog {
-								status: "ok".to_owned(),
+								status: status.to_owned(),
 								action: "delete_direct".to_owned(),
 								path: source_path.to_string_lossy().into_owned(),
 								bytes: freed_bytes,
@@ -3039,7 +3101,7 @@ impl State {
 							kept_count,
 						} => {
 							log.push(&ExecutedItemLog {
-								status: "ok".to_owned(),
+								status: status.to_owned(),
 								action: "hold_custody".to_owned(),
 								path: source_path.to_string_lossy().into_owned(),
 								bytes,
@@ -3054,7 +3116,7 @@ impl State {
 							..
 						} => {
 							log.push(&ExecutedItemLog {
-								status: "ok".to_owned(),
+								status: status.to_owned(),
 								action: "move_to_trash".to_owned(),
 								path: source_path.to_string_lossy().into_owned(),
 								bytes,
@@ -3068,7 +3130,7 @@ impl State {
 							left_count,
 						} => {
 							log.push(&ExecutedItemLog {
-								status: "ok".to_owned(),
+								status: status.to_owned(),
 								action: "move_to_archive".to_owned(),
 								path: format!("{} -> {}", source_path.display(), destination_path.display()),
 								bytes,

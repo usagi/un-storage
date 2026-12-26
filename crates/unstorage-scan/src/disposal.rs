@@ -20,6 +20,7 @@ use crate::archive::device;
 use crate::crew::share_work;
 use crate::executor::is_symlink_or_reparse;
 use crate::old_builds::find_old_builds;
+use crate::scanned::Scanned;
 
 /// Why an entry was left in place.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,8 +88,25 @@ impl Seen {
 		self.0.insert(Self::digest(path, meta));
 	}
 
-	fn covers(&self, path: &Path, meta: &fs::Metadata) -> bool {
+	pub(crate) fn covers(&self, path: &Path, meta: &fs::Metadata) -> bool {
 		self.0.contains(&Self::digest(path, meta))
+	}
+
+	/// Notes everything at `path` as it is now. `None` when a part cannot be read.
+	#[cfg(any(test, not(windows)))]
+	pub(crate) fn look(path: &Path) -> Option<Self> {
+		let mut seen = Self::default();
+		let mut open = vec![path.to_path_buf()];
+		while let Some(path) = open.pop() {
+			let meta = fs::symlink_metadata(&path).ok()?;
+			seen.note(&path, &meta);
+			if meta.is_dir() && !is_symlink_or_reparse(&meta) {
+				for entry in fs::read_dir(&path).ok()? {
+					open.push(entry.ok()?.path());
+				}
+			}
+		}
+		Some(seen)
 	}
 
 	pub(crate) fn covers_all_of(&self, other: &Self) -> bool {
@@ -127,6 +145,16 @@ impl Disposal {
 	}
 }
 
+/// What an entry has to meet so that it may go.
+#[derive(Debug, Clone, Copy)]
+struct Rule<'a> {
+	/// Nothing may be as new as this.
+	cutoff_unix_secs: i64,
+	allow_repositories: bool,
+	/// Nothing may differ from this. `None` only for looks at the surroundings, after which nothing is removed.
+	scanned: Option<&'a Scanned>,
+}
+
 /// Which part of an item goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Part {
@@ -135,13 +163,13 @@ pub(crate) enum Part {
 	OldBuilds,
 }
 
-fn plan_old_builds(target: &Path, scanned_at_unix_secs: i64) -> Result<Disposal, String> {
+fn plan_old_builds(target: &Path, rule: Rule) -> Result<Disposal, String> {
 	let mut plan = Disposal {
 		build_locks: hold_locks_around(target).map_err(|r| r.to_string())?,
 		..Disposal::default()
 	};
 	for folder in find_old_builds(target)? {
-		if let Err(reason) = take_inside(&folder, scanned_at_unix_secs, &mut plan) {
+		if let Err(reason) = take_inside(&folder, rule, &mut plan) {
 			plan.kept.push(reason);
 		}
 	}
@@ -157,7 +185,8 @@ fn plan_old_builds(target: &Path, scanned_at_unix_secs: i64) -> Result<Disposal,
 pub(crate) const NO_SCAN_TIME: &str = "走査した時刻が分からないため、何も動かしていません。もう一度走査してください";
 
 /// Inspects `target` and returns what may be removed. Shared cache containers are judged child by child and stay themselves.
-pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<Disposal, String> {
+pub(crate) fn plan_disposal(target: &Path, scanned: &Scanned, part: Part) -> Result<Disposal, String> {
+	let scanned_at_unix_secs = scanned.at_unix_secs;
 	if scanned_at_unix_secs <= 0 {
 		return Err(NO_SCAN_TIME.to_owned());
 	}
@@ -173,8 +202,13 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 	// Counted back from the scan, so that waiting never adds anything to what the user has seen.
 	let idle_since = scanned_at_unix_secs.min(current_unix_secs()).saturating_sub(TEMP_IDLE_SECS);
 	let cutoff = if in_temp.is_some() { idle_since } else { scanned_at_unix_secs };
+	let rule = Rule {
+		cutoff_unix_secs: cutoff,
+		allow_repositories: false,
+		scanned: Some(scanned),
+	};
 	if part == Part::OldBuilds {
-		return plan_old_builds(target, cutoff);
+		return plan_old_builds(target, rule);
 	}
 	let mut plan = Disposal::default();
 	if let Some(temp) = temp_inside(&target.to_string_lossy()) {
@@ -182,18 +216,18 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 	}
 	if let Some(depth) = in_temp {
 		keep_whole_folders_together(target, depth, cutoff).map_err(|r| r.to_string())?;
-		take_idle(target, depth, cutoff, &mut plan);
+		take_idle(target, depth, rule, &mut plan);
 		return plan.or_reason();
 	}
 	if !(meta.is_dir() && is_shared_container(&name)) {
-		take(target, cutoff, &mut plan).map_err(|r| r.to_string())?;
+		take(target, rule, &mut plan).map_err(|r| r.to_string())?;
 		return Ok(plan);
 	}
 	let entries = fs::read_dir(target).map_err(|e| format!("cannot read `{}`: {e}", target.display()))?;
 	for entry in entries {
 		match entry {
 			Ok(entry) => {
-				if let Err(reason) = take(&entry.path(), cutoff, &mut plan) {
+				if let Err(reason) = take(&entry.path(), rule, &mut plan) {
 					plan.kept.push(reason);
 				}
 			}
@@ -204,17 +238,17 @@ pub(crate) fn plan_disposal(target: &Path, scanned_at_unix_secs: i64, part: Part
 }
 
 /// Adds `path` as one unit if nothing speaks against it.
-fn take(path: &Path, cutoff_unix_secs: i64, plan: &mut Disposal) -> Result<(), KeepReason> {
+fn take(path: &Path, rule: Rule, plan: &mut Disposal) -> Result<(), KeepReason> {
 	let around = hold_locks_around(path)?;
-	take_inside(path, cutoff_unix_secs, plan)?;
+	take_inside(path, rule, plan)?;
 	plan.build_locks.extend(around);
 	Ok(())
 }
 
 /// Like [`take`], for a place whose surroundings are held already.
-fn take_inside(path: &Path, cutoff_unix_secs: i64, plan: &mut Disposal) -> Result<(), KeepReason> {
+fn take_inside(path: &Path, rule: Rule, plan: &mut Disposal) -> Result<(), KeepReason> {
 	let mut taking = Taking::default();
-	let bytes = inspect_taking(path, cutoff_unix_secs, false, &mut taking)?;
+	let bytes = inspect_taking(path, rule, &mut taking)?;
 	plan.inner_locks.append(&mut taking.locks);
 	plan.seen.0.extend(taking.seen.0);
 	plan.bytes = plan.bytes.saturating_add(bytes);
@@ -223,11 +257,11 @@ fn take_inside(path: &Path, cutoff_unix_secs: i64, plan: &mut Disposal) -> Resul
 }
 
 /// Takes what lay untouched in a folder for temporary files. `depth` counts the levels below that folder, which stays.
-fn take_idle(path: &Path, depth: usize, cutoff_unix_secs: i64, plan: &mut Disposal) {
+fn take_idle(path: &Path, depth: usize, rule: Rule, plan: &mut Disposal) {
 	let reason = if depth == 0 {
 		KeepReason::Unreadable(path.to_path_buf())
 	} else {
-		match take(path, cutoff_unix_secs, plan) {
+		match take(path, rule, plan) {
 			Ok(()) => return,
 			Err(reason) => reason.while_in_temp(),
 		}
@@ -236,7 +270,7 @@ fn take_idle(path: &Path, depth: usize, cutoff_unix_secs: i64, plan: &mut Dispos
 	match named {
 		Some(named) if is_shelf(depth, &named) => {
 			for (name, _) in named {
-				take_idle(&path.join(name), depth + 1, cutoff_unix_secs, plan);
+				take_idle(&path.join(name), depth + 1, rule, plan);
 			}
 		}
 		_ => plan.kept.push(reason),
@@ -274,20 +308,25 @@ fn keep_whole_folders_together(target: &Path, depth: usize, cutoff_unix_secs: i6
 }
 
 /// Makes sure that `source` may leave for another drive as a whole. The returned locks keep builds waiting meanwhile.
-pub(crate) fn check_move(source: &Path, scanned_at_unix_secs: i64) -> Result<Vec<File>, String> {
-	if scanned_at_unix_secs <= 0 {
+pub(crate) fn check_move(source: &Path, scanned: &Scanned) -> Result<Vec<File>, String> {
+	if scanned.at_unix_secs <= 0 {
 		return Err(NO_SCAN_TIME.to_owned());
 	}
 	let path = source.to_string_lossy();
 	if temp_depth(&path).is_some() || temp_inside(&path).is_some() {
-		let plan = plan_disposal(source, scanned_at_unix_secs, Part::Whole)?;
+		let plan = plan_disposal(source, scanned, Part::Whole)?;
 		if plan.units != [source] {
 			return Err(KeepReason::RecentlyUsed(source.to_path_buf()).to_string());
 		}
 	}
 	let around = hold_locks_around(source).map_err(|r| r.to_string())?;
 	// Locks inside are given back at once: a locked file cannot be copied.
-	inspect_taking(source, scanned_at_unix_secs, true, &mut Taking::default()).map_err(|r| r.to_string())?;
+	let rule = Rule {
+		cutoff_unix_secs: scanned.at_unix_secs,
+		allow_repositories: true,
+		scanned: Some(scanned),
+	};
+	inspect_taking(source, rule, &mut Taking::default()).map_err(|r| r.to_string())?;
 	Ok(around)
 }
 
@@ -305,8 +344,15 @@ fn try_build_lock(lock: &Path) -> Result<Option<File>, KeepReason> {
 		Ok(()) => Ok(Some(file)),
 		Err(TryLockError::WouldBlock) => Err(KeepReason::BuildRunning(lock.parent().unwrap_or(lock).to_path_buf())),
 		// Drives without file locks cannot tell; Cargo builds there without them, too.
-		Err(TryLockError::Error(_)) => Ok(None),
+		Err(TryLockError::Error(e)) if knows_no_locks(&e) => Ok(None),
+		Err(TryLockError::Error(_)) => Err(KeepReason::Unreadable(lock.to_path_buf())),
 	}
+}
+
+fn knows_no_locks(e: &std::io::Error) -> bool {
+	// ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED, or ENOSYS and EOPNOTSUPP.
+	let codes = if cfg!(windows) { [1, 50] } else { [38, 95] };
+	e.kind() == ErrorKind::Unsupported || e.raw_os_error().is_some_and(|c| codes.contains(&c))
 }
 
 /// Refuses `target` while Cargo builds around it. Locks further in are taken by [`inspect_taking`] on its way.
@@ -323,13 +369,18 @@ fn hold_locks_around(target: &Path) -> Result<Vec<File>, KeepReason> {
 /// Returns the logical size of `path` when nothing under it is newer than `cutoff`, foreign to cleanup, or unreadable.
 pub(crate) fn inspect(path: &Path, cutoff_unix_secs: i64, allow_repositories: bool) -> Result<u64, KeepReason> {
 	let meta = fs::symlink_metadata(path).map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
-	inspect_on(path, &meta, device(&meta), cutoff_unix_secs, allow_repositories, None)
+	let rule = Rule {
+		cutoff_unix_secs,
+		allow_repositories,
+		scanned: None,
+	};
+	inspect_on(path, &meta, device(&meta), rule, None)
 }
 
 /// Like [`inspect`], but refuses folders in which Cargo is building, and notes everything it saw in `taking`.
-fn inspect_taking(path: &Path, cutoff_unix_secs: i64, allow_repositories: bool, taking: &mut Taking) -> Result<u64, KeepReason> {
+fn inspect_taking(path: &Path, rule: Rule, taking: &mut Taking) -> Result<u64, KeepReason> {
 	let meta = fs::symlink_metadata(path).map_err(|_| KeepReason::Unreadable(path.to_path_buf()))?;
-	inspect_on(path, &meta, device(&meta), cutoff_unix_secs, allow_repositories, Some(taking))
+	inspect_on(path, &meta, device(&meta), rule, Some(taking))
 }
 
 /// What the threads work on: a folder to list, or some entries of one.
@@ -358,17 +409,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 	m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn inspect_on(
-	path: &Path,
-	meta: &fs::Metadata,
-	home: Option<u64>,
-	cutoff_unix_secs: i64,
-	allow_repositories: bool,
-	taking: Option<&mut Taking>,
-) -> Result<u64, KeepReason> {
+fn inspect_on(path: &Path, meta: &fs::Metadata, home: Option<u64>, rule: Rule, taking: Option<&mut Taking>) -> Result<u64, KeepReason> {
 	let locks = taking.is_some().then(|| Mutex::new(Vec::new()));
 	let entries_seen = taking.is_some().then(|| Mutex::new(HashSet::from([Seen::digest(path, meta)])));
-	let check = |path: &Path, meta: &fs::Metadata| inspect_entry(path, meta, home, cutoff_unix_secs, allow_repositories, locks.as_ref());
+	let check = |path: &Path, meta: &fs::Metadata| inspect_entry(path, meta, home, rule, locks.as_ref());
 	let mut total = check(path, meta)?;
 	if meta.is_dir() {
 		let bytes = AtomicU64::new(0);
@@ -419,8 +463,7 @@ fn inspect_entry(
 	path: &Path,
 	meta: &fs::Metadata,
 	home: Option<u64>,
-	cutoff_unix_secs: i64,
-	allow_repositories: bool,
+	rule: Rule,
 	locks: Option<&Mutex<Vec<File>>>,
 ) -> Result<u64, KeepReason> {
 	if device(meta) != home {
@@ -429,7 +472,7 @@ fn inspect_entry(
 	if path.file_name().is_some_and(|n| n == CUSTODY_DIR_NAME) {
 		return Err(KeepReason::CustodyInside(path.to_path_buf()));
 	}
-	if !allow_repositories && path.file_name().is_some_and(|n| is_repository_mark(&n.to_string_lossy())) {
+	if !rule.allow_repositories && path.file_name().is_some_and(|n| is_repository_mark(&n.to_string_lossy())) {
 		return Err(KeepReason::RepositoryInside(path.to_path_buf()));
 	}
 	if let Some(locks) = locks
@@ -440,14 +483,18 @@ fn inspect_entry(
 		lock(locks).extend(taken);
 	}
 	// Dates are compared by the second, so the second of the scan itself counts as later.
-	if newest_unix_secs(meta) >= cutoff_unix_secs {
+	if newest_unix_secs(meta) >= rule.cutoff_unix_secs {
+		return Err(KeepReason::ChangedSinceScan(path.to_path_buf()));
+	}
+	if !meta.file_type().is_symlink() && is_symlink_or_reparse(meta) {
+		return Err(KeepReason::SpecialEntry(path.to_path_buf()));
+	}
+	// Something moved here keeps its old dates, so those alone do not tell it from what was there.
+	if rule.scanned.is_some_and(|s| !s.holds(path, meta)) {
 		return Err(KeepReason::ChangedSinceScan(path.to_path_buf()));
 	}
 	if meta.file_type().is_symlink() {
 		return Ok(0);
-	}
-	if is_symlink_or_reparse(meta) {
-		return Err(KeepReason::SpecialEntry(path.to_path_buf()));
 	}
 	Ok(if meta.is_dir() { 0 } else { meta.len() })
 }
@@ -455,13 +502,12 @@ fn inspect_entry(
 /// Permanently removes an inspected entry. Links are removed themselves and never followed. Other file systems stay,
 /// and so does everything that `seen` does not cover, because it came or changed after the inspection.
 /// Returns `(freed_bytes, entries_that_stayed)`.
-pub(crate) fn remove_unit(path: &Path, seen: Option<&Seen>) -> (u64, usize) {
-	let covered = |path: &Path, meta: &fs::Metadata| seen.is_none_or(|s| s.covers(path, meta));
+pub(crate) fn remove_unit(path: &Path, seen: &Seen) -> (u64, usize) {
 	let Ok(meta) = fs::symlink_metadata(path) else {
 		return (0, 1);
 	};
 	let home = device(&meta);
-	if !covered(path, &meta) {
+	if !seen.covers(path, &meta) {
 		return (0, 1);
 	}
 	if !is_real_folder(&meta, home) {
@@ -487,7 +533,7 @@ pub(crate) fn remove_unit(path: &Path, seen: Option<&Seen>) -> (u64, usize) {
 			Work::Entries(entries) => {
 				for inner in entries {
 					match fs::symlink_metadata(&inner) {
-						Ok(meta) if !covered(&inner, &meta) => stays(&inner),
+						Ok(meta) if !seen.covers(&inner, &meta) => stays(&inner),
 						Ok(meta) if is_real_folder(&meta, home) => {
 							lock(&folders).push(inner.clone());
 							more.push(Work::Folder(inner));
@@ -676,7 +722,9 @@ mod tests {
 		lock.lock().unwrap();
 		for item in [&caches, &debug, &fx.0.join("target")] {
 			assert!(
-				plan_disposal(item, later, Part::Whole).unwrap_err().contains("ビルド中"),
+				plan_disposal(item, &Scanned::on_disk(item, later), Part::Whole)
+					.unwrap_err()
+					.contains("ビルド中"),
 				"{}",
 				item.display()
 			);
@@ -684,13 +732,13 @@ mod tests {
 		lock.unlock().unwrap();
 
 		// A build started during the removal waits for it.
-		let plan = plan_disposal(&caches, later, Part::Whole).unwrap();
+		let plan = plan_disposal(&caches, &Scanned::on_disk(&caches, later), Part::Whole).unwrap();
 		assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
-		assert_eq!(remove_unit(&plan.units[0], Some(&plan.seen)), (5, 0));
+		assert_eq!(remove_unit(&plan.units[0], &plan.seen), (5, 0));
 		drop(plan);
 		lock.try_lock().unwrap();
 		lock.unlock().unwrap();
-		assert!(plan_disposal(&fx.0.join("target"), later, Part::Whole).is_ok());
+		assert!(plan_disposal(&fx.0.join("target"), &Scanned::on_disk(&fx.0.join("target"), later), Part::Whole).is_ok());
 	}
 
 	#[test]
@@ -700,12 +748,16 @@ mod tests {
 		fs::create_dir_all(item.join("tool").join(".git")).unwrap();
 		fs::write(item.join("tool").join("source.txt"), "mine").unwrap();
 		let now = current_unix_secs();
-		assert!(plan_disposal(&item, now + 5, Part::Whole).unwrap_err().contains(".git"));
+		assert!(
+			plan_disposal(&item, &Scanned::on_disk(&item, now + 5), Part::Whole)
+				.unwrap_err()
+				.contains(".git")
+		);
 		fs::remove_dir(item.join("tool").join(".git")).unwrap();
-		assert!(plan_disposal(&item, now - 3600, Part::Whole).is_err());
-		assert!(plan_disposal(&item, 0, Part::Whole).is_err());
+		assert!(plan_disposal(&item, &Scanned::on_disk(&item, now - 3600), Part::Whole).is_err());
+		assert!(plan_disposal(&item, &Scanned::on_disk(&item, 0), Part::Whole).is_err());
 		assert!(item.join("tool").join("source.txt").exists());
-		let plan = plan_disposal(&item, now + 5, Part::Whole).unwrap();
+		let plan = plan_disposal(&item, &Scanned::on_disk(&item, now + 5), Part::Whole).unwrap();
 		assert_eq!((plan.units.len(), plan.bytes), (1, 4));
 	}
 
@@ -715,7 +767,7 @@ mod tests {
 		let temp = fx.0.join("Temp");
 		fs::create_dir_all(temp.join("running-app")).unwrap();
 		fs::write(temp.join("running-app").join("state"), "live").unwrap();
-		assert!(plan_disposal(&temp, current_unix_secs() + 5, Part::Whole).is_err());
+		assert!(plan_disposal(&temp, &Scanned::on_disk(&temp, current_unix_secs() + 5), Part::Whole).is_err());
 		assert!(temp.join("running-app").join("state").exists());
 	}
 
@@ -738,7 +790,7 @@ mod tests {
 			&sessions.join("done"),
 			&sessions.join("done").join("work"),
 		] {
-			let refused = plan_disposal(picked, later, Part::Whole).unwrap_err();
+			let refused = plan_disposal(picked, &Scanned::on_disk(picked, later), Part::Whole).unwrap_err();
 			assert!(refused.contains("7日以内"), "{refused}");
 		}
 
@@ -748,7 +800,13 @@ mod tests {
 		file.set_modified(used).unwrap();
 		for (picked, depth) in [(&temp, 0), (&temp.join("tool"), 1), (&sessions, 2)] {
 			let mut plan = Disposal::default();
-			take_idle(picked, depth, later, &mut plan);
+			let scanned = Scanned::on_disk(picked, later);
+			let rule = Rule {
+				cutoff_unix_secs: later,
+				allow_repositories: false,
+				scanned: Some(&scanned),
+			};
+			take_idle(picked, depth, rule, &mut plan);
 			assert_eq!(plan.units, [sessions.join("done")]);
 			assert!(matches!(&plan.kept[..], [KeepReason::RecentlyUsed(_)]));
 		}
@@ -793,11 +851,19 @@ mod tests {
 		lock.lock().unwrap();
 		let later = current_unix_secs() + 5;
 		for picked in [&deep.join("a.bin"), &deep, &project] {
-			assert!(plan_disposal(picked, later, Part::Whole).unwrap_err().contains("ビルド中"));
-			assert!(check_move(picked, later).unwrap_err().contains("ビルド中"));
+			assert!(
+				plan_disposal(picked, &Scanned::on_disk(picked, later), Part::Whole)
+					.unwrap_err()
+					.contains("ビルド中")
+			);
+			assert!(
+				check_move(picked, &Scanned::on_disk(picked, later))
+					.unwrap_err()
+					.contains("ビルド中")
+			);
 		}
 		lock.unlock().unwrap();
-		assert!(plan_disposal(&project, later, Part::Whole).is_ok());
+		assert!(plan_disposal(&project, &Scanned::on_disk(&project, later), Part::Whole).is_ok());
 	}
 
 	#[cfg(windows)]
@@ -816,8 +882,8 @@ mod tests {
 			.output()
 			.unwrap();
 		assert!(made.status.success());
-		let plan = plan_disposal(&item, current_unix_secs() + 5, Part::Whole).unwrap();
-		assert_eq!(remove_unit(&plan.units[0], Some(&plan.seen)), (0, 0));
+		let plan = plan_disposal(&item, &Scanned::on_disk(&item, current_unix_secs() + 5), Part::Whole).unwrap();
+		assert_eq!(remove_unit(&plan.units[0], &plan.seen), (0, 0));
 		assert!(!item.exists());
 		assert_eq!(fs::read_to_string(precious.join("keep.txt")).unwrap(), "keep");
 	}
@@ -851,14 +917,18 @@ mod tests {
 			.unwrap()
 			.set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
 			.unwrap();
-		let plan = plan_disposal(&p.build(), later, Part::OldBuilds).unwrap();
+		let plan = plan_disposal(&p.build(), &Scanned::on_disk(&p.build(), later), Part::OldBuilds).unwrap();
 		assert_eq!(plan.units, [old]);
 		assert!(matches!(&plan.kept[..], [KeepReason::ChangedSinceScan(_)]));
 		drop(plan);
 
 		let lock = File::options().write(true).open(p.build().with_file_name(".cargo-lock")).unwrap();
 		lock.lock().unwrap();
-		assert!(plan_disposal(&p.build(), later, Part::OldBuilds).unwrap_err().contains("ビルド中"));
+		assert!(
+			plan_disposal(&p.build(), &Scanned::on_disk(&p.build(), later), Part::OldBuilds)
+				.unwrap_err()
+				.contains("ビルド中")
+		);
 	}
 
 	#[test]
@@ -868,13 +938,13 @@ mod tests {
 		p.add("app", 1, 9, &[]);
 		let profile = p.build().parent().unwrap().to_path_buf();
 		let lock = profile.join(".cargo-lock");
-		let plan = plan_disposal(&profile, current_unix_secs() + 5, Part::Whole).unwrap();
+		let plan = plan_disposal(&profile, &Scanned::on_disk(&profile, current_unix_secs() + 5), Part::Whole).unwrap();
 		assert!(matches!(
 			File::options().write(true).open(&lock).unwrap().try_lock(),
 			Err(TryLockError::WouldBlock)
 		));
 		// Holding the lock must not keep the folder itself from going.
-		assert_eq!(remove_unit(&plan.units[0], Some(&plan.seen)).1, 0);
+		assert_eq!(remove_unit(&plan.units[0], &plan.seen).1, 0);
 		assert!(!profile.exists());
 	}
 
@@ -906,15 +976,44 @@ mod tests {
 			use std::os::windows::fs::OpenOptionsExt;
 			let busy = item.join("a7").join("deep").join("er").join("3.o");
 			let open = File::options().read(true).share_mode(0).open(&busy).unwrap();
-			assert_eq!(remove_unit(&item, None), (all - 4, 1));
+			assert_eq!(remove_unit(&item, &Seen::look(&item).unwrap()), (all - 4, 1));
 			drop(open);
 			assert_eq!(fs::read(&busy).unwrap(), b"1234");
 			assert_eq!(fs::read_dir(&item).unwrap().count(), 1);
-			assert_eq!(remove_unit(&item, None), (4, 0));
+			assert_eq!(remove_unit(&item, &Seen::look(&item).unwrap()), (4, 0));
 		}
 		#[cfg(not(windows))]
-		assert_eq!(remove_unit(&item, None), (all, 0));
+		assert_eq!(remove_unit(&item, &Seen::look(&item).unwrap()), (all, 0));
 		assert!(!item.exists());
+	}
+
+	#[test]
+	fn something_else_in_the_place_of_what_was_scanned_stays() {
+		let fx = Fixture::new("replaced");
+		for (item, other) in [("a.bin", "old.bin"), ("cache", "old")] {
+			let (item, other) = (fx.0.join(item), fx.0.join(other));
+			if item.extension().is_some() {
+				fs::write(&item, "cache").unwrap();
+				fs::write(&other, "my own older file").unwrap();
+			} else {
+				fs::create_dir(&item).unwrap();
+				fs::write(item.join("x"), "cache").unwrap();
+				fs::create_dir(&other).unwrap();
+				fs::write(other.join("x"), "mine, and older").unwrap();
+			}
+			let scanned = Scanned::on_disk(&item, current_unix_secs() + 5);
+			assert!(plan_disposal(&item, &scanned, Part::Whole).is_ok());
+			fs::rename(&item, fx.0.join("away")).unwrap();
+			fs::rename(&other, &item).unwrap();
+			assert!(
+				plan_disposal(&item, &scanned, Part::Whole)
+					.unwrap_err()
+					.contains("走査の後に変わった")
+			);
+			assert!(check_move(&item, &scanned).is_err());
+			let away = fx.0.join("away");
+			let _ = fs::remove_file(&away).or_else(|_| fs::remove_dir_all(&away));
+		}
 	}
 
 	#[test]
@@ -927,7 +1026,7 @@ mod tests {
 			fs::write(item.join(name), "1234").unwrap();
 		}
 		let scanned = current_unix_secs() + 5;
-		let plan = plan_disposal(&item, scanned, Part::Whole).unwrap();
+		let plan = plan_disposal(&item, &Scanned::on_disk(&item, scanned), Part::Whole).unwrap();
 
 		let touched = File::options().write(true).open(item.join("a").join("1")).unwrap();
 		touched
@@ -942,7 +1041,7 @@ mod tests {
 		fs::write(fx.0.join("older"), "other").unwrap();
 		fs::rename(fx.0.join("older"), &swapped).unwrap();
 
-		assert_eq!(remove_unit(&item, Some(&plan.seen)), (8, 4));
+		assert_eq!(remove_unit(&item, &plan.seen), (8, 4));
 		assert_eq!(fs::read_to_string(&swapped).unwrap(), "other");
 		assert_eq!(fs::read_to_string(item.join("a").join("mine.txt")).unwrap(), "mine");
 		assert!(item.join("a").join("1").exists() && item.join("new").exists());

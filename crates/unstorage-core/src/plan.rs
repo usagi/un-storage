@@ -98,6 +98,22 @@ impl ValidatedPlanItem {
 	}
 }
 
+/// A script may run long after the scan, so it looks for later changes and for temporary files itself.
+const PS_GUARD: &str = r#"function Test-Unchanged([string]$path) {
+	$since = [DateTimeOffset]::FromUnixTimeSeconds($scanned).UtcDateTime
+	$all = @(Get-Item -LiteralPath $path -Force) + @(Get-ChildItem -LiteralPath $path -Recurse -Force)
+	$found = $all | Where-Object {
+		$_.LastWriteTimeUtc -ge $since -or $_.CreationTimeUtc -ge $since -or ($_.PSIsContainer -and $_.Name -in 'temp', 'tmp')
+	} | Select-Object -First 1
+	if ($found) { Write-Warning "Kept, because it changed after the scan or holds temporary files: $($found.FullName)" }
+	return -not $found
+}"#;
+
+const SH_GUARD: &str = r#"unchanged() {
+	FOUND="$(find "$1" \( -newermt "@$SCANNED" -o -newerct "@$SCANNED" -o -type d \( -iname temp -o -iname tmp \) \) -print -quit)" || return 1
+	[ -z "$FOUND" ] || { echo "Kept, because it changed after the scan or holds temporary files: $FOUND" >&2; return 1; }
+}"#;
+
 /// Complete preflight-checked execution plan derived from a [`crate::CleanupBasket`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedCleanupPlan {
@@ -150,6 +166,8 @@ impl ValidatedCleanupPlan {
 		);
 		let _ = writeln!(out, "$ErrorActionPreference = 'Stop'");
 		let _ = writeln!(out, "Add-Type -AssemblyName Microsoft.VisualBasic");
+		let _ = writeln!(out, "$scanned = {}", self.scanned_at_unix_secs);
+		let _ = writeln!(out, "{PS_GUARD}");
 		let _ = writeln!(out);
 
 		for item in &self.items {
@@ -185,12 +203,12 @@ impl ValidatedCleanupPlan {
 					} else if item.is_dir {
 						let _ = writeln!(
 							out,
-							"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory({escaped_src}, 'OnlyErrorDialogs', 'SendToRecycleBin')"
+							"if (Test-Unchanged {escaped_src}) {{ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory({escaped_src}, 'OnlyErrorDialogs', 'SendToRecycleBin') }}"
 						);
 					} else {
 						let _ = writeln!(
 							out,
-							"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile({escaped_src}, 'OnlyErrorDialogs', 'SendToRecycleBin')"
+							"if (Test-Unchanged {escaped_src}) {{ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile({escaped_src}, 'OnlyErrorDialogs', 'SendToRecycleBin') }}"
 						);
 					}
 				}
@@ -200,12 +218,13 @@ impl ValidatedCleanupPlan {
 					if dry_run_only {
 						let _ = writeln!(out, "Write-Host '[DRY-RUN ArchiveMove] ' {escaped_src} ' -> ' {escaped_dst}");
 					} else {
+						let _ = writeln!(out, "if (Test-Unchanged {escaped_src}) {{");
 						let _ = writeln!(out, "$dstParent = Split-Path -Parent {escaped_dst}");
 						let _ = writeln!(
 							out,
 							"if ($dstParent -and -not (Test-Path -LiteralPath $dstParent)) {{ New-Item -ItemType Directory -Path $dstParent -Force | Out-Null }}"
 						);
-						let _ = writeln!(out, "Move-Item -LiteralPath {escaped_src} -Destination {escaped_dst}");
+						let _ = writeln!(out, "Move-Item -LiteralPath {escaped_src} -Destination {escaped_dst} }}");
 					}
 				}
 				// Handled above.
@@ -235,6 +254,8 @@ impl ValidatedCleanupPlan {
 			format_bytes(self.scripted_trash_bytes()),
 		);
 		let _ = writeln!(out, "set -eu");
+		let _ = writeln!(out, "SCANNED={}", self.scanned_at_unix_secs);
+		let _ = writeln!(out, "{SH_GUARD}");
 		let _ = writeln!(out);
 
 		for item in &self.items {
@@ -268,7 +289,7 @@ impl ValidatedCleanupPlan {
 					if dry_run_only {
 						let _ = writeln!(out, "printf '[DRY-RUN Trash] %s\\n' {quoted_src}");
 					} else {
-						let _ = writeln!(out, "gio trash -- {quoted_src}");
+						let _ = writeln!(out, "if unchanged {quoted_src}; then gio trash -- {quoted_src}; fi");
 					}
 				}
 				PlannedAction::MoveToArchive { destination_root } => {
@@ -277,8 +298,10 @@ impl ValidatedCleanupPlan {
 					if dry_run_only {
 						let _ = writeln!(out, "printf '[DRY-RUN ArchiveMove] %s -> %s\\n' {quoted_src} {quoted_dst}");
 					} else {
-						let _ = writeln!(out, "mkdir -p -- \"$(dirname -- {quoted_dst})\"");
-						let _ = writeln!(out, "mv -n -- {quoted_src} {quoted_dst}");
+						let _ = writeln!(
+							out,
+							"if unchanged {quoted_src}; then mkdir -p -- \"$(dirname -- {quoted_dst})\"; mv -n -- {quoted_src} {quoted_dst}; fi"
+						);
 					}
 				}
 				// Handled above.
@@ -391,6 +414,10 @@ mod tests {
 		let ps1 = plan.render_powershell_script(false);
 		assert!(ps1.contains("SendToRecycleBin"));
 		assert!(!ps1.contains("Remove-Item"));
+		// Nothing goes without a look at the disk.
+		for line in ps1.lines().filter(|l| l.contains("SendToRecycleBin')")) {
+			assert!(line.starts_with("if (Test-Unchanged '"), "{line}");
+		}
 		assert!(ps1.contains("'R:/Archive/runs/R01'"));
 		assert!(
 			ps1.contains("Items in this script: 2 ") && ps1.contains("Recycle Bin: 100"),

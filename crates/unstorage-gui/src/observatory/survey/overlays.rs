@@ -381,33 +381,7 @@ impl State {
 			}
 			c.rect(banner, 8., banner_col, 1.5);
 
-			let headline = if rep.held_bytes + rep.trash_bytes > 0 {
-				i18n::fmt(
-					Msg::ReportTrashFmt,
-					&[
-						("ok", &rep.ok_count.to_string()),
-						("held", &size(rep.held_bytes.saturating_add(rep.trash_bytes))),
-						("freed", &size(rep.freed_bytes)),
-						("fail", &rep.failed_count.to_string()),
-					],
-				)
-			} else if rep.ok_count > 0 && rep.failed_count == 0 {
-				i18n::fmt(
-					Msg::ReportAllOkFmt,
-					&[("ok", &rep.ok_count.to_string()), ("freed", &size(rep.freed_bytes))],
-				)
-			} else if rep.ok_count > 0 || rep.freed_bytes > 0 {
-				i18n::fmt(
-					Msg::ReportPartialFmt,
-					&[
-						("ok", &rep.ok_count.to_string()),
-						("freed", &size(rep.freed_bytes)),
-						("fail", &rep.failed_count.to_string()),
-					],
-				)
-			} else {
-				i18n::fmt(Msg::ReportFailedFmt, &[("fail", &rep.failed_count.to_string())])
-			};
+			let headline = RunAmounts::from(&rep).headline(rep.ok_count, rep.failed_count);
 			text(c, banner.x + 14., banner.y + 6., banner.w - 420., 13., banner_col, headline, 0.);
 
 			let mut deltas = Vec::new();
@@ -1120,10 +1094,10 @@ impl State {
 				96.,
 				12.,
 				p.mint,
-				if entry.freed_bytes == 0 && entry.held_bytes > 0 {
-					i18n::fmt(Msg::HistHeldFmt, &[("size", &size(entry.held_bytes))])
-				} else {
-					format!("+{}", size(entry.freed_bytes))
+				match entry {
+					e if e.freed_bytes > 0 => format!("+{}", size(e.freed_bytes)),
+					e if e.held_bytes > 0 => i18n::fmt(Msg::HistHeldFmt, &[("size", &size(e.held_bytes))]),
+					e => format!("+{}", size(e.archive_bytes)),
 				},
 				1.,
 			);
@@ -1156,12 +1130,7 @@ impl State {
 			right_w - 8.,
 			12.5,
 			p.mint,
-			format!(
-				"+{}  (OK {}  /  Fail {})",
-				size(entry.freed_bytes),
-				entry.ok_count,
-				entry.failed_count
-			),
+			RunAmounts::from(entry).headline(entry.ok_count, entry.failed_count),
 			0.,
 		);
 		dy += 22.;

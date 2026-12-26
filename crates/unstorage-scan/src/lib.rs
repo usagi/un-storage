@@ -36,6 +36,7 @@ mod fast;
 #[cfg(any(windows, test))]
 mod mft;
 mod old_builds;
+mod scanned;
 pub mod steam;
 pub mod vhdx;
 mod vhdx_log;
@@ -51,6 +52,7 @@ pub use executor::{
 };
 pub use ext4::{Ext4Error, Ext4SuperblockInfo};
 pub use old_builds::find_old_builds;
+pub use scanned::Scanned;
 pub use steam::{SteamGameAdvice, SteamPlayState, discover_steam_games, parse_appmanifest_acf};
 pub use vhdx::{VhdxError, VhdxGeometry, VhdxImage};
 pub use volumes::{

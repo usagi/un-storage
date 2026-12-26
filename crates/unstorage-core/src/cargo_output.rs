@@ -131,7 +131,12 @@ pub fn foreign_in_build(tree: &ArenaTree, node: NodeId) -> Vec<NodeId> {
 		) || tree
 			.children_of(at)
 			.any(|c| tree.node_name(c) == ".rustc_info.json" && !is_dir(tree, c));
-		if is_marked || is_profile(tree, at) || holds_profiles(tree, at) {
+		// A `target` with nothing but the output for another platform in it.
+		let is_target = || {
+			parts(&tree.node_path(at)).last().is_some_and(|name| name.ends_with("target"))
+				&& tree.children_of(at).any(|c| is_dir(tree, c) && holds_profiles(tree, c))
+		};
+		if is_marked || is_profile(tree, at) || holds_profiles(tree, at) || is_target() {
 			root = Some(at);
 		}
 		if is_marked {
@@ -160,7 +165,9 @@ fn visit_container(tree: &ArenaTree, dir: NodeId, prefix: &str, depth: u8, out: 
 		let label = format!("{prefix}{name}");
 		if !is_dir(tree, child) {
 			if is_cargo_marker(name) {
-				out.owned.push(child);
+				if !is_empty(tree, child) {
+					out.owned.push(child);
+				}
 			} else {
 				out.foreign.push(child);
 			}
@@ -202,11 +209,16 @@ fn inspect_profile(tree: &ArenaTree, dir: NodeId, label: String) -> CargoProfile
 
 /// What Cargo put into a folder of artifacts, and what something else did. `folders` names those that Cargo makes there.
 fn split_artifacts(tree: &ArenaTree, dir: NodeId, folders: &[&str]) -> (Vec<NodeId>, Vec<NodeId>) {
-	// Cargo writes `<artifact>.d` next to every uplifted artifact, so a file without one was put there by something else.
-	let artifact_stems: HashSet<String> = tree
-		.children_of(dir)
-		.filter(|&c| !is_dir(tree, c))
-		.filter_map(|c| tree.node_name(c).strip_suffix(".d").map(normalized))
+	// Cargo writes `<artifact>.d` next to every uplifted artifact, so a file without one was put there by something else,
+	// and so was a `.d` file on its own.
+	let files = || tree.children_of(dir).filter(|&c| !is_dir(tree, c)).map(|c| tree.node_name(c));
+	let made: HashSet<String> = files()
+		.filter(|name| name.strip_suffix(".d").is_none())
+		.filter_map(|name| artifact_stem(name).map(normalized))
+		.collect();
+	let artifact_stems: HashSet<String> = files()
+		.filter_map(|name| name.strip_suffix(".d").map(normalized))
+		.filter(|stem| made.contains(stem))
 		.collect();
 	let mut owned = Vec::new();
 	let mut foreign = Vec::new();
@@ -224,13 +236,18 @@ fn split_artifacts(tree: &ArenaTree, dir: NodeId, folders: &[&str]) -> (Vec<Node
 		} else {
 			is_cargo_marker(name) || artifact_stem(name).is_some_and(|stem| artifact_stems.contains(&normalized(stem)))
 		};
-		if is_owned {
-			owned.push(child);
-		} else {
+		if !is_owned {
 			foreign.push(child);
+		} else if !is_empty(tree, child) {
+			owned.push(child);
 		}
 	}
 	(owned, foreign)
+}
+
+/// Taking an empty lock frees nothing, and without it nobody could tell a build directory with other files left in it.
+fn is_empty(tree: &ArenaTree, node: NodeId) -> bool {
+	tree.logical_bytes[node.0 as usize] == 0
 }
 
 fn is_dir(tree: &ArenaTree, node: NodeId) -> bool {
@@ -242,9 +259,16 @@ fn is_unreadable_or_link(tree: &ArenaTree, node: NodeId) -> bool {
 	flags.contains(NodeFlags::ACCESS_DENIED) || flags.contains(NodeFlags::IS_SYMLINK_OR_JUNCTION)
 }
 
+/// Whether `node` is a folder without a single file. An empty file still is one that somebody put there.
 fn holds_nothing(tree: &ArenaTree, node: NodeId) -> bool {
-	let idx = node.0 as usize;
-	tree.allocated_bytes[idx] == 0 && tree.logical_bytes[idx] == 0
+	let mut open = vec![node];
+	while let Some(n) = open.pop() {
+		if !is_dir(tree, n) || is_unreadable_or_link(tree, n) || tree.logical_bytes[n.0 as usize] > 0 {
+			return false;
+		}
+		open.extend(tree.children_of(n));
+	}
+	true
 }
 
 fn is_profile(tree: &ArenaTree, dir: NodeId) -> bool {
@@ -290,9 +314,9 @@ fn placed_in_docs(tree: &ArenaTree, node: NodeId, foreign: &mut Vec<NodeId>) {
 			if name != "static.files" {
 				open.extend(tree.children_of(n));
 			}
-		} else if !holds_nothing(tree, n) {
+		} else {
 			let ending = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-			if !matches!(ending, "html" | "js" | "css" | "json" | "woff2" | "svg") {
+			if name != ".lock" && !matches!(ending, "html" | "js" | "css" | "json" | "woff2" | "svg") {
 				foreign.push(n);
 			}
 		}
@@ -500,6 +524,9 @@ mod tests {
 			file(&mut t, debug, f);
 		}
 		let saved = file(&mut t, debug, "my_app.backup.pdb");
+		let lone = file(&mut t, debug, "notes.d");
+		let empty = t.add_node(debug, "remember-me", 0, 0, OLD, NodeFlags::default());
+		dir(&mut t, debug, "no-files-here");
 		let examples = dir(&mut t, debug, "examples");
 		for f in ["demo.d", "demo.exe"] {
 			file(&mut t, examples, f);
@@ -516,7 +543,7 @@ mod tests {
 		let paper = file(&mut t, krate, "paper.pdf");
 		finish(&mut t);
 
-		let mine = [saved, saved_example, own_folder, paper];
+		let mine = [saved, lone, empty, saved_example, own_folder, paper];
 		let mut foreign = foreign_in_build(&t, target);
 		foreign.sort_unstable_by_key(|n| n.0);
 		assert_eq!(foreign, mine);
@@ -562,7 +589,6 @@ mod tests {
 		t.root_path = "C:/work/app/target".into();
 		t.scanned_at_unix_secs = NOW;
 		let target = t.add_node(NodeId::NONE, "target", 0, 0, OLD, NodeFlags::IS_DIR);
-		file(&mut t, target, ".rustc_info.json");
 		let triple = dir(&mut t, target, "x86_64-pc-windows-msvc");
 		profile(&mut t, triple, "debug");
 		let mine = file(&mut t, target, "mine.txt");

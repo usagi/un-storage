@@ -679,6 +679,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 		freed_bytes: 500_000_000,
 		trash_bytes: 0,
 		held_bytes: 0,
+		archive_bytes: 0,
 		free_before: Some(250_000_000_000),
 		free_after: Some(250_500_000_000),
 		vhdx_before: Some(10_000_000_000),
@@ -693,7 +694,9 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 		let item = held_dir.join("work").join(name).join("target");
 		std::fs::create_dir_all(&item).unwrap();
 		std::fs::write(item.join("a.rlib"), vec![0; 4096]).unwrap();
-		store.hold(&item, i64::MAX).unwrap();
+		let mut tree = unstorage_scan::scan_directory_portable(&item).unwrap();
+		tree.scanned_at_unix_secs = i64::MAX;
+		store.hold(&item, &unstorage_scan::Scanned::of(&tree, Id(0))).unwrap();
 	}
 	s.custody = store.entries();
 	assert_eq!(s.custody.len(), 2);
@@ -1015,6 +1018,7 @@ fn a_run_that_was_cut_off_shows_up_in_the_history() {
 	let mut cut = RunLog::start_in(&dir, 200);
 	cut.begin("C:/workspace/b");
 	cut.push(&item("ok", "hold_custody", "C:/workspace/b", 5));
+	cut.push(&item("partial", "move_to_archive", "C:/workspace/d", 3));
 	cut.begin("C:/workspace/c");
 	drop(cut);
 
@@ -1024,9 +1028,10 @@ fn a_run_that_was_cut_off_shows_up_in_the_history() {
 	assert_eq!(logs.len(), 1);
 	assert_eq!(
 		(logs[0].timestamp_unix, logs[0].ok_count, logs[0].failed_count, logs[0].held_bytes),
-		(200, 1, 1, 5)
+		(200, 1, 2, 5)
 	);
-	assert_eq!(logs[0].sample_paths, ["C:/workspace/c", "C:/workspace/b"]);
+	assert_eq!(logs[0].archive_bytes, 3);
+	assert_eq!(logs[0].sample_paths, ["C:/workspace/c", "C:/workspace/b", "C:/workspace/d"]);
 	assert_eq!(logs[0].first_error.as_deref(), Some("cut off"));
 	assert!(logs[0].detail_log_path.as_ref().is_some_and(|p| p.ends_with("run-200.jsonl")));
 	let _ = std::fs::remove_dir_all(&dir);
@@ -1419,4 +1424,24 @@ fn paths_below_the_root_of_a_file_system_stay_absolute() {
 	let root = t.add_node(Id::NONE, "/", 0, 0, LONG_AGO, Flags::IS_DIR);
 	let file = put(&mut t, "srv/x", 1, LONG_AGO);
 	assert_eq!((t.node_path(root), t.node_path(file)), ("/".to_owned(), "/srv/x".to_owned()));
+}
+
+#[test]
+fn a_report_names_every_amount_and_calls_nothing_done_that_is_not() {
+	let run = |freed, held, archived, wsl_trash| RunAmounts {
+		freed,
+		held,
+		archived,
+		wsl_trash,
+	};
+	let moved = run(0, 0, 5 << 30, 0).headline(1, 0);
+	assert!(moved.contains(&size(5 << 30)) && !moved.contains(&size(0)), "{moved}");
+	let partly = run(0, 0, 5 << 30, 0).headline(0, 1);
+	assert!(
+		partly.contains(i18n::msg(Msg::ReportPartlyDone)) && partly.contains(&size(5 << 30)),
+		"{partly}"
+	);
+	let nothing = run(0, 0, 0, 0).headline(0, 2);
+	assert_eq!(nothing, i18n::fmt(Msg::ReportFailedFmt, &[("fail", "2")]));
+	assert_eq!(run(0, 1 << 30, 0, 2 << 30).parts().len(), 2);
 }

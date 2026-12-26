@@ -42,6 +42,8 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 
 A folder that holds nothing but folders is judged one by one, down to three levels below `Temp`. A folder with files in it stays whole if anything in it was used lately, and no part of it can be picked.
 
+The same goes for `/tmp` inside WSL2. If anything in one of the folders directly in `/tmp` was used in the last seven days, that folder and every part of it are refused before the cleanup starts.
+
 </details>
 
 <details>
@@ -79,7 +81,7 @@ Files you put in `target/` yourself stay whatever you choose. The exceptions are
 
 - `deps`, `build`, `incremental`, and `.fingerprint` are Cargo's workplaces. Anything you put in there goes with them.
 - `doc` is where documentation is written. Anything in `static.files`, and any file of a web page (`html`, `js`, `css`, `json`, `woff2`, `svg`), goes even if you put it there.
-- A file named like something that was built, with only another extension (`app.pdb` next to `app.exe`), counts as made by Cargo.
+- A file named like something that was built, with only another extension (`app.pdb` or `app.d` next to `app.exe`), counts as made by Cargo.
 
 </details>
 
@@ -147,10 +149,10 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 
 - Cleaned items are not deleted. They move into a `UNStorage-Custody` folder on the same drive, without being copied, so even large items take little time and nothing inside changes. On the drive that holds `%LOCALAPPDATA%` (usually `C:`) this is `%LOCALAPPDATA%\UNStorage\UNStorage-Custody`; on other drives it is a folder with your user name inside `UNStorage-Custody` at the drive root.
 - **Restore** puts an item back. If something newer has the same name, nothing is replaced and the item stays in custody.
-- **Free Now** deletes an item permanently after a confirmation.
+- **Free Now** deletes an item permanently after a confirmation. If something in it cannot be read, nothing is deleted and the reason is shown.
 - Free space does not grow while items are held. Items older than 7 days are deleted permanently the next time U.N. Storage opens, and the release is recorded in **History**.
 - Anything that arrives or changes while an item is being deleted stays, too.
-- Items that changed while they were held, items that cannot be shown to be unchanged (such as those held by 0.5.0 or earlier), and items that could not go back are not deleted after 7 days. They are marked **Kept**, and you decide whether to restore them or free the space.
+- Items that changed while they were being put into custody or held, items that cannot be shown to be unchanged (such as those held by 0.5.0 or earlier), and items that could not go back are not deleted after 7 days. They are marked **Kept**, and you decide whether to restore them or free the space.
 - Items inside WSL2 go to that distribution's own Trash.
 - `unstorage custody` lists held items; `unstorage custody restore <id>` moves one back.
 

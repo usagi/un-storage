@@ -14,3 +14,7 @@ workspace = true
 [dependencies]
 serde_json.workspace = true
 unstorage-core.workspace = true
+
+# The number that tells a file from another of the same name, size, and date.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"

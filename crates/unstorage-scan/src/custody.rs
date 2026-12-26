@@ -13,6 +13,7 @@ use unstorage_core::CUSTODY_DIR_NAME;
 
 use crate::disposal::{Part, Seen, current_unix_secs, inspect, plan_disposal, remove_unit};
 use crate::executor::{is_symlink_or_reparse, refuse_protected_path};
+use crate::scanned::Scanned;
 
 pub const CUSTODY_DAYS: i64 = 7;
 const RECORD_FILE: &str = "custody.json";
@@ -71,6 +72,34 @@ impl CustodyEntry {
 	fn unchanged(&self) -> Option<Seen> {
 		let seal = self.seal?;
 		self.look().filter(|(hash, _)| *hash == seal).map(|(_, seen)| seen)
+	}
+
+	/// Whether everything held is what `seen` noted at the original places.
+	fn is_as_checked(&self, seen: &Seen) -> bool {
+		self.present().iter().all(|(i, stored, _)| {
+			let mut open = vec![stored.clone()];
+			while let Some(path) = open.pop() {
+				let (Ok(meta), Ok(below)) = (fs::symlink_metadata(&path), path.strip_prefix(stored)) else {
+					return false;
+				};
+				let origin = &self.units[*i];
+				let origin = if below.as_os_str().is_empty() {
+					origin.clone()
+				} else {
+					origin.join(below)
+				};
+				if !seen.covers(&origin, &meta) {
+					return false;
+				}
+				if meta.is_dir() && !is_symlink_or_reparse(&meta) {
+					let Ok(inside) = fs::read_dir(&path).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) else {
+						return false;
+					};
+					open.extend(inside.iter().map(fs::DirEntry::path));
+				}
+			}
+			true
+		})
 	}
 
 	/// Names, sizes, and dates of everything held. `None` when a part cannot be read.
@@ -191,13 +220,13 @@ impl CustodyStore {
 	/// # Errors
 	/// Returns a reason while leaving everything in place when the path is protected, anything inside changed after the
 	/// scan, or the volume offers no place to hold it.
-	pub fn hold(&self, target: &Path, scanned_at_unix_secs: i64) -> Result<HoldReport, String> {
-		self.hold_part(target, scanned_at_unix_secs, Part::Whole)
+	pub fn hold(&self, target: &Path, scanned: &Scanned) -> Result<HoldReport, String> {
+		self.hold_part(target, scanned, Part::Whole)
 	}
 
-	pub(crate) fn hold_part(&self, target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<HoldReport, String> {
+	pub(crate) fn hold_part(&self, target: &Path, scanned: &Scanned, part: Part) -> Result<HoldReport, String> {
 		refuse_protected_path(target)?;
-		let mut plan = plan_disposal(target, scanned_at_unix_secs, part)?;
+		let mut plan = plan_disposal(target, scanned, part)?;
 		let root = self.root_for(target)?;
 		if root.starts_with(target) {
 			return Err(format!("`{}` には預かり場所が入っているため、動かしていません", target.display()));
@@ -250,6 +279,8 @@ impl CustodyStore {
 				.map(|(_, stored, _)| inspect(stored, i64::MAX, true).unwrap_or(0))
 				.sum();
 		}
+		// Something may have come between the check and the move. Then time alone never deletes this item.
+		entry.kept = !entry.is_as_checked(&plan.seen);
 		entry.seal = entry.digest();
 		// The first record already names every origin. Should this fail, the item stays until the user decides.
 		let _ = write_record(&entry);
@@ -322,13 +353,16 @@ impl CustodyStore {
 	/// Permanently deletes an entry. Parts in use stay in custody together with their record.
 	///
 	/// # Errors
-	/// Returns a reason when the entry does not belong to this store.
+	/// Returns a reason when the entry does not belong to this store, or when it cannot be read completely.
 	pub fn release(&self, entry: &CustodyEntry) -> Result<ReleaseReport, String> {
-		self.release_seen(entry, entry.look().map(|(_, seen)| seen).as_ref())
+		let (_, seen) = entry
+			.look()
+			.ok_or_else(|| format!("`{}` の中に読めない物があるため、消していません", entry.original.display()))?;
+		self.release_seen(entry, &seen)
 	}
 
-	/// With `seen`, only that goes; anything that came since then stays.
-	fn release_seen(&self, entry: &CustodyEntry, seen: Option<&Seen>) -> Result<ReleaseReport, String> {
+	/// Only what was `seen` goes; anything that came since then stays.
+	fn release_seen(&self, entry: &CustodyEntry, seen: &Seen) -> Result<ReleaseReport, String> {
 		self.ensure_owned(entry)?;
 		let mut report = ReleaseReport::default();
 		for (i, stored, _) in entry.present() {
@@ -344,7 +378,7 @@ impl CustodyStore {
 			let mut rest = entry.clone();
 			// Parts in use are tried again next time. Something that came or changed meanwhile waits for the user.
 			let now = rest.look();
-			rest.kept |= seen.is_none_or(|seen| now.as_ref().is_none_or(|(_, now)| !seen.covers_all_of(now)));
+			rest.kept |= now.as_ref().is_none_or(|(_, now)| !seen.covers_all_of(now));
 			rest.seal = now.map(|(hash, _)| hash);
 			let _ = write_record(&rest);
 		}
@@ -360,7 +394,7 @@ impl CustodyStore {
 				entry.keep();
 				continue;
 			};
-			if let Ok(one) = self.release_seen(&entry, Some(&seen)) {
+			if let Ok(one) = self.release_seen(&entry, &seen) {
 				total.freed_bytes = total.freed_bytes.saturating_add(one.freed_bytes);
 				total.in_use_count += one.in_use_count;
 				total.released.extend(one.released);
@@ -575,7 +609,10 @@ mod tests {
 		}
 
 		fn hold(&self) -> CustodyEntry {
-			self.store.hold(&self.cache(), i64::MAX).unwrap().entry
+			self.store
+				.hold(&self.cache(), &Scanned::on_disk(&self.cache(), i64::MAX))
+				.unwrap()
+				.entry
 		}
 	}
 
@@ -654,10 +691,21 @@ mod tests {
 		let late = entry.present()[0].1.join("deep").join("late.txt");
 		fs::write(&late, "mine").unwrap();
 		assert!(!seen.covers_all_of(&entry.look().unwrap().1));
-		let report = fx.store.release_seen(&entry, Some(&seen)).unwrap();
+		let report = fx.store.release_seen(&entry, &seen).unwrap();
 		assert!(report.in_use_count > 0 && report.released.is_empty());
 		assert_eq!(fs::read_to_string(&late).unwrap(), "mine");
 		assert!(fx.store.entries()[0].kept);
+	}
+
+	#[test]
+	fn what_came_between_the_check_and_the_move_never_goes_by_time() {
+		let fx = Fixture::new("between");
+		let cache = fx.cache();
+		let plan = plan_disposal(&cache, &Scanned::on_disk(&cache, i64::MAX), Part::Whole).unwrap();
+		let entry = fx.hold();
+		assert!(!entry.kept && entry.is_as_checked(&plan.seen));
+		fs::write(entry.present()[0].1.join("late.txt"), "mine").unwrap();
+		assert!(!entry.is_as_checked(&plan.seen));
 	}
 
 	#[test]
@@ -692,7 +740,7 @@ mod tests {
 	#[test]
 	fn changed_item_is_not_held() {
 		let fx = Fixture::new("changed");
-		assert!(fx.store.hold(&fx.cache(), 1_000_000).is_err());
+		assert!(fx.store.hold(&fx.cache(), &Scanned::on_disk(&fx.cache(), 1_000_000)).is_err());
 		assert!(fx.cache().join("deep").join("a.bin").exists());
 		assert_eq!(fx.store.entries(), []);
 	}
@@ -725,12 +773,12 @@ mod tests {
 		let item = drive.join("unstorage-test").join("cache");
 		fs::create_dir_all(&item).unwrap();
 		fs::write(item.join("a.bin"), "123").unwrap();
-		let entry = fx.store.hold(&item, i64::MAX).unwrap().entry;
+		let entry = fx.store.hold(&item, &Scanned::on_disk(&item, i64::MAX)).unwrap().entry;
 		assert!(!item.exists() && entry.folder().starts_with(drive.join(CUSTODY_DIR_NAME)));
 		assert_eq!(fx.store.entries(), vec![entry.clone()]);
 		fx.store.restore(&entry).unwrap();
 		assert_eq!(fs::read_to_string(item.join("a.bin")).unwrap(), "123");
-		let again = fx.store.hold(&item, i64::MAX).unwrap().entry;
+		let again = fx.store.hold(&item, &Scanned::on_disk(&item, i64::MAX)).unwrap().entry;
 		assert_eq!(fx.store.release(&again).unwrap().freed_bytes, 3);
 		assert_eq!(fx.store.entries(), []);
 		fs::remove_dir(drive.join("unstorage-test")).unwrap();
@@ -743,7 +791,7 @@ mod tests {
 		let fx = Fixture::new("locked");
 		let file = fx.cache().join("deep").join("a.bin");
 		let held_open = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
-		assert!(fx.store.hold(&fx.cache(), i64::MAX).is_err());
+		assert!(fx.store.hold(&fx.cache(), &Scanned::on_disk(&fx.cache(), i64::MAX)).is_err());
 		assert!(file.exists() && fx.store.entries().is_empty());
 		drop(held_open);
 		assert_eq!(fx.hold().bytes, 5);
@@ -756,7 +804,9 @@ mod tests {
 		let used = p.add("app", 1, 0, &[]);
 		let old = [p.add("app", 2, 9, &[]), p.add("lib", 3, 9, &[])];
 		let store = CustodyStore::at(p.0.join("home"));
-		let held = store.hold_part(&p.build(), current_unix_secs() + 5, Part::OldBuilds).unwrap();
+		let held = store
+			.hold_part(&p.build(), &Scanned::on_disk(&p.build(), current_unix_secs() + 5), Part::OldBuilds)
+			.unwrap();
 		assert_eq!(held.entry.units.len(), 2);
 		assert!(used.exists() && old.iter().all(|o| !o.exists()));
 		store.restore(&held.entry).unwrap();

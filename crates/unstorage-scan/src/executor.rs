@@ -15,13 +15,14 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use unstorage_core::{
-	ArenaTree, CUSTODY_DIR_NAME, CleanupBasket, NodeFlags, PlannedAction, foreign_in_build, format_bytes,
+	ArenaTree, CUSTODY_DIR_NAME, CleanupBasket, NodeFlags, PlannedAction, TEMP_IDLE_SECS, foreign_in_build, format_bytes, is_temp_name,
 	plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath},
 };
 
 use crate::archive::copy_and_verify;
 use crate::custody::CustodyStore;
 use crate::disposal::{Part, check_move, plan_disposal, remove_unit};
+use crate::scanned::Scanned;
 use crate::volumes::{query_volume_identity, query_volume_space};
 
 /// Controls live disk preflight validation strictness.
@@ -206,6 +207,14 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 					kind: PlanIssueKind::ProtectedSubtree,
 					message: msg,
 				});
+			} else if wsl_temp_around(&guest_path).is_some()
+				&& tree.mtime_unix_secs[cand.node.0 as usize] >= tree.scanned_at_unix_secs - TEMP_IDLE_SECS
+			{
+				issues.push(PlanIssue {
+					severity: PlanIssueSeverity::Blocker,
+					kind: PlanIssueKind::ProtectedSubtree,
+					message: "7日以内に使われた一時ファイルが中にあるため残します。".to_owned(),
+				});
 			} else if let Err(msg) = resolve_wsl_distro_for_vhdx(&vhdx_host_path) {
 				issues.push(PlanIssue {
 					severity: PlanIssueSeverity::Blocker,
@@ -252,7 +261,7 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 						});
 					}
 					let disk_mtime = extract_mtime_secs(&meta);
-					if !options.allow_modified_since_scan && tree.scanned_at_unix_secs > 0 && disk_mtime > tree.scanned_at_unix_secs {
+					if !options.allow_modified_since_scan && tree.scanned_at_unix_secs > 0 && disk_mtime >= tree.scanned_at_unix_secs {
 						issues.push(PlanIssue {
 							severity: PlanIssueSeverity::Blocker,
 							kind: PlanIssueKind::ModifiedSinceSnapshot {
@@ -352,21 +361,23 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 }
 
 /// Executes (or dry-runs) a [`ValidatedCleanupPlan`] without ever falling back to permanent deletion.
+///
+/// `tree` is the scan the plan was made from. Whatever is not as it was then stays.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn execute_cleanup_plan(plan: &ValidatedCleanupPlan, mode: ExecutionMode) -> ExecutionSummary {
-	execute_cleanup_plan_inner(plan, mode, true)
+pub fn execute_cleanup_plan(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mode: ExecutionMode) -> ExecutionSummary {
+	execute_cleanup_plan_inner(plan, tree, mode, true)
 }
 
 /// Executes a [`ValidatedCleanupPlan`] without running post-batch `fstrim /` on WSL2 distros.
 /// Call [`trim_wsl_distro`] once per unique touched distro after all items in a batch finish.
 #[must_use]
-pub fn execute_cleanup_plan_deferred_trim(plan: &ValidatedCleanupPlan, mode: ExecutionMode) -> ExecutionSummary {
-	execute_cleanup_plan_inner(plan, mode, false)
+pub fn execute_cleanup_plan_deferred_trim(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mode: ExecutionMode) -> ExecutionSummary {
+	execute_cleanup_plan_inner(plan, tree, mode, false)
 }
 
 #[allow(clippy::too_many_lines)]
-fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, auto_trim_wsl: bool) -> ExecutionSummary {
+fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mode: ExecutionMode, auto_trim_wsl: bool) -> ExecutionSummary {
 	let mut succeeded_count = 0_usize;
 	let mut skipped_blocked_count = 0_usize;
 	let mut failed_untouched_count = 0_usize;
@@ -444,14 +455,16 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 						let clean_rel = guest_path.trim_start_matches('/').replace('/', std::path::MAIN_SEPARATOR_STR);
 						let unc_src = PathBuf::from(format!(r"\\wsl.localhost\{distro}\{clean_rel}"));
 						let dst_path = Path::new(destination_root).join("WSL2").join(&distro).join(&clean_rel);
-						check_wsl_guest_path(&distro, &guest_path, plan.scanned_at_unix_secs)?;
-						let left_count = move_wsl_unc_to_archive(&unc_src, &dst_path, &guest_path)?;
+						let builds_wait = hold_wsl_guest_path(&distro, &guest_path, plan.scanned_at_unix_secs)?;
+						let (left_count, left_bytes) = move_wsl_unc_to_archive(&unc_src, &dst_path, &guest_path)?;
+						drop(builds_wait);
+						let bytes = item.projected_bytes.saturating_sub(left_bytes);
 						succeeded_count += 1;
-						archive_moved_bytes = archive_moved_bytes.saturating_add(item.projected_bytes);
+						archive_moved_bytes = archive_moved_bytes.saturating_add(bytes);
 						outcomes.push(ItemOutcome::MovedToArchive {
 							source_path: src_path.clone(),
 							destination_path: dst_path,
-							bytes: item.projected_bytes,
+							bytes,
 							left_count,
 						});
 					}
@@ -476,6 +489,15 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 			continue;
 		}
 
+		let scanned = Scanned::of(tree, item.node);
+		if !scanned.is_of(&src_path) {
+			failed_untouched_count += 1;
+			outcomes.push(ItemOutcome::FailedUntouched {
+				source_path: src_path,
+				error: crate::disposal::NO_SCAN_TIME.to_owned(),
+			});
+			continue;
+		}
 		let part = if matches!(item.action, PlannedAction::RemoveOldBuilds) {
 			Part::OldBuilds
 		} else {
@@ -483,7 +505,7 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 		};
 		match &item.action {
 			PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds if mode == ExecutionMode::ExecuteDirectDelete => {
-				match delete_part(&src_path, plan.scanned_at_unix_secs, part) {
+				match delete_part(&src_path, &scanned, part) {
 					Ok(done) => {
 						succeeded_count += 1;
 						// A compressed file or one of several names of a file frees less than its length.
@@ -508,7 +530,7 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 			PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds if mode == ExecutionMode::HoldInCustody => {
 				let held = CustodyStore::for_user()
 					.ok_or_else(|| "預かり場所を決められないため、動かしていません".to_owned())
-					.and_then(|store| store.hold_part(&src_path, plan.scanned_at_unix_secs, part));
+					.and_then(|store| store.hold_part(&src_path, &scanned, part));
 				match held {
 					Ok(done) => {
 						succeeded_count += 1;
@@ -529,7 +551,7 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 					}
 				}
 			}
-			PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds => match trash_part(&src_path, plan.scanned_at_unix_secs, part) {
+			PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds => match trash_part(&src_path, &scanned, part) {
 				Ok(done) => {
 					succeeded_count += 1;
 					trash_moved_bytes = trash_moved_bytes.saturating_add(done.bytes);
@@ -551,16 +573,17 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, mode: ExecutionMode, 
 			PlannedAction::MoveToArchive { destination_root } => {
 				let dst_path = Path::new(destination_root).join(&item.relative_path);
 				let moved = refuse_protected_path(&src_path)
-					.and_then(|()| check_move(&src_path, plan.scanned_at_unix_secs))
+					.and_then(|()| check_move(&src_path, &scanned))
 					.and_then(|_building_waits| move_path_to_archive(&src_path, &dst_path));
 				match moved {
-					Ok(left_count) => {
+					Ok((left_count, left_bytes)) => {
+						let bytes = item.projected_bytes.saturating_sub(left_bytes);
 						succeeded_count += 1;
-						archive_moved_bytes = archive_moved_bytes.saturating_add(item.projected_bytes);
+						archive_moved_bytes = archive_moved_bytes.saturating_add(bytes);
 						outcomes.push(ItemOutcome::MovedToArchive {
 							source_path: src_path,
 							destination_path: dst_path,
-							bytes: item.projected_bytes,
+							bytes,
 							left_count,
 						});
 					}
@@ -749,7 +772,10 @@ pub fn empty_system_recycle_bin(drive_or_root: &Path) -> Result<u64, String> {
 			let dir = home_trash.join(sub);
 			if dir.is_dir() {
 				for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-					let _ = remove_unit(&entry.path(), None);
+					// What cannot be read completely stays.
+					if let Some(seen) = crate::disposal::Seen::look(&entry.path()) {
+						let _ = remove_unit(&entry.path(), &seen);
+					}
 				}
 			}
 		}
@@ -828,6 +854,17 @@ pub fn validate_wsl_guest_delete_path(guest_path: &str) -> Result<(), String> {
 		return Err(format!("refusing cleanup on WSL user home root `{guest_path}`"));
 	}
 	Ok(())
+}
+
+/// The folder inside WSL2 that has to be idle for seven days before `guest_path` may go. `None` when nothing around it
+/// is meant for temporary files. A folder in `/tmp` stays in one piece, whichever part of it was picked.
+fn wsl_temp_around(guest_path: &str) -> Option<String> {
+	let segs: Vec<&str> = guest_path.split('/').filter(|s| !s.is_empty()).collect();
+	match segs[..] {
+		["tmp", first, ..] => Some(format!("/tmp/{first}")),
+		[.., last] if is_temp_name(last) => Some(guest_path.to_owned()),
+		_ => None,
+	}
 }
 
 /// `(disk image, DistributionName)` of every WSL2 distribution registered right now.
@@ -975,58 +1012,60 @@ fn match_wsl_distro(mappings: &[(String, String)], vhdx: &str) -> Result<Option<
 	}
 }
 
-/// Deletes what is on a list made before the last look at the dates, so anything that comes later stays. Prints how many
-/// entries there were, how many are left, and how many bytes those hold.
+/// Prologue of every change inside a distribution. Reads the date nothing may be newer than, `allow|refuse`
+/// repositories, the reason to give, the folder that has to be unchanged, and the target from stdin. Then it runs its
+/// first argument while it holds every build lock in and around the target, so a build started meanwhile waits.
 #[cfg(any(windows, test))]
-const WSL_DELETE: &str = r#"LIST="$(mktemp -p /dev/shm 2>/dev/null || mktemp)"
-trap 'rm -f -- "$LIST" "$LIST.d"' EXIT
-find "$TARGET" -xdev ! -type d -print0 > "$LIST"
-find "$TARGET" -xdev -depth -type d -print0 > "$LIST.d"
-CHANGED="$(find "$TARGET" \( -newermt "@$CUTOFF" -o -newerct "@$CUTOFF" \) -print -quit)"
-if [ -n "$CHANGED" ]; then
-	echo "走査の後に変わったため残しました: $CHANGED" >&2
-	exit 4
-fi
-ALL="$(cat "$LIST" "$LIST.d" | tr -dc '\000' | wc -c)"
-xargs -0 -r rm -f -- < "$LIST" 2>/dev/null || true
-xargs -0 -r rmdir -- < "$LIST.d" 2>/dev/null || true
-if [ -e "$TARGET" ]; then
-	echo "$ALL $(find "$TARGET" -print0 | tr -dc '\000' | wc -c) $(du -s -B1 -- "$TARGET" | cut -f1)"
-else
-	echo "$ALL 0 0"
-fi"#;
-
-/// Shell prologue shared by every guest mutation. Reads `cutoff`, `allow|refuse` repositories, and the path from stdin and
-/// stops before touching anything when the target is a link, changed after `cutoff`, or contains a repository.
-#[cfg(any(windows, test))]
-const WSL_GUARD: &str = r#"IFS= read -r CUTOFF
+const WSL_GUARD: &str = r#"export LC_ALL=C
+IFS= read -r CUTOFF
 IFS= read -r REPOS
-TARGET="$(cat)"
+IFS= read -r WHY
+IFS= read -r AROUND
+IFS= read -r TARGET
+export CUTOFF REPOS WHY AROUND TARGET
 if [ -z "$TARGET" ] || [ ! -e "$TARGET" ] || [ -L "$TARGET" ]; then
 	echo "missing or symbolic link: $TARGET" >&2
 	exit 3
 fi
-CHANGED="$(find "$TARGET" \( -newermt "@$CUTOFF" -o -newerct "@$CUTOFF" \) -print -quit)"
-if [ -n "$CHANGED" ]; then
-	echo "走査の後に変わったため残しました: $CHANGED" >&2
-	exit 4
-fi
-# A lock that cannot be tried, for want of `flock` or of permission, may be held as well.
-BUSY="$(
+LOCKS="$(
 	UP="$TARGET"
 	while [ "$UP" != / ]; do
 		UP="$(dirname -- "$UP")"
 		for LOCK in "$UP"/.cargo-lock "$UP"/.cargo-build-lock "$UP"/.cargo-artifact-lock; do
-			[ ! -f "$LOCK" ] || flock -n "$LOCK" true 2>/dev/null || echo "$LOCK"
+			[ ! -f "$LOCK" ] || echo "$LOCK"
 		done
 	done
-	find "$TARGET" -type f \( -name .cargo-lock -o -name .cargo-build-lock -o -name .cargo-artifact-lock \) -exec sh -c \
-		'for f; do flock -n "$f" true 2>/dev/null || echo "$f"; done' sh {} +
+	find "$TARGET" -type f \( -name .cargo-lock -o -name .cargo-build-lock -o -name .cargo-artifact-lock \) -print
 )"
-if [ -n "$BUSY" ]; then
-	echo "ビルド中か、確かめられないため残しました: $BUSY" >&2
+busy() {
+	echo "ビルド中か、確かめられないため残しました" >&2
 	exit 6
-fi
+}
+set -- sh -e -c "$1"
+while IFS= read -r LOCK; do
+	[ -n "$LOCK" ] || continue
+	[ -f "$LOCK" ] || busy
+	set -- flock -n -E 9 "$LOCK" "$@"
+done <<LIST
+$LOCKS
+LIST
+CODE=0
+"$@" || CODE=$?
+case "$CODE" in
+	9 | 6[4-9] | 7[0-8] | 126 | 127) busy ;;
+	*) exit "$CODE" ;;
+esac"#;
+
+/// Refuses a target that changed or holds a repository. Runs under the locks, right before the change itself.
+#[cfg(any(windows, test))]
+const WSL_CHECK: &str = r#"unchanged() {
+	CHANGED="$(find "$AROUND" \( -newermt "@$CUTOFF" -o -newerct "@$CUTOFF" \) -print -quit)"
+	if [ -n "$CHANGED" ]; then
+		echo "$WHY: $CHANGED" >&2
+		exit 4
+	fi
+}
+unchanged
 if [ "$REPOS" != allow ]; then
 	REPO="$(find "$TARGET" \( -name .git -o -name .hg -o -name .svn \) -print -quit)"
 	if [ -n "$REPO" ]; then
@@ -1036,35 +1075,82 @@ if [ "$REPOS" != allow ]; then
 fi
 "#;
 
+/// Notes every entry before the last look at the dates and compares each with that note right before it goes. Whatever
+/// comes, changes, or is swapped later stays. Prints how many entries went, how many are there now, and their bytes.
+#[cfg(any(windows, test))]
+const WSL_DELETE: &str = r#"W="$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d)"
+export W
+trap 'rm -rf -- "$W"' EXIT
+# A file with several names changes its status date whenever one of them goes, so that date counts for the others only.
+ONE='%i,%s,%T@,%C@ %p\0'
+MANY='%i,%s,%T@ %p\0'
+find "$TARGET" -xdev ! -type d -links 1 -printf "$ONE" > "$W/one"
+find "$TARGET" -xdev ! -type d -links +1 -printf "$MANY" > "$W/many"
+find "$TARGET" -xdev -depth -type d -print0 > "$W/folders"
+unchanged
+cat > "$W/batch" <<'BATCH'
+FORMAT="$1"
+shift
+printf '%s\0' "$@" | sort -z > "$W/was"
+printf '%s\0' "$@" | sed -z 's/^[^ ]* //' | xargs -0 sh -c 'find "$@" -maxdepth 0 -printf "$0"' "$FORMAT" 2>/dev/null |
+	sort -z | comm -z -12 "$W/was" - | sed -z 's/^[^ ]* //' | xargs -0 -r rm -f -- 2>/dev/null
+BATCH
+xargs -0 -r -n 256 sh "$W/batch" "$ONE" < "$W/one" || true
+xargs -0 -r -n 256 sh "$W/batch" "$MANY" < "$W/many" || true
+xargs -0 -r rmdir -- < "$W/folders" 2>/dev/null || true
+GONE="$({ sed -z 's/^[^ ]* //' "$W/one" "$W/many"; cat "$W/folders"; } |
+	xargs -0 -r sh -c 'for F; do [ -e "$F" ] || [ -L "$F" ] || printf .; done' sh | wc -c)"
+if [ -e "$TARGET" ]; then
+	echo "$GONE $(find "$TARGET" -xdev -printf . | wc -c) $(du -s -x -B1 -- "$TARGET" | cut -f1)"
+else
+	echo "$GONE 0 0"
+fi"#;
+
+/// Starts `action` inside `distro` behind [`WSL_GUARD`]. Its stdin stays open.
 #[cfg(windows)]
-fn run_guarded_wsl_script(
+fn start_guarded_wsl_script(
 	distro: &str,
 	guest_path: &str,
-	cutoff_unix_secs: i64,
+	scanned_at_unix_secs: i64,
 	allow_repositories: bool,
 	action: &str,
-) -> Result<String, String> {
+) -> Result<std::process::Child, String> {
 	use std::os::windows::process::CommandExt;
 	use std::process::{Command, Stdio};
 	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 	validate_wsl_guest_delete_path(guest_path)?;
-	if cutoff_unix_secs <= 0 {
+	if scanned_at_unix_secs <= 0 {
 		return Err(crate::disposal::NO_SCAN_TIME.to_owned());
 	}
-	let script = format!("{WSL_GUARD}{action}");
+	let (cutoff, why, around) = wsl_temp_around(guest_path).map_or_else(
+		|| (scanned_at_unix_secs, "走査の後に変わったため残しました", guest_path.to_owned()),
+		|around| (scanned_at_unix_secs - TEMP_IDLE_SECS, "7日以内に使われたため残しました", around),
+	);
 	let mut child = Command::new("wsl.exe")
-		.args(["-d", distro, "--exec", "/bin/sh", "-e", "-c", &script])
+		.args(["-d", distro, "--exec", "/bin/sh", "-e", "-c", WSL_GUARD, "sh"])
+		.arg(format!("{WSL_CHECK}{action}"))
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped())
 		.creation_flags(CREATE_NO_WINDOW)
 		.spawn()
 		.map_err(|e| format!("failed to launch wsl.exe: {e}"))?;
-	if let Some(mut sin) = child.stdin.take() {
-		let repos = if allow_repositories { "allow" } else { "refuse" };
-		write!(sin, "{cutoff_unix_secs}\n{repos}\n{guest_path}").map_err(|e| format!("failed to write path to wsl.exe stdin: {e}"))?;
+	let repos = if allow_repositories { "allow" } else { "refuse" };
+	let told = child
+		.stdin
+		.as_mut()
+		.map(|sin| write!(sin, "{cutoff}\n{repos}\n{why}\n{around}\n{guest_path}\n"));
+	if let Some(Err(e)) = told {
+		let _ = child.wait();
+		return Err(format!("failed to write path to wsl.exe stdin: {e}"));
 	}
+	Ok(child)
+}
+
+#[cfg(windows)]
+fn finish_wsl_script(child: std::process::Child, distro: &str, guest_path: &str) -> Result<String, String> {
+	// Closes stdin first.
 	let out = child.wait_with_output().map_err(|e| format!("failed waiting for wsl.exe: {e}"))?;
 	if !out.status.success() {
 		let err = String::from_utf8_lossy(&out.stderr);
@@ -1074,25 +1160,26 @@ fn run_guarded_wsl_script(
 }
 
 /// Returns how many entries stayed and how many bytes they hold.
-fn delete_wsl_guest_path_guarded(distro: &str, guest_path: &str, cutoff_unix_secs: i64) -> Result<(usize, u64), String> {
+fn delete_wsl_guest_path_guarded(distro: &str, guest_path: &str, scanned_at_unix_secs: i64) -> Result<(usize, u64), String> {
 	#[cfg(windows)]
 	{
-		let told = run_guarded_wsl_script(distro, guest_path, cutoff_unix_secs, false, WSL_DELETE)?;
+		let child = start_guarded_wsl_script(distro, guest_path, scanned_at_unix_secs, false, WSL_DELETE)?;
+		let told = finish_wsl_script(child, distro, guest_path)?;
 		let mut numbers = told.split_whitespace().map(|n| n.parse::<u64>().ok());
 		let mut next = || numbers.next().flatten();
-		let (Some(all), Some(left), Some(bytes)) = (next(), next(), next()) else {
+		let (Some(gone), Some(left), Some(bytes)) = (next(), next(), next()) else {
 			return Err(format!(
 				"WSL (`{distro}`) `{guest_path}`: どれだけ消えたか確かめられません。もう一度走査してください"
 			));
 		};
-		if left >= all {
+		if gone == 0 {
 			return Err(format!("`{guest_path}` は消せませんでした（{left} 件）"));
 		}
 		Ok((usize::try_from(left).unwrap_or(usize::MAX), bytes))
 	}
 	#[cfg(not(windows))]
 	{
-		let _ = (distro, guest_path, cutoff_unix_secs);
+		let _ = (distro, guest_path, scanned_at_unix_secs);
 		Err("WSL2 execution requires a Windows host".to_owned())
 	}
 }
@@ -1118,7 +1205,7 @@ pub fn trim_wsl_distro(distro: &str) {
 	}
 }
 
-fn trash_wsl_guest_path_guarded(distro: &str, guest_path: &str, cutoff_unix_secs: i64) -> Result<(), String> {
+fn trash_wsl_guest_path_guarded(distro: &str, guest_path: &str, scanned_at_unix_secs: i64) -> Result<(), String> {
 	#[cfg(windows)]
 	{
 		let action = r#"DOT_LOCAL=".local"
@@ -1129,29 +1216,53 @@ STAMP="$(date +%s)"
 NAME="${BASE}_${STAMP}_$$"
 printf '[Trash Info]\nPath=%s\nDeletionDate=%s\n' "$TARGET" "$(date +%Y-%m-%dT%H:%M:%S)" > "$TRASH/info/$NAME.trashinfo"
 mv -- "$TARGET" "$TRASH/files/$NAME""#;
-		run_guarded_wsl_script(distro, guest_path, cutoff_unix_secs, false, action).map(drop)
+		let child = start_guarded_wsl_script(distro, guest_path, scanned_at_unix_secs, false, action)?;
+		finish_wsl_script(child, distro, guest_path).map(drop)
 	}
 	#[cfg(not(windows))]
 	{
-		let _ = (distro, guest_path, cutoff_unix_secs);
+		let _ = (distro, guest_path, scanned_at_unix_secs);
 		Err("WSL2 execution requires a Windows host".to_owned())
+	}
+}
+
+/// Keeps builds in and around a folder inside WSL2 waiting until it is dropped.
+struct GuestHold {
+	#[cfg(windows)]
+	child: std::process::Child,
+}
+
+#[cfg(windows)]
+impl Drop for GuestHold {
+	fn drop(&mut self) {
+		drop(self.child.stdin.take());
+		let _ = self.child.wait();
 	}
 }
 
 /// Makes sure that nothing in `guest_path` changed after the scan and that no build runs there. Touches nothing.
-fn check_wsl_guest_path(distro: &str, guest_path: &str, cutoff_unix_secs: i64) -> Result<(), String> {
+fn hold_wsl_guest_path(distro: &str, guest_path: &str, scanned_at_unix_secs: i64) -> Result<GuestHold, String> {
 	#[cfg(windows)]
 	{
-		run_guarded_wsl_script(distro, guest_path, cutoff_unix_secs, true, "true").map(drop)
+		use std::io::Read as _;
+
+		const WAIT: &str = "printf R\nexec cat > /dev/null";
+		let mut child = start_guarded_wsl_script(distro, guest_path, scanned_at_unix_secs, true, WAIT)?;
+		let mut ready = [0_u8];
+		if child.stdout.as_mut().is_some_and(|out| out.read_exact(&mut ready).is_ok()) {
+			return Ok(GuestHold { child });
+		}
+		finish_wsl_script(child, distro, guest_path)?;
+		Err(format!("WSL (`{distro}`) `{guest_path}`: 確かめられないため残しました"))
 	}
 	#[cfg(not(windows))]
 	{
-		let _ = (distro, guest_path, cutoff_unix_secs);
+		let _ = (distro, guest_path, scanned_at_unix_secs);
 		Err("WSL2 execution requires a Windows host".to_owned())
 	}
 }
 
-fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, guest_path: &str) -> Result<usize, String> {
+fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, guest_path: &str) -> Result<(usize, u64), String> {
 	validate_wsl_guest_delete_path(guest_path)?;
 	if fs::symlink_metadata(dst_path).is_ok() {
 		return Err(format!("destination `{}` already exists", dst_path.display()));
@@ -1315,26 +1426,26 @@ pub struct RemovalReport {
 /// - Rejects root drives, OS directories (`Windows`, `Program Files`, `$Recycle.Bin`, `System Volume Information`,
 ///   `Recovery`, `/etc`, `/usr`, `/boot`), user home roots (`C:\Users\<name>`, `/home/<name>`), and VCS metadata (`.git`).
 /// - Never traverses symbolic links or Windows reparse junctions (`fs::symlink_metadata`).
-/// - Removes nothing when any entry changed after `scanned_at_unix_secs` or a repository lies inside.
+/// - Removes nothing when any entry is not as it was `scanned` or a repository lies inside.
 /// - Preserves shared cache containers (`Temp`, `DXCache`, `CrashDumps`, ...) and judges their children one by one;
 ///   entries of `Temp` used within the last 7 days stay.
 ///
 /// # Errors
 /// Returns an error if `target` violates any safety guard, is a reparse point, or cannot be deleted.
-pub fn delete_path_directly_guarded(target: &Path, scanned_at_unix_secs: i64) -> Result<RemovalReport, String> {
-	delete_part(target, scanned_at_unix_secs, Part::Whole)
+pub fn delete_path_directly_guarded(target: &Path, scanned: &Scanned) -> Result<RemovalReport, String> {
+	delete_part(target, scanned, Part::Whole)
 }
 
-fn delete_part(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<RemovalReport, String> {
+fn delete_part(target: &Path, scanned: &Scanned, part: Part) -> Result<RemovalReport, String> {
 	refuse_protected_path(target)?;
-	let plan = plan_disposal(target, scanned_at_unix_secs, part)?;
+	let plan = plan_disposal(target, scanned, part)?;
 	let mut report = RemovalReport {
 		kept_count: plan.kept.len(),
 		..RemovalReport::default()
 	};
 	let mut removed_any = false;
 	for unit in &plan.units {
-		let (freed, locked) = remove_unit(unit, Some(&plan.seen));
+		let (freed, locked) = remove_unit(unit, &plan.seen);
 		removed_any |= freed > 0 || locked == 0;
 		report.bytes = report.bytes.saturating_add(freed);
 		report.locked_count += locked;
@@ -1414,13 +1525,13 @@ pub(crate) fn refuse_protected_path(target: &Path) -> Result<(), String> {
 /// # Errors
 /// Returns a descriptive error string while leaving `target` untouched if anything inside changed after the scan, the
 /// Recycle Bin cannot hold it, or the move fails.
-pub fn move_path_to_system_trash(target: &Path, scanned_at_unix_secs: i64) -> Result<RemovalReport, String> {
-	trash_part(target, scanned_at_unix_secs, Part::Whole)
+pub fn move_path_to_system_trash(target: &Path, scanned: &Scanned) -> Result<RemovalReport, String> {
+	trash_part(target, scanned, Part::Whole)
 }
 
-fn trash_part(target: &Path, scanned_at_unix_secs: i64, part: Part) -> Result<RemovalReport, String> {
+fn trash_part(target: &Path, scanned: &Scanned, part: Part) -> Result<RemovalReport, String> {
 	refuse_protected_path(target)?;
-	let mut plan = plan_disposal(target, scanned_at_unix_secs, part)?;
+	let mut plan = plan_disposal(target, scanned, part)?;
 	let mut report = RemovalReport {
 		bytes: plan.bytes,
 		kept_count: plan.kept.len(),
@@ -1604,11 +1715,11 @@ pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_s
 
 /// Moves `source` to `destination` preserving structure, refusing to overwrite existing targets,
 /// and verifying full byte copy before source removal when crossing filesystem boundaries.
-/// Returns how many originals stayed because they were in use or changed after the copy.
+/// Returns how many originals stayed because they were in use or changed after the copy, and how many bytes they hold.
 ///
 /// # Errors
 /// Returns an error if `destination` already exists or if copying/renaming fails (leaving `source` intact).
-pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<usize, String> {
+pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<(usize, u64), String> {
 	if fs::symlink_metadata(destination).is_ok() {
 		return Err(format!(
 			"archive destination `{}` already exists; refusing overwrite",
@@ -1625,16 +1736,16 @@ pub fn move_path_to_archive(source: &Path, destination: &Path) -> Result<usize, 
 
 	// Fast path: atomic same-filesystem rename
 	if fs::rename(source, destination).is_ok() {
-		return Ok(0);
+		return Ok((0, 0));
 	}
 
 	move_by_copy(source, destination)
 }
 
-fn move_by_copy(source: &Path, destination: &Path) -> Result<usize, String> {
+fn move_by_copy(source: &Path, destination: &Path) -> Result<(usize, u64), String> {
 	let copy = copy_and_verify(source, destination)?;
 	let left = copy.remove_original();
-	if left == copy.len() {
+	if left.0 == copy.len() {
 		return Err(format!(
 			"`{}` へ写しましたが、使用中か、写した後に変わったため、元はすべて残っています",
 			destination.display()
@@ -1779,9 +1890,10 @@ mod tests {
 
 	#[test]
 	fn direct_delete_refuses_protected_roots_and_preserves_shared_temp_container() {
-		assert!(delete_path_directly_guarded(Path::new(r"C:\Windows\Temp"), i64::MAX).is_err());
-		assert!(delete_path_directly_guarded(Path::new(r"C:\Users\alice"), i64::MAX).is_err());
-		assert!(delete_path_directly_guarded(Path::new(r"C:\Program Files\App"), i64::MAX).is_err());
+		let nothing = Scanned::on_disk(Path::new("nowhere"), i64::MAX);
+		assert!(delete_path_directly_guarded(Path::new(r"C:\Windows\Temp"), &nothing).is_err());
+		assert!(delete_path_directly_guarded(Path::new(r"C:\Users\alice"), &nothing).is_err());
+		assert!(delete_path_directly_guarded(Path::new(r"C:\Program Files\App"), &nothing).is_err());
 
 		let base = crate::test_dir().join(format!("unstorage_direct_del_test_{}", std::process::id()));
 		let _ = fs::remove_dir_all(&base);
@@ -1794,14 +1906,14 @@ mod tests {
 		fs::write(build_target.join("crate.rlib"), vec![3_u8; 8192]).unwrap();
 
 		// Container `DXCache` itself stays alive while all contents inside are swept!
-		let temp_done = delete_path_directly_guarded(&fake_temp, i64::MAX).unwrap();
+		let temp_done = delete_path_directly_guarded(&fake_temp, &Scanned::on_disk(&fake_temp, i64::MAX)).unwrap();
 		assert_eq!(temp_done.bytes, 6144);
 		assert_eq!(temp_done.locked_count, 0);
 		assert!(fake_temp.is_dir());
 		assert_eq!(fs::read_dir(&fake_temp).unwrap().count(), 0);
 
 		// Standalone `target` directory is completely removed along with its contents!
-		let tgt_done = delete_path_directly_guarded(&build_target, i64::MAX).unwrap();
+		let tgt_done = delete_path_directly_guarded(&build_target, &Scanned::on_disk(&build_target, i64::MAX)).unwrap();
 		assert_eq!(tgt_done.bytes, 8192);
 		assert_eq!(tgt_done.locked_count, 0);
 		assert!(!build_target.exists());
@@ -1810,13 +1922,13 @@ mod tests {
 		let nested_win = base.join("apps").join("windows").join("target").join("debug").join("incremental");
 		fs::create_dir_all(&nested_win).unwrap();
 		fs::write(nested_win.join("dep.o"), vec![4_u8; 4096]).unwrap();
-		let win_done = delete_path_directly_guarded(&nested_win, i64::MAX).unwrap();
+		let win_done = delete_path_directly_guarded(&nested_win, &Scanned::on_disk(&nested_win, i64::MAX)).unwrap();
 		assert_eq!(win_done.bytes, 4096);
 		assert_eq!(win_done.locked_count, 0);
 		assert!(!nested_win.exists());
 
 		#[cfg(not(windows))]
-		assert!(delete_path_directly_guarded(Path::new("/etc/passwd"), i64::MAX).is_err());
+		assert!(delete_path_directly_guarded(Path::new("/etc/passwd"), &nothing).is_err());
 
 		let _ = fs::remove_dir_all(&base);
 	}
@@ -1830,10 +1942,17 @@ mod tests {
 		let item = base.join("it's a 試験 $dir");
 		fs::create_dir_all(&item).unwrap();
 		fs::write(item.join("a.txt"), "12345").unwrap();
-		let done = move_path_to_system_trash(&item, i64::MAX).unwrap();
+		let done = move_path_to_system_trash(&item, &Scanned::on_disk(&item, i64::MAX)).unwrap();
 		assert_eq!((done.bytes, done.locked_count), (5, 0));
 		assert!(!item.exists());
 		let _ = fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn temporary_files_inside_wsl_need_seven_idle_days() {
+		assert_eq!(wsl_temp_around("/tmp/job/out/a.o").as_deref(), Some("/tmp/job"));
+		assert_eq!(wsl_temp_around("/home/me/app/tmp").as_deref(), Some("/home/me/app/tmp"));
+		assert_eq!(wsl_temp_around("/home/me/app/target"), None);
 	}
 
 	#[test]
@@ -1871,7 +1990,7 @@ mod tests {
 		let script = compaction_worker(r"C:\it's here\ext4.vhdx");
 		assert!(script.contains(r"$v='C:\it''s here\ext4.vhdx'"));
 		assert!(!script.contains("--shutdown"));
-		assert!(WSL_GUARD.contains("-newerct"));
+		assert!(WSL_CHECK.contains("-newerct"));
 	}
 
 	#[test]
@@ -1907,7 +2026,7 @@ mod tests {
 				allow_modified_since_scan: true,
 			},
 		);
-		let done = execute_cleanup_plan(&plan, ExecutionMode::ExecuteDirectDelete);
+		let done = execute_cleanup_plan(&plan, &report.tree, ExecutionMode::ExecuteDirectDelete);
 		assert_eq!((done.succeeded_count, done.direct_freed_bytes), (0, 0));
 		assert!(target.join("tmp").join("exported.unavatar").exists());
 		let _ = fs::remove_dir_all(&base);
