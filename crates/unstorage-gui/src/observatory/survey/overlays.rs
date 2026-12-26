@@ -131,6 +131,7 @@ impl State {
 
 			let badge = match vol.backing {
 				VolumeBackingKind::PhysicalLocal => i18n::msg(Msg::S0TagPhysical),
+				VolumeBackingKind::SameDisk => i18n::msg(Msg::S0TagSameDisk),
 				VolumeBackingKind::CloudOrVirtualMount => i18n::msg(Msg::S0TagVirtual),
 				VolumeBackingKind::VirtualDiskFile => i18n::msg(Msg::S0TagVhdx),
 			};

@@ -573,6 +573,7 @@ fn cmd_volumes() {
 	for item in &report.entries {
 		let backing_badge = match item.backing {
 			VolumeBackingKind::PhysicalLocal => "PHYSICAL      ",
+			VolumeBackingKind::SameDisk => "SAME DISK     ",
 			VolumeBackingKind::CloudOrVirtualMount => "VIRTUAL/MIRROR",
 			VolumeBackingKind::VirtualDiskFile => "VHDX FILE     ",
 		};

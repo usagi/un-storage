@@ -1179,6 +1179,7 @@ fn build_physical_system_storage_json() -> Value {
 		.map(|d| {
 			let backing = match d.backing {
 				VolumeBackingKind::PhysicalLocal => "physical_local",
+				VolumeBackingKind::SameDisk => "same_disk",
 				VolumeBackingKind::CloudOrVirtualMount => "cloud_or_virtual_mount",
 				VolumeBackingKind::VirtualDiskFile => "virtual_disk_file",
 			};

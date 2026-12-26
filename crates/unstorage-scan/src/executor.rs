@@ -14,7 +14,6 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-#[cfg(any(windows, test))]
 use unstorage_core::pick;
 use unstorage_core::{
 	ArenaTree, CUSTODY_DIR_NAME, CleanupBasket, NodeFlags, PlannedAction, TEMP_IDLE_SECS, foreign_in_build, format_bytes, is_temp_name,
@@ -498,9 +497,10 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 								"kept because something in `{guest_path}` cannot be read"
 							)
 						})?;
-						let builds_wait = hold_wsl_guest_path(&distro, &guest_path, plan.scanned_at_unix_secs)?;
-						let moved = move_wsl_unc_to_archive(&unc_src, &dst_path, &guest_path, &checked)?;
-						drop(builds_wait);
+						let moved = {
+							let _builds_wait = hold_wsl_guest_path(&distro, &guest_path, plan.scanned_at_unix_secs)?;
+							move_wsl_unc_to_archive(&unc_src, &dst_path, &guest_path, &checked)?
+						};
 						let (left_count, bytes) = (moved.left_count, moved.bytes.min(item.projected_bytes));
 						succeeded_count += 1;
 						archive_moved_bytes = archive_moved_bytes.saturating_add(bytes);
@@ -822,7 +822,11 @@ pub fn empty_system_recycle_bin(drive_or_root: &Path) -> Result<u64, String> {
 		} else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
 			home.join(".local").join("share").join("Trash")
 		} else {
-			return Err("neither XDG_DATA_HOME nor HOME is set for FreeDesktop Trash".to_owned());
+			return Err(pick(
+				"ごみ箱の場所が分かりません（XDG_DATA_HOME も HOME もありません）",
+				"the Trash cannot be found: neither XDG_DATA_HOME nor HOME is set",
+			)
+			.to_owned());
 		};
 		for sub in ["files", "info"] {
 			let dir = home_trash.join(sub);
@@ -1842,17 +1846,25 @@ fn resolve_unix_trash_dir(target: &Path) -> Result<PathBuf, String> {
 	} else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
 		home.join(".local").join("share").join("Trash")
 	} else {
-		return Err("neither XDG_DATA_HOME nor HOME is set for FreeDesktop Trash".to_owned());
+		return Err(pick(
+			"ごみ箱の場所が分かりません（XDG_DATA_HOME も HOME もありません）",
+			"the Trash cannot be found: neither XDG_DATA_HOME nor HOME is set",
+		)
+		.to_owned());
 	};
 
-	fs::create_dir_all(home_trash.join("info")).map_err(|e| format!("cannot create Trash/info: {e}"))?;
-	fs::create_dir_all(home_trash.join("files")).map_err(|e| format!("cannot create Trash/files: {e}"))?;
+	fs::create_dir_all(home_trash.join("info")).map_err(|e| say!("ごみ箱を作れません: {e}", "the Trash cannot be made: {e}"))?;
+	fs::create_dir_all(home_trash.join("files")).map_err(|e| say!("ごみ箱を作れません: {e}", "the Trash cannot be made: {e}"))?;
 
-	let trash_dev = fs::metadata(&home_trash).map_err(|e| format!("cannot stat Trash dir: {e}"))?.dev();
+	let trash_dev = fs::metadata(&home_trash)
+		.map_err(|e| say!("ごみ箱を確かめられません: {e}", "the Trash cannot be checked: {e}"))?
+		.dev();
 	if trash_dev != target_dev {
-		return Err(
-			"target resides on a different filesystem from user Trash; refusing cross-device Trash copy or permanent delete".to_owned(),
-		);
+		return Err(pick(
+			"ごみ箱とは別のドライブにあるため、ごみ箱へは移せません。7日間預けるか、完全に削除してください",
+			"it is on another drive than the Trash, so it cannot be moved there. Hold it for seven days or delete it permanently",
+		)
+		.to_owned());
 	}
 	Ok(home_trash)
 }
@@ -1876,7 +1888,7 @@ pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_s
 		.filter(|s| !s.is_empty())
 		.ok_or_else(|| format!("invalid filename for Trash: `{}`", target.display()))?;
 
-	let deletion_date = format_iso8601_utc(now_unix_secs);
+	let deletion_date = local_iso8601(now_unix_secs);
 	let encoded_path = percent_encode_trash_path(&abs_target.to_string_lossy());
 	let info_payload = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
 
@@ -1895,12 +1907,12 @@ pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_s
 			Ok(mut f) => {
 				if let Err(w_err) = f.write_all(info_payload.as_bytes()) {
 					let _ = fs::remove_file(&info_path);
-					return Err(format!("failed writing `.trashinfo`: {w_err}"));
+					return Err(say!("ごみ箱に書けません: {w_err}", "the Trash cannot be written to: {w_err}"));
 				}
 				drop(f);
 				if let Err(ren_err) = fs::rename(target, &dest_file_path) {
 					let _ = fs::remove_file(&info_path);
-					return Err(format!("atomic rename into Trash failed: {ren_err}"));
+					return Err(say!("ごみ箱へ移せません: {ren_err}", "it cannot be moved to the Trash: {ren_err}"));
 				}
 				return Ok(info_path);
 			}
@@ -1976,6 +1988,21 @@ fn percent_encode_trash_path(raw: &str) -> String {
 		}
 	}
 	out
+}
+
+/// The Trash specification asks for local time, which `date` knows and the standard library does not.
+fn local_iso8601(unix_secs: i64) -> String {
+	#[cfg(unix)]
+	if let Ok(out) = std::process::Command::new("date")
+		.args(["-d", &format!("@{unix_secs}"), "+%Y-%m-%dT%H:%M:%S"])
+		.output()
+		&& out.status.success()
+		&& let Ok(text) = String::from_utf8(out.stdout)
+		&& text.trim().len() == 19
+	{
+		return text.trim().to_owned();
+	}
+	format_iso8601_utc(unix_secs)
 }
 
 /// Pure arithmetic UTC `YYYY-MM-DDTHH:MM:SS` formatter (Howard Hinnant civil-from-days algorithm, zero external deps).
@@ -2057,7 +2084,8 @@ mod tests {
 		let info_txt = fs::read_to_string(&info1).unwrap();
 		assert!(info_txt.starts_with("[Trash Info]\nPath="));
 		assert!(info_txt.contains("cache%20blob.bin"));
-		assert!(info_txt.contains("DeletionDate=2026-12-21T00:00:00"));
+		assert_eq!(format_iso8601_utc(1_797_811_200), "2026-12-21T00:00:00");
+		assert!(info_txt.contains(&format!("DeletionDate={}", local_iso8601(1_797_811_200))));
 
 		// Second file with identical name must not overwrite the first trashed item!
 		fs::write(&f1, vec![0xCD_u8; 2048]).unwrap();

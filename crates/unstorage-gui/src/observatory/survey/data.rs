@@ -212,7 +212,7 @@ pub(super) fn discover_launcher_inventory() -> LauncherInventory {
 pub(super) fn ordered_launcher_volumes(report: &SystemStorageReport) -> Vec<&DetailedStorageEntry> {
 	let mut list: Vec<&DetailedStorageEntry> = report.entries.iter().collect();
 	list.sort_by_key(|d| match d.backing {
-		unstorage_scan::VolumeBackingKind::PhysicalLocal => 0_u8,
+		unstorage_scan::VolumeBackingKind::PhysicalLocal | unstorage_scan::VolumeBackingKind::SameDisk => 0_u8,
 		unstorage_scan::VolumeBackingKind::VirtualDiskFile => 1_u8,
 		unstorage_scan::VolumeBackingKind::CloudOrVirtualMount => 2_u8,
 	});

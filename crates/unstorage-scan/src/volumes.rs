@@ -55,7 +55,9 @@ impl SystemStorageEntry {
 pub enum VolumeBackingKind {
 	/// Unique physical/local partition counted toward machine physical capacity.
 	PhysicalLocal,
-	/// Cloud sync virtual drive (`DriveFS` / `Supports Remote Storage`), duplicate serial mirror, or secondary bind mount.
+	/// Another mount of a partition that is already counted, such as a btrfs subvolume for `/home`.
+	SameDisk,
+	/// Cloud sync virtual drive (`DriveFS` / `Supports Remote Storage`) or duplicate serial mirror.
 	CloudOrVirtualMount,
 	/// Virtual disk image file (`.vhdx`) stored inside an already-counted host partition.
 	VirtualDiskFile,
@@ -82,6 +84,7 @@ impl DetailedStorageEntry {
 			SystemTargetKind::MountedVolume => self.volume_label.as_deref().filter(|l| !l.is_empty()),
 		};
 		let kind = match self.backing {
+			VolumeBackingKind::SameDisk => pick("場所", "Folder"),
 			VolumeBackingKind::CloudOrVirtualMount => pick("仮想/クラウド", "Virtual/cloud"),
 			_ => pick("ドライブ", "Drive"),
 		};
@@ -159,7 +162,7 @@ pub fn discover_system_storage_report() -> SystemStorageReport {
 			VolumeBackingKind::PhysicalLocal | VolumeBackingKind::CloudOrVirtualMount => {
 				virtual_mount_count += 1;
 			}
-			VolumeBackingKind::VirtualDiskFile => {}
+			VolumeBackingKind::SameDisk | VolumeBackingKind::VirtualDiskFile => {}
 		}
 	}
 
@@ -495,9 +498,7 @@ fn discover_detailed_volumes() -> Vec<DetailedStorageEntry> {
 	let Ok(out) = Command::new("df").args(["-B1", "-P"]).output() else {
 		return Vec::new();
 	};
-	if !out.status.success() {
-		return Vec::new();
-	}
+	// `df` reports failure when even one mount cannot be asked; the others it listed are still right.
 	parse_posix_df_detailed(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -517,42 +518,55 @@ pub fn parse_posix_df_output(stdout: &str) -> Vec<SystemStorageEntry> {
 	parse_posix_df_detailed(stdout).into_iter().map(|d| d.entry).collect()
 }
 
+/// Splits one `df -B1 -P` line into its source, `[total, used, available]` and mount point. Both names may hold spaces,
+/// so the line is read outward from the first three numbers that a percentage follows.
+fn split_posix_df_line(line: &str) -> Option<(&str, [u64; 3], &str)> {
+	let mut words = Vec::new();
+	let mut at = 0;
+	for word in line.split_whitespace() {
+		let start = at + line[at..].find(word)?;
+		at = start + word.len();
+		words.push((start, word));
+	}
+	let first = (1..words.len().checked_sub(4)?).find(|&i| {
+		words[i..i + 3].iter().all(|(_, w)| w.parse::<u64>().is_ok())
+			&& words[i + 3].1.strip_suffix('%').is_some_and(|n| n.parse::<u64>().is_ok())
+	})?;
+	let number = |i: usize| words[first + i].1.parse::<u64>().ok();
+	Some((
+		line[..words[first].0].trim(),
+		[number(0)?, number(1)?, number(2)?],
+		line[words[first + 4].0..].trim_end(),
+	))
+}
+
 /// Parses `df -B1 -P` output and deduplicates secondary bind mounts sharing the same block device.
 #[must_use]
 pub fn parse_posix_df_detailed(stdout: &str) -> Vec<DetailedStorageEntry> {
 	let mut seen_devices: HashSet<String> = HashSet::new();
 	let mut out = Vec::new();
 	for line in stdout.lines().skip(1) {
-		let cols: Vec<&str> = line.split_whitespace().collect();
-		if cols.len() < 6 {
+		let Some((fs_dev, [total, used, avail], mount)) = split_posix_df_line(line) else {
 			continue;
-		}
-		let fs_dev = cols[0];
-		let mount = cols[5];
+		};
 		if matches!(fs_dev, "tmpfs" | "devtmpfs" | "udev" | "overlay" | "squashfs" | "none")
 			|| mount.starts_with("/proc")
 			|| mount.starts_with("/sys")
 			|| mount.starts_with("/run")
 			|| mount.starts_with("/snap")
+			|| matches!(mount, "/efi" | "/boot/efi")
 		{
 			continue;
 		}
-		let Ok(total) = cols[1].parse::<u64>() else {
-			continue;
-		};
-		let Ok(used) = cols[2].parse::<u64>() else {
-			continue;
-		};
-		let Ok(avail) = cols[3].parse::<u64>() else {
-			continue;
-		};
 		if total == 0 {
 			continue;
 		}
 		let is_network_or_virtual = fs_dev.contains(':') || fs_dev.starts_with("//") || !fs_dev.starts_with('/');
 		let is_first_for_dev = seen_devices.insert(fs_dev.to_owned());
-		let (backing, counted) = if is_network_or_virtual || !is_first_for_dev {
+		let (backing, counted) = if is_network_or_virtual {
 			(VolumeBackingKind::CloudOrVirtualMount, false)
+		} else if !is_first_for_dev {
+			(VolumeBackingKind::SameDisk, false)
 		} else {
 			(VolumeBackingKind::PhysicalLocal, true)
 		};
@@ -611,11 +625,20 @@ Filesystem     1048576-blocks         Used    Available Capacity Mounted on
 /dev/nvme0n1p2  1000000000000 600000000000 400000000000      60% /
 /dev/nvme0n1p2  1000000000000 600000000000 400000000000      60% /srv/bind
 drivefs         1000000000000 600000000000 400000000000      60% /mnt/cloud
+/dev/nvme0n1p1     1071628288      6608896   1065019392       1% /boot/efi
+/dev/sda1        500000000000 100000000000 400000000000      20% /media/me/My  Photos 2026
+//nas/Family Share 900000000000 100000000000 800000000000    12% /mnt/nas
+/dev/loop9                  -            -            -       -% /odd
 ";
 		let detailed = parse_posix_df_detailed(df);
-		assert_eq!(detailed.len(), 3);
+		assert_eq!(detailed.len(), 5);
 		assert!(detailed[0].counted_in_physical_total);
 		assert!(!detailed[1].counted_in_physical_total, "bind mount must not double-count");
+		assert_eq!(detailed[1].backing, VolumeBackingKind::SameDisk);
 		assert!(!detailed[2].counted_in_physical_total, "virtual fs must not inflate physical total");
+		assert_eq!(detailed[3].entry.path, Path::new("/media/me/My  Photos 2026"));
+		assert!(detailed[3].counted_in_physical_total);
+		assert_eq!(detailed[4].volume_identity.as_deref(), Some("//nas/Family Share"));
+		assert_eq!(detailed[4].backing, VolumeBackingKind::CloudOrVirtualMount);
 	}
 }

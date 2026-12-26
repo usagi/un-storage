@@ -653,13 +653,13 @@ impl State {
 			return i18n::msg(Msg::HdrLocations).to_owned();
 		}
 		if raw.to_ascii_lowercase().contains(".vhdx") {
-			return format!("{} ▾", unstorage_core::friendly_display_path(raw));
+			return format!("{} ▼", unstorage_core::friendly_display_path(raw));
 		}
 		if raw.len() <= 14 {
-			return format!("{raw} ▾");
+			return format!("{raw} ▼");
 		}
 		let tail = raw.rsplit(['\\', '/']).find(|s| !s.is_empty()).unwrap_or(raw);
-		format!("{tail} ▾")
+		format!("{tail} ▼")
 	}
 
 	pub(super) fn live_recycle_bytes(&self) -> Option<u64> {

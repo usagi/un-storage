@@ -1,7 +1,7 @@
 //! `UNPackageManager` (`UNPM`) runtime bridge and `.unpm-transaction` startup guard
 //! (`100% #![forbid(unsafe_code)]`), plus cross-platform OS File Manager & URL launcher helpers.
 
-use std::{io::ErrorKind, path::Path, process::Command};
+use std::{path::Path, process::Command};
 
 use super::i18n::{self, Msg};
 
@@ -21,7 +21,7 @@ pub fn verify_startup_transaction_clean() -> Result<(), String> {
 		{
 			let marker = dir.join(".unpm-transaction");
 			match marker.symlink_metadata() {
-				Err(e) if e.kind() == ErrorKind::NotFound => {}
+				Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
 				Ok(_) | Err(_) => return Err(i18n::msg(Msg::UnpmInterrupted).to_owned()),
 			}
 		}

@@ -504,7 +504,7 @@ impl CustodyStore {
 		let root = top.join(format!("{CUSTODY_DIR_NAME}-{}", home.uid())).join(CUSTODY_DIR_NAME);
 		let own = root.parent().unwrap_or(&root);
 		let _ = fs::DirBuilder::new().mode(0o700).create(own);
-		let is_private = fs::symlink_metadata(own).is_ok_and(|m| m.is_dir() && m.uid() == home.uid() && m.mode() & 0o077 == 0);
+		let is_private = fs::symlink_metadata(own).is_ok_and(|m| m.is_dir() && m.uid() == home.uid() && m.mode().trailing_zeros() >= 6);
 		if is_private {
 			Ok(root)
 		} else {
