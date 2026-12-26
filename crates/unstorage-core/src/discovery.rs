@@ -107,7 +107,14 @@ pub struct RustTargetTrimPlan {
 	pub full_clean_bytes: u64,
 	pub full_clean_nodes: Vec<NodeId>,
 	pub full_clean_impact: &'static str,
-	/// Option 2: Keep `release`, unknown-mtime profiles, and any profile touched within `active_window_days`; remove dormant profiles only.
+	/// Option 2: Everything except built programs and the libraries next to them, in every profile.
+	pub intermediate_bytes: u64,
+	pub intermediate_nodes: Vec<NodeId>,
+	pub intermediate_impact: &'static str,
+	pub program_nodes: Vec<NodeId>,
+	pub program_bytes: u64,
+	/// Automatic choice between options 1 and 2: profiles untouched for `active_window_days` keep only their programs,
+	/// the others lose only their incremental caches.
 	pub dormant_profiles_bytes: u64,
 	pub dormant_profile_nodes: Vec<NodeId>,
 	pub kept_active_profiles: Vec<String>,
@@ -120,6 +127,28 @@ pub struct RustTargetTrimPlan {
 	/// Entries Cargo did not demonstrably create. No option ever includes them.
 	pub foreign_nodes: Vec<NodeId>,
 	pub foreign_bytes: u64,
+}
+
+impl RustTargetTrimPlan {
+	/// What to take when the user ticks the folder without choosing an option. Never includes a built program.
+	#[must_use]
+	pub fn default_nodes(&self) -> (&[NodeId], u64, &'static str) {
+		if self.dormant_profiles_bytes > 0 {
+			(
+				&self.dormant_profile_nodes,
+				self.dormant_profiles_bytes,
+				self.dormant_profiles_impact,
+			)
+		} else {
+			(&self.intermediate_nodes, self.intermediate_bytes, self.intermediate_impact)
+		}
+	}
+
+	/// Whether nobody built here for `active_window_days`.
+	#[must_use]
+	pub fn is_idle(&self) -> bool {
+		self.kept_active_profiles.is_empty()
+	}
 }
 
 /// Thresholds for [`discover_insights`].
@@ -153,10 +182,9 @@ impl Default for DiscoveryOptions {
 }
 
 /// Analyzes a Rust `target/` (or detached Cargo build) node into 3 strictly nested cleanup stages
-/// (`Stage 1: incremental_only` ⊆ `Stage 2: dormant_profiles + incremental` ⊆ `Stage 3: full_clean`):
+/// (`Stage 1: incremental_only` ⊆ `Stage 2: intermediate` ⊆ `Stage 3: full_clean`):
 /// - **Stage 1 (`incremental_only_*`)**: Only `*/incremental` caches (smallest, fastest rebuild).
-/// - **Stage 2 (`dormant_profiles_*`)**: Stage 1 **plus** all non-`release` profiles untouched beyond `active_window_days`
-///   (guaranteed `dormant_profiles_bytes >= incremental_only_bytes` with disjoint `dormant_profile_nodes`!).
+/// - **Stage 2 (`intermediate_*`)**: Stage 1 **plus** everything a built program does not need in order to run.
 /// - **Stage 3 (`full_clean_*`)**: Every Cargo-owned entry including `release` and active `deps` (maximum space).
 ///
 /// Files that Cargo did not demonstrably create are listed in `foreign_nodes` and excluded from every stage.
@@ -174,6 +202,8 @@ pub fn analyze_rust_target_trim(tree: &ArenaTree, target_node: NodeId, now_unix_
 	let mut kept_active_profiles = Vec::new();
 	let mut kept_profile_reasons = Vec::new();
 	let mut incremental_nodes = Vec::new();
+	let mut intermediate_nodes = Vec::new();
+	let mut program_nodes = Vec::new();
 
 	for profile in &output.profiles {
 		let p_idx = profile.node.0 as usize;
@@ -188,11 +218,12 @@ pub fn analyze_rust_target_trim(tree: &ArenaTree, target_node: NodeId, now_unix_
 			.filter(|&n| tree.node_name(n) == "incremental" && tree.allocated_bytes[n.0 as usize] > 0)
 			.collect();
 		incremental_nodes.extend_from_slice(&incremental);
+		let intermediate = profile.intermediate_nodes(tree);
+		intermediate_nodes.extend_from_slice(&intermediate);
+		program_nodes.extend(profile.program_nodes(tree));
 
 		let mtime = tree.mtime_unix_secs[p_idx];
-		let keep_reason = if tree.node_name(profile.node) == "release" {
-			Some("release プロファイル（配布・ベンチ用バイナリ温存）".to_owned())
-		} else if now_unix_secs <= 0 || mtime <= 0 {
+		let keep_reason = if now_unix_secs <= 0 || mtime <= 0 {
 			Some("最終更新時刻が不明なため安全側で温存".to_owned())
 		} else if now_unix_secs.saturating_sub(mtime) <= active_cutoff_secs {
 			Some(format!("直近 {active_window_days} 日以内に更新あり（deps・実行ファイルを温存）"))
@@ -201,7 +232,7 @@ pub fn analyze_rust_target_trim(tree: &ArenaTree, target_node: NodeId, now_unix_
 		};
 		if let Some(reason) = keep_reason {
 			kept_active_profiles.push(profile.label.clone());
-			// Stage 2 keeps the profile's `deps` and binaries but still clears its `incremental/`.
+			// A profile in use keeps its `deps`, so that the next build stays fast.
 			kept_profile_reasons.push(KeptProfileReason {
 				profile_name: profile.label.clone(),
 				allocated_bytes: tree.allocated_bytes[p_idx].saturating_sub(size_of(&incremental)),
@@ -209,7 +240,7 @@ pub fn analyze_rust_target_trim(tree: &ArenaTree, target_node: NodeId, now_unix_
 			});
 			dormant_profile_nodes.extend(incremental);
 		} else {
-			dormant_profile_nodes.extend(removable);
+			dormant_profile_nodes.extend(intermediate);
 		}
 	}
 
@@ -225,11 +256,16 @@ pub fn analyze_rust_target_trim(tree: &ArenaTree, target_node: NodeId, now_unix_
 		} else {
 			"release を含む cargo の生成物だけを整理し、ほかのファイルは残す（次回はフルビルド）"
 		},
+		intermediate_bytes: size_of(&intermediate_nodes),
+		intermediate_nodes,
+		intermediate_impact: "ビルド済みの実行ファイルを残し、途中の物をすべて整理（次回はフルビルド）",
+		program_bytes: size_of(&program_nodes),
+		program_nodes,
 		dormant_profiles_bytes: size_of(&dormant_profile_nodes),
 		dormant_profile_nodes,
 		kept_active_profiles,
 		kept_profile_reasons,
-		dormant_profiles_impact: "段階1に加え、しばらく使っていない古いプロファイルも整理（release と直近の deps は温存）",
+		dormant_profiles_impact: "増分キャッシュと、しばらく使っていないビルドの途中の物を整理（実行ファイルは残します）",
 		incremental_only_bytes: size_of(&incremental_nodes),
 		incremental_nodes,
 		incremental_only_impact: "増分キャッシュのみ整理（実行バイナリと外部クレート deps はすべて温存）",
@@ -843,18 +879,13 @@ fn walk_discovery(
 			for child in tree.children_of(node) {
 				let cname = tree.node_name(child);
 				if plan.kept_active_profiles.iter().any(|k| k == cname) {
-					let why = if cname == "release" {
-						"release profile kept in surgical mode"
-					} else {
-						"recently active or unknown-mtime profile kept in surgical mode"
-					};
-					excluded_nodes.push((child, why));
+					excluded_nodes.push((child, "recently built or unknown-mtime profile; keeps its dependencies by default"));
 				}
 			}
 			let mut action = format!(
-				"3段階から選択: 最小 (増分のみ) {}  →  標準 (+古いビルド) {}  →  最大 (全体) {}",
+				"3段階から選択: 最小 (増分のみ) {}  →  標準 (実行ファイルは残す) {}  →  最大 (全体) {}",
 				format_bytes(plan.incremental_only_bytes),
-				format_bytes(plan.dormant_profiles_bytes),
+				format_bytes(plan.intermediate_bytes),
 				format_bytes(plan.full_clean_bytes),
 			);
 			if !plan.foreign_nodes.is_empty() {
@@ -872,7 +903,11 @@ fn walk_discovery(
 				node: Some(node),
 				path: plan.target_path,
 				allocated_bytes: bytes,
-				reclaimable_bytes: plan.full_clean_bytes,
+				reclaimable_bytes: if plan.intermediate_bytes > 0 {
+					plan.intermediate_bytes
+				} else {
+					plan.full_clean_bytes
+				},
 				is_estimated: false,
 				item_count: tree.descendant_count[idx],
 				target_nodes: vec![node],
@@ -1395,7 +1430,9 @@ mod tests {
 		assert!(trim.incremental_only_bytes <= trim.dormant_profiles_bytes);
 		assert!(trim.dormant_profiles_bytes <= trim.full_clean_bytes);
 		assert!(trim.kept_active_profiles.contains(&"debug".to_owned()));
-		assert!(trim.kept_active_profiles.contains(&"release".to_owned()));
+		assert!(!trim.kept_active_profiles.contains(&"release".to_owned()));
+		let taken = |n: NodeId| trim.dormant_profile_nodes.iter().any(|&t| tree.is_ancestor(t, n, true));
+		assert_eq!(trim.program_nodes.iter().copied().find(|&n| taken(n)), None, "old programs stay");
 		assert!(trim.kept_active_profiles.contains(&"unknown-ts".to_owned()));
 
 		let insights = discover_insights(&tree, DiscoveryOptions::default());

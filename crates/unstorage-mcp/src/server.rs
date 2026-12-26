@@ -420,13 +420,17 @@ impl McpServer {
 					Some(json!({
 						"option_1_full_clean_bytes": plan.full_clean_bytes,
 						"option_1_impact": plan.full_clean_impact,
-						"option_2_dormant_profiles_only_bytes": plan.dormant_profiles_bytes,
-						"option_2_kept_profiles": plan.kept_profile_reasons.iter().map(|k| json!({
+						"option_2_keep_programs_bytes": plan.intermediate_bytes,
+						"option_2_paths": plan.intermediate_nodes.iter().map(|&n| tree.node_path(n)).collect::<Vec<_>>(),
+						"option_2_kept_programs_bytes": plan.program_bytes,
+						"option_2_impact": plan.intermediate_impact,
+						"idle_builds_only_bytes": plan.dormant_profiles_bytes,
+						"idle_builds_only_impact": plan.dormant_profiles_impact,
+						"idle_builds_only_kept_profiles": plan.kept_profile_reasons.iter().map(|k| json!({
 							"profile": k.profile_name,
 							"allocated_bytes": k.allocated_bytes,
 							"retention_reason": k.reason,
 						})).collect::<Vec<_>>(),
-						"option_2_impact": plan.dormant_profiles_impact,
 						"option_3_incremental_only_bytes": plan.incremental_only_bytes,
 						"option_3_impact": plan.incremental_only_impact,
 						"kept_foreign_bytes": plan.foreign_bytes,

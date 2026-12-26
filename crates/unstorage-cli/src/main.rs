@@ -485,7 +485,7 @@ fn cmd_suggest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 						.iter()
 						.map(|k| format!("{} ({}: {})", k.profile_name, format_bytes(k.allocated_bytes), k.reason))
 						.collect();
-					println!("      Kept in Surgical Mode: {}", kept.join(", "));
+					println!("      Kept ready to build by default: {}", kept.join(", "));
 				}
 			}
 		}

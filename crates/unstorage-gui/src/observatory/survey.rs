@@ -43,8 +43,8 @@ use std::{
 };
 use unstorage_core::{
 	ArenaTree, ClassificationEvidence, CleanupBasket, DiscoveryInsight, ExportFilter, InsightKind, NodeFlags as Flags, NodeId as Id,
-	PlannedAction, ReclaimCategory, StagedCandidate, TrustTier, analyze_rust_target_trim, export_markdown_report, format_bytes as size,
-	split_virtual_guest_path,
+	PlannedAction, ReclaimCategory, RustTargetTrimPlan, StagedCandidate, TrustTier, analyze_rust_target_trim, export_markdown_report,
+	format_bytes as size, split_virtual_guest_path,
 };
 use unstorage_scan::{
 	CustodyEntry, CustodyStore, ExecutionMode, FileTableUse, ItemOutcome, PreflightOptions, ReleaseReport, ScanOptions, ScanProgress,
@@ -842,6 +842,13 @@ impl State {
 			)
 	}
 
+	/// Chosen cleanup level of a `target/`: 0 incremental caches, 1 all but the programs, 2 everything.
+	/// Programs are given up only when the user picks that level.
+	pub(super) fn rust_scope(&self, target: Id, plan: &RustTargetTrimPlan) -> usize {
+		let default = usize::from(plan.is_idle() || plan.incremental_only_bytes == 0);
+		self.insight_scope_choice.get(&target).copied().unwrap_or(default)
+	}
+
 	pub(super) fn is_vhdx_slack_node(d: &Data, id: Id) -> bool {
 		let idx = id.0 as usize;
 		d.t.node_name(id) == "[vhdx-unreclaimed-slack]"
@@ -1037,27 +1044,14 @@ impl State {
 				current_unix_secs()
 			};
 			let plan = analyze_rust_target_trim(&d.t, id, now, 7);
-			// Default checkbox on a Rust `target/` uses Recommended Level 2 when it saves meaningful active build time,
-			// or full `target/` if everything is dormant!
-			let (nodes, total_bytes, reason) = if plan.dormant_profiles_bytes > 0
-				&& !plan.dormant_profile_nodes.is_empty()
-				&& plan.dormant_profiles_bytes < plan.full_clean_bytes
-			{
-				(
-					plan.dormant_profile_nodes,
-					plan.dormant_profiles_bytes,
-					plan.dormant_profiles_impact,
-				)
-			} else {
-				(plan.full_clean_nodes, plan.full_clean_bytes, plan.full_clean_impact)
-			};
+			let (nodes, total_bytes, reason) = plan.default_nodes();
 			if nodes.is_empty() {
 				return Err(i18n::msg(Msg::NoticeNoCargoOutput).to_owned());
 			}
 			let live_host_root = !d.t.root_path.is_empty() && Path::new(&d.t.root_path).exists();
 			self.unstage_overlapping(d, id);
 			let mut actual_staged = 0_u64;
-			for n in nodes {
+			for &n in nodes {
 				if live_host_root && !d.t.is_virtual_guest_node(n) && !Path::new(&d.path(n)).exists() {
 					continue;
 				}
@@ -2323,10 +2317,10 @@ impl State {
 			if !d.t.is_virtual_guest_node(nid) && !Path::new(&d.path(nid)).exists() {
 				continue;
 			}
-			// For build caches in global 1-click sweep, keep active <7d projects warm by only auto-adding 7d+ idle or surgical dormant profiles
+			// For build caches in global 1-click sweep, keep active <7d projects warm by only auto-adding what idle builds do not need
 			if Self::is_rust_surgical(&d, nid) {
 				let plan = analyze_rust_target_trim(&d.t, nid, now, 7);
-				if plan.dormant_profiles_bytes == 0 && !plan.kept_active_profiles.is_empty() {
+				if plan.dormant_profiles_bytes == 0 {
 					continue;
 				}
 				if let Ok(b) = self.stage_single_for_delete(&d, nid) {
@@ -2541,23 +2535,10 @@ impl State {
 						current_unix_secs()
 					};
 					let plan = analyze_rust_target_trim(&d.t, target, now, 7);
-					let default_choice = if plan.dormant_profiles_bytes > plan.incremental_only_bytes {
-						1
-					} else if plan.incremental_only_bytes > 0 {
-						0
-					} else {
-						2
-					};
-					let choice = self.insight_scope_choice.get(&target).copied().unwrap_or(default_choice);
+					let choice = self.rust_scope(target, &plan);
 					let (nodes, total_bytes, reason) = match choice {
-						0 if !plan.incremental_nodes.is_empty() => {
-							(plan.incremental_nodes, plan.incremental_only_bytes, plan.incremental_only_impact)
-						}
-						1 if !plan.dormant_profile_nodes.is_empty() => (
-							plan.dormant_profile_nodes,
-							plan.dormant_profiles_bytes,
-							plan.dormant_profiles_impact,
-						),
+						0 => (plan.incremental_nodes, plan.incremental_only_bytes, plan.incremental_only_impact),
+						1 => (plan.intermediate_nodes, plan.intermediate_bytes, plan.intermediate_impact),
 						_ => (plan.full_clean_nodes, plan.full_clean_bytes, plan.full_clean_impact),
 					};
 					self.unstage_overlapping(&d, target);

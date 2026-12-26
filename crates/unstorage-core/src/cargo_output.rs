@@ -9,6 +9,8 @@ use std::collections::HashSet;
 use crate::{ArenaTree, NodeFlags, NodeId};
 
 const MAX_CONTAINER_DEPTH: u8 = 6;
+/// Smaller debug symbols and link libraries are not worth a line of their own in the Basket.
+const MIN_INTERMEDIATE_FILE: u64 = 16 << 20;
 
 /// One verified `<profile>` directory (`debug`, `release`, or any custom name).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +31,31 @@ impl CargoProfile {
 		} else {
 			self.owned.clone()
 		}
+	}
+
+	/// Compiler output that no built program needs in order to run. Programs and libraries loaded by them stay,
+	/// and so do small files next to them.
+	#[must_use]
+	pub fn intermediate_nodes(&self, tree: &ArenaTree) -> Vec<NodeId> {
+		self.owned
+			.iter()
+			.copied()
+			.filter(|&n| {
+				let bytes = tree.allocated_bytes[n.0 as usize];
+				if is_dir(tree, n) {
+					bytes > 0
+				} else {
+					bytes >= MIN_INTERMEDIATE_FILE && !is_program(tree.node_name(n))
+				}
+			})
+			.collect()
+	}
+
+	/// Built programs and the libraries next to them.
+	#[must_use]
+	pub fn program_nodes(&self, tree: &ArenaTree) -> Vec<NodeId> {
+		let owned = self.owned.iter().copied();
+		owned.filter(|&n| !is_dir(tree, n) && is_program(tree.node_name(n))).collect()
 	}
 }
 
@@ -211,6 +238,14 @@ fn is_artifact_name(name: &str) -> bool {
 	})
 }
 
+/// Unix programs carry no extension.
+fn is_program(name: &str) -> bool {
+	!is_cargo_marker(name)
+		&& name
+			.rsplit_once('.')
+			.is_none_or(|(_, ext)| matches!(ext, "exe" | "dll" | "so" | "dylib" | "wasm"))
+}
+
 fn normalized_stem(name: &str) -> String {
 	name.split('.').next().unwrap_or(name).replace('-', "_")
 }
@@ -276,16 +311,50 @@ mod tests {
 		finish(&mut t);
 
 		let plan = analyze_rust_target_trim(&t, target, NOW, 7);
-		for nodes in [&plan.incremental_nodes, &plan.dormant_profile_nodes, &plan.full_clean_nodes] {
+		for nodes in [
+			&plan.incremental_nodes,
+			&plan.dormant_profile_nodes,
+			&plan.intermediate_nodes,
+			&plan.full_clean_nodes,
+		] {
 			for victim in [avatar, shot, dll, config] {
 				assert!(!covered(&t, nodes, victim), "{} was offered", t.node_name(victim));
 			}
 		}
-		assert!(plan.dormant_profile_nodes.contains(&debug));
-		assert!(plan.dormant_profile_nodes.contains(&custom));
-		assert!(!covered(&t, &plan.dormant_profile_nodes, release));
+		for profile in [debug, release, custom] {
+			for child in t.children_of(profile).filter(|&c| t.allocated_bytes[c.0 as usize] > 0) {
+				let gone = covered(&t, &plan.dormant_profile_nodes, child);
+				assert_eq!(gone, t.node_name(child) == "deps", "{}", t.node_name(child));
+			}
+		}
 		assert_eq!(plan.foreign_bytes, 4 * 4096);
 		assert_eq!(plan.full_clean_bytes + plan.foreign_bytes, t.allocated_bytes[target.0 as usize]);
+	}
+
+	#[test]
+	fn programs_stay_while_everything_they_do_not_need_goes() {
+		let mut t = ArenaTree::with_capacity(64);
+		let target = project(&mut t);
+		let release = profile(&mut t, target, "release");
+		file(&mut t, release, "libplugin.d");
+		let plugin = file(&mut t, release, "plugin.dll");
+		file(&mut t, release, "plugin.d");
+		let build = dir(&mut t, release, "build");
+		file(&mut t, build, "out.o");
+		let symbols = t.add_node(release, "my_app.dwp", 64 << 20, 64 << 20, OLD, NodeFlags::default());
+		finish(&mut t);
+		let plan = analyze_rust_target_trim(&t, target, NOW, 7);
+		let named = |nodes: &[NodeId]| {
+			let mut names: Vec<_> = nodes.iter().map(|&n| t.node_name(n)).collect();
+			names.sort_unstable();
+			names
+		};
+		assert_eq!(named(&plan.intermediate_nodes), ["build", "deps", "my_app.dwp"]);
+		assert_eq!(named(&plan.program_nodes), ["my-app.exe", "plugin.dll"]);
+		assert!(!covered(&t, &plan.intermediate_nodes, plugin) && covered(&t, &plan.intermediate_nodes, symbols));
+		// Nobody built here for weeks, so the automatic choice is the same, and it never takes the programs.
+		assert_eq!(plan.dormant_profile_nodes, plan.intermediate_nodes);
+		assert_eq!(plan.default_nodes().0, plan.intermediate_nodes);
 	}
 
 	#[test]

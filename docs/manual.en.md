@@ -40,11 +40,17 @@ Yes. Each run writes a lossless JSONL audit log containing every item's `status`
 
 Suggestions are separated into three explicit trust tiers:
 
-- **Direct Basket Safe (regenerable caches)**: temporary files, GPU shader caches, Rust `target/`, and package/build caches. Active Rust `target/` directories modified within the last 7 days and `release` profiles are preserved during 1-click safe sweeps.
+- **Direct Basket Safe (regenerable caches)**: temporary files, GPU shader caches, Rust `target/`, and package/build caches. 1-click sweeps keep the dependencies of Rust `target/` directories built within the last 7 days, and always keep built programs.
 - **Human Review Tray (never auto-staged)**: `Downloads` installers, archives with extracted sibling folders, scattered document bundles, `Documents` game captures, and oversized `AppData` save warnings.
 - **External Tool Handoff**: `Windows.old` / Windows Update caches, `rustup` toolchains, `conda` environments, shared `.cargo/registry` caches, `Steam` `appmanifest_*.acf` references, and WSL2 `.vhdx` unreclaimed slack.
 
-Rust `target/` offers three strictly nested stages (**Level 1: incremental only ⊆ Level 2: + dormant profiles ⊆ Level 3: all build output**) showing both reclaimed and retained bytes side by side.
+Rust `target/` offers three levels.
+
+- **Level 1: incremental only** — the next build is a little slower, once.
+- **Level 2: keep programs** — built programs and the libraries next to them stay, so your apps still start. Intermediates, debug symbols, and `examples` go, and the next build starts from scratch.
+- **Level 3: all build output** — programs go, too. Used only when you pick it.
+
+Other files you put in `target/` stay at every level.
 
 </details>
 

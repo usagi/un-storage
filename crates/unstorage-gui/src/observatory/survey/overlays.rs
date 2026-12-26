@@ -330,13 +330,7 @@ impl State {
 			{
 				let (eligible_quick, quick_bytes) = if Self::is_rust_surgical(&d, nid) {
 					let plan = analyze_rust_target_trim(&d.t, nid, now, 7);
-					let ok = plan.dormant_profiles_bytes > 0 || plan.kept_active_profiles.is_empty();
-					let qb = if plan.dormant_profiles_bytes > 0 && plan.dormant_profiles_bytes < plan.full_clean_bytes {
-						plan.dormant_profiles_bytes
-					} else {
-						eff_bytes
-					};
-					(ok, qb)
+					(plan.dormant_profiles_bytes > 0, plan.dormant_profiles_bytes)
 				} else if ins.kind == InsightKind::RegenerableBuildOrAppCache {
 					let mt = d.t.mtime_unix_secs[nid.0 as usize];
 					(mt <= 0 || now.saturating_sub(mt) >= 7 * 86_400, eff_bytes)
@@ -889,17 +883,10 @@ impl State {
 			text(c, dx, cy + 2., dw, 11., p.accent, i18n::msg(Msg::DetailRustLevelsHeading), 0.);
 			cy += 20.;
 			let plan = analyze_rust_target_trim(&d.t, nid, now, 7);
-			let default_choice = if plan.dormant_profiles_bytes > plan.incremental_only_bytes {
-				1
-			} else if plan.incremental_only_bytes > 0 {
-				0
-			} else {
-				2
-			};
-			let choice = self.insight_scope_choice.get(&nid).copied().unwrap_or(default_choice);
+			let choice = self.rust_scope(nid, &plan);
 
 			let s1 = plan.incremental_only_bytes;
-			let s2 = plan.dormant_profiles_bytes.max(s1);
+			let s2 = plan.intermediate_bytes.max(s1);
 			let s3 = plan.full_clean_bytes.max(s2);
 			let segs = [s1, s2.saturating_sub(s1), s3.saturating_sub(s2)];
 			let grid = PixelGrid::new(c.geometry().2);

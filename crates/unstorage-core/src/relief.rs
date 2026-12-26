@@ -108,7 +108,7 @@ mod tests {
 	const NOW: i64 = 1_800_000_000;
 	const GIB: u64 = 1 << 30;
 
-	fn project(t: &mut ArenaTree, root: NodeId, name: &str, built: i64) -> [NodeId; 3] {
+	fn project(t: &mut ArenaTree, root: NodeId, name: &str, built: i64) -> [NodeId; 4] {
 		let dir = t.add_node(root, name, 0, 0, NOW, NodeFlags::IS_DIR);
 		t.add_node(dir, "Cargo.toml", 100, 4096, NOW, NodeFlags::default());
 		let target = t.add_node(dir, "target", 0, 0, built, NodeFlags::IS_DIR);
@@ -119,7 +119,7 @@ mod tests {
 		t.add_node(deps, "a.rlib", 9 * GIB, 9 * GIB, built, NodeFlags::default());
 		let inc = t.add_node(debug, "incremental", 0, 0, built, NodeFlags::IS_DIR);
 		t.add_node(inc, "a.bin", 2 * GIB, 2 * GIB, built, NodeFlags::default());
-		[target, debug, inc]
+		[target, debug, inc, deps]
 	}
 
 	#[test]
@@ -128,8 +128,8 @@ mod tests {
 		t.root_path = "C:/".into();
 		t.scanned_at_unix_secs = NOW;
 		let root = t.add_node(NodeId::NONE, "C:/", 0, 0, NOW, NodeFlags::IS_DIR);
-		let [_, _, busy_inc] = project(&mut t, root, "busy", NOW - 3600);
-		let [idle_target, idle_debug, idle_inc] = project(&mut t, root, "idle", NOW - 30 * 86_400);
+		let [_, _, busy_inc, _] = project(&mut t, root, "busy", NOW - 3600);
+		let [idle_target, idle_debug, idle_inc, idle_deps] = project(&mut t, root, "idle", NOW - 30 * 86_400);
 		t.rollup_subtree_sizes();
 		t.refine_semantic_categories(NOW, ColdDataPolicy::default());
 		let insights = discover_insights(&t, DiscoveryOptions::default());
@@ -143,10 +143,10 @@ mod tests {
 		let done = |n| n == busy_inc || n == idle_inc;
 		let second = plan_relief(&t, &insights, done).unwrap();
 		assert_eq!(second.step, ReliefStep::IdleOutput);
-		assert_eq!(second.nodes, [idle_debug]);
-		assert!(!second.nodes.contains(&idle_target));
+		assert_eq!(second.nodes, [idle_deps]);
+		assert!(!second.nodes.contains(&idle_target) && !second.nodes.contains(&idle_debug));
 
-		assert_eq!(plan_relief(&t, &insights, |n| done(n) || n == idle_debug), None);
+		assert_eq!(plan_relief(&t, &insights, |n| done(n) || n == idle_deps), None);
 	}
 
 	#[test]
