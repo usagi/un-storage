@@ -65,12 +65,12 @@ SOFTWARE.
 | cargo | un-packagemanager | 2.2.0 | MIT |
 | cargo | unicode-linebreak | 0.1.5 | Apache-2.0 |
 | cargo | unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 |
-| cargo | unstorage-core | 0.3.0 | MIT |
-| cargo | unstorage-gui | 0.3.0 | MIT |
-| cargo | unstorage-mcp | 0.3.0 | MIT |
-| cargo | unstorage-scan | 0.3.0 | MIT |
+| cargo | unstorage-core | 0.4.0 | MIT |
+| cargo | unstorage-gui | 0.4.0 | MIT |
+| cargo | unstorage-mcp | 0.4.0 | MIT |
+| cargo | unstorage-scan | 0.4.0 | MIT |
 | cargo | unuit | 2.0.0 | MIT |
-| cargo | unuit-canvas | 2.3.1 | MIT |
+| cargo | unuit-canvas | 2.3.2 | MIT |
 | cargo | unuit-line | 2.0.0 | MIT |
 | cargo | unuit-ui | 3.0.1 | MIT |
 | cargo | windows-link | 0.2.1 | MIT OR Apache-2.0 |
@@ -6696,7 +6696,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### unstorage-core 0.3.0 (cargo)
+### unstorage-core 0.4.0 (cargo)
 
 License: MIT
 
@@ -6722,7 +6722,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-gui 0.3.0 (cargo)
+### unstorage-gui 0.4.0 (cargo)
 
 License: MIT
 
@@ -6748,7 +6748,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-mcp 0.3.0 (cargo)
+### unstorage-mcp 0.4.0 (cargo)
 
 License: MIT
 
@@ -6774,7 +6774,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-scan 0.3.0 (cargo)
+### unstorage-scan 0.4.0 (cargo)
 
 License: MIT
 
@@ -6826,7 +6826,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unuit-canvas 2.3.1 (cargo)
+### unuit-canvas 2.3.2 (cargo)
 
 License: MIT
 
