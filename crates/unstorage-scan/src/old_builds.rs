@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use unstorage_core::say;
 
 use serde_json::Value;
 
@@ -34,12 +35,21 @@ pub fn find_old_builds(build: &Path) -> Result<Vec<PathBuf>, String> {
 		.parent()
 		.is_some_and(|p| p.join(".cargo-lock").is_file() || p.join(".cargo-build-lock").is_file());
 	if !in_profile || build.file_name().is_none_or(|n| n != "build") {
-		return Err(format!("`{}` は Cargo の build フォルダーではありません", build.display()));
+		return Err(say!(
+			"`{}` は Cargo の build フォルダーではありません",
+			"`{}` is not a build folder of Cargo",
+			build.display()
+		));
 	}
-	let versions = read_versions(build).map_err(|e| format!("cannot read `{}`: {e}", build.display()))?;
+	let versions = read_versions(build).map_err(|e| say!("`{}` を読めません: {e}", "cannot read `{}`: {e}", build.display()))?;
 	old_versions(&versions)
 		.map(|old| old.into_iter().map(|i| versions[i].folder.clone()).collect())
-		.ok_or_else(|| "Cargo の控えの形が分からないため、古い版を見分けられません".to_owned())
+		.ok_or_else(|| {
+			say!(
+				"Cargo の控えの形が分からないため、古い版を見分けられません",
+				"the records of Cargo have an unknown form, so old versions cannot be told apart"
+			)
+		})
 }
 
 fn read_versions(build: &Path) -> std::io::Result<Vec<Version>> {

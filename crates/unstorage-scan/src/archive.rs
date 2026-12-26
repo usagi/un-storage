@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use unstorage_core::say;
 
 use crate::disposal::Seen;
 use crate::executor::is_symlink_or_reparse;
@@ -71,7 +72,7 @@ pub(crate) fn copy_and_verify(source: &Path, destination: &Path, checked: &Seen)
 			for c in copy.copied.iter().filter(|c| c.is_in_place()) {
 				let _ = remove(&c.destination, c.is_file());
 			}
-			Err(format!("{e}。元はそのまま残しました"))
+			Err(say!("{e}。元はそのまま残しました", "{e}. The original stays as it was"))
 		}
 	}
 }
@@ -80,16 +81,28 @@ impl VerifiedCopy {
 	fn add(&mut self, source: &Path, destination: &Path, device: Option<u64>, checked: &Seen) -> Result<(), String> {
 		let meta = stat(source)?;
 		if is_symlink_or_reparse(&meta) || self::device(&meta) != device {
-			return Err(format!("リンクや別のドライブが中にあるため、写せません（{}）", source.display()));
+			return Err(say!(
+				"リンクや別のドライブが中にあるため、写せません（{}）",
+				"cannot be copied because it holds a link or another drive ({})",
+				source.display()
+			));
 		}
 		if !checked.covers(source, &meta) {
-			return Err(format!("確かめた後に増えたか、変わりました（{}）", source.display()));
+			return Err(say!(
+				"確かめた後に増えたか、変わりました（{}）",
+				"new or changed since the check ({})",
+				source.display()
+			));
 		}
 		// Names that differ only in case are one name on most Windows drives. Never write over the first one.
 		if fs::symlink_metadata(destination).is_ok() {
-			return Err(format!("同じ名前の物がもうあるため、写せません（{}）", destination.display()));
+			return Err(say!(
+				"同じ名前の物がもうあるため、写せません（{}）",
+				"something of that name is already there ({})",
+				destination.display()
+			));
 		}
-		let problem = |e| format!("写せませんでした（{}）: {e}", source.display());
+		let problem = |e| say!("写せませんでした（{}）: {e}", "could not be copied ({}): {e}", source.display());
 		if meta.is_dir() {
 			let before = state(source, &meta)?;
 			fs::create_dir(destination).map_err(problem)?;
@@ -121,7 +134,11 @@ impl VerifiedCopy {
 			arrived,
 		});
 		if done.map_err(problem)? != meta.len() || !is_complete {
-			return Err(format!("写した大きさが元と違います（{}）", source.display()));
+			return Err(say!(
+				"写した大きさが元と違います（{}）",
+				"the copy has another size than the original ({})",
+				source.display()
+			));
 		}
 		Ok(())
 	}
@@ -129,17 +146,29 @@ impl VerifiedCopy {
 	fn ensure_unchanged(&self, source: &Path) -> Result<(), String> {
 		for c in &self.copied {
 			if look(&c.source)? != c.before {
-				return Err(format!("写している間に元が変わりました（{}）", c.source.display()));
+				return Err(say!(
+					"写している間に元が変わりました（{}）",
+					"the original changed while it was copied ({})",
+					c.source.display()
+				));
 			}
 			if !c.is_in_place() {
-				return Err(format!("写した先が変わったか、無くなりました（{}）", c.destination.display()));
+				return Err(say!(
+					"写した先が変わったか、無くなりました（{}）",
+					"the copy changed or is gone ({})",
+					c.destination.display()
+				));
 			}
 		}
 		let now = count(source)?;
 		if now == self.copied.len() {
 			Ok(())
 		} else {
-			Err(format!("写している間に中身が増えたか減りました（{}）", source.display()))
+			Err(say!(
+				"写している間に中身が増えたか減りました（{}）",
+				"something came or went while it was copied ({})",
+				source.display()
+			))
 		}
 	}
 
@@ -167,7 +196,7 @@ fn remove(path: &Path, is_file: bool) -> std::io::Result<()> {
 }
 
 fn stat(path: &Path) -> Result<fs::Metadata, String> {
-	fs::symlink_metadata(path).map_err(|e| format!("確かめられません（{}）: {e}", path.display()))
+	fs::symlink_metadata(path).map_err(|e| say!("確かめられません（{}）: {e}", "cannot be checked ({}): {e}", path.display()))
 }
 
 fn look(path: &Path) -> Result<State, String> {
@@ -176,7 +205,7 @@ fn look(path: &Path) -> Result<State, String> {
 
 fn state(path: &Path, meta: &fs::Metadata) -> Result<State, String> {
 	if is_symlink_or_reparse(meta) {
-		return Err("リンクに変わっています".to_owned());
+		return Err(say!("リンクに変わっています", "it has become a link"));
 	}
 	let file = if meta.is_dir() {
 		None

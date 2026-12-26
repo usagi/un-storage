@@ -135,7 +135,7 @@ impl State {
 				VolumeBackingKind::VirtualDiskFile => i18n::msg(Msg::S0TagVhdx),
 			};
 			let id_note = vol.volume_identity.as_deref().map_or_else(String::new, |id| format!(" · {id}"));
-			let head = format!("[{badge}]  {}{id_note}", vol.entry.display_name);
+			let head = format!("[{badge}]  {}{id_note}", vol.display_name());
 			text(
 				c,
 				card.x + 14.,

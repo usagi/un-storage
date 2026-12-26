@@ -10,11 +10,13 @@ use std::fs::{self, File, TryLockError};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use unstorage_core::{CUSTODY_DIR_NAME, TEMP_IDLE_SECS, is_repository_mark, is_temp_name, is_temp_shelf, temp_depth, temp_inside};
+use unstorage_core::{
+	CUSTODY_DIR_NAME, TEMP_IDLE_SECS, is_repository_mark, is_temp_name, is_temp_shelf, pick, say, temp_depth, temp_inside,
+};
 
 use crate::archive::device;
 use crate::crew::share_work;
@@ -48,14 +50,46 @@ impl KeepReason {
 impl fmt::Display for KeepReason {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
-			Self::ChangedSinceScan(p) => write!(f, "走査の後に変わったため残しました。もう一度走査してください（{}）", p.display()),
-			Self::RecentlyUsed(p) => write!(f, "7日以内に使われたため残しました（{}）", p.display()),
-			Self::RepositoryInside(p) => write!(f, "中にバージョン管理の履歴があるため残しました（{}）", p.display()),
-			Self::SpecialEntry(p) => write!(f, "クラウド同期などの特別なファイルがあるため残しました（{}）", p.display()),
-			Self::CustodyInside(p) => write!(f, "預かり中の物が中にあるため残しました（{}）", p.display()),
-			Self::BuildRunning(p) => write!(f, "ビルド中のため残しました（{}）", p.display()),
-			Self::OtherFileSystem(p) => write!(f, "別のドライブが中にあるため残しました（{}）", p.display()),
-			Self::Unreadable(p) => write!(f, "中を確かめられないため残しました（{}）", p.display()),
+			Self::ChangedSinceScan(p) => f.write_str(&say!(
+				"走査の後に変わったため残しました。もう一度走査してください（{}）",
+				"kept because it changed after the scan. Please scan again ({})",
+				p.display()
+			)),
+			Self::RecentlyUsed(p) => f.write_str(&say!(
+				"7日以内に使われたため残しました（{}）",
+				"kept because it was used within the last 7 days ({})",
+				p.display()
+			)),
+			Self::RepositoryInside(p) => f.write_str(&say!(
+				"中にバージョン管理の履歴があるため残しました（{}）",
+				"kept because it contains version history ({})",
+				p.display()
+			)),
+			Self::SpecialEntry(p) => f.write_str(&say!(
+				"クラウド同期などの特別なファイルがあるため残しました（{}）",
+				"kept because it holds a special file, such as one of a cloud drive ({})",
+				p.display()
+			)),
+			Self::CustodyInside(p) => f.write_str(&say!(
+				"預かり中の物が中にあるため残しました（{}）",
+				"kept because it holds items in custody ({})",
+				p.display()
+			)),
+			Self::BuildRunning(p) => f.write_str(&say!(
+				"ビルド中のため残しました（{}）",
+				"kept because a build is running ({})",
+				p.display()
+			)),
+			Self::OtherFileSystem(p) => f.write_str(&say!(
+				"別のドライブが中にあるため残しました（{}）",
+				"kept because it holds another drive ({})",
+				p.display()
+			)),
+			Self::Unreadable(p) => f.write_str(&say!(
+				"中を確かめられないため残しました（{}）",
+				"kept because its contents cannot be checked ({})",
+				p.display()
+			)),
 		}
 	}
 }
@@ -68,7 +102,7 @@ pub(crate) struct Seen(HashSet<u64>);
 impl Seen {
 	/// Tells one state of one entry from every other. A large folder holds millions, so only digests are kept, and only
 	/// for this run.
-	fn digest(path: &Path, meta: &fs::Metadata) -> u64 {
+	pub(crate) fn digest(path: &Path, meta: &fs::Metadata) -> u64 {
 		let mut hasher = DefaultHasher::new();
 		path.as_os_str().hash(&mut hasher);
 		let is_folder = meta.is_dir();
@@ -84,8 +118,8 @@ impl Seen {
 		hasher.finish()
 	}
 
-	pub(crate) fn note(&mut self, path: &Path, meta: &fs::Metadata) {
-		self.0.insert(Self::digest(path, meta));
+	pub(crate) fn insert(&mut self, digest: u64) {
+		self.0.insert(digest);
 	}
 
 	pub(crate) fn covers(&self, path: &Path, meta: &fs::Metadata) -> bool {
@@ -94,18 +128,13 @@ impl Seen {
 
 	/// Notes everything at `path` as it is now. `None` when a part cannot be read.
 	pub(crate) fn look(path: &Path) -> Option<Self> {
-		let mut seen = Self::default();
-		let mut open = vec![path.to_path_buf()];
-		while let Some(path) = open.pop() {
-			let meta = fs::symlink_metadata(&path).ok()?;
-			seen.note(&path, &meta);
-			if meta.is_dir() && !is_symlink_or_reparse(&meta) {
-				for entry in fs::read_dir(&path).ok()? {
-					open.push(entry.ok()?.path());
-				}
-			}
-		}
-		Some(seen)
+		let seen = Mutex::new(Self::default());
+		look_at_all(path, |path, meta| {
+			let digest = Self::digest(path, meta);
+			lock(&seen).0.insert(digest);
+			Some(())
+		})?;
+		Some(seen.into_inner().unwrap_or_else(PoisonError::into_inner))
 	}
 
 	pub(crate) fn covers_all_of(&self, other: &Self) -> bool {
@@ -138,7 +167,10 @@ impl Disposal {
 	fn or_reason(self) -> Result<Self, String> {
 		if self.units.is_empty() {
 			let reason = self.kept.first();
-			return Err(reason.map_or_else(|| "整理できるものはありませんでした".to_owned(), ToString::to_string));
+			return Err(reason.map_or_else(
+				|| say!("整理できるものはありませんでした", "there was nothing to clean up"),
+				ToString::to_string,
+			));
 		}
 		Ok(self)
 	}
@@ -173,25 +205,35 @@ fn plan_old_builds(target: &Path, rule: Rule) -> Result<Disposal, String> {
 		}
 	}
 	if plan.units.is_empty() {
-		return Err(plan
-			.kept
-			.first()
-			.map_or_else(|| "古い版はもうありません".to_owned(), ToString::to_string));
+		return Err(plan.kept.first().map_or_else(
+			|| say!("古い版はもうありません", "there are no old versions left"),
+			ToString::to_string,
+		));
 	}
 	Ok(plan)
 }
 
-pub(crate) const NO_SCAN_TIME: &str = "走査した時刻が分からないため、何も動かしていません。もう一度走査してください";
+pub(crate) fn no_scan_time() -> String {
+	pick(
+		"走査した時刻が分からないため、何も動かしていません。もう一度走査してください",
+		"the time of the scan is unknown, so nothing was touched. Please scan again",
+	)
+	.to_owned()
+}
 
 /// Inspects `target` and returns what may be removed. Shared cache containers are judged child by child and stay themselves.
 pub(crate) fn plan_disposal(target: &Path, scanned: &Scanned, part: Part) -> Result<Disposal, String> {
 	let scanned_at_unix_secs = scanned.at_unix_secs;
 	if scanned_at_unix_secs <= 0 {
-		return Err(NO_SCAN_TIME.to_owned());
+		return Err(no_scan_time());
 	}
-	let meta = fs::symlink_metadata(target).map_err(|e| format!("cannot stat `{}`: {e}", target.display()))?;
+	let meta = fs::symlink_metadata(target).map_err(|e| say!("`{}` を確かめられません: {e}", "cannot stat `{}`: {e}", target.display()))?;
 	if is_symlink_or_reparse(&meta) {
-		return Err(format!("refusing cleanup on symlink or junction `{}`", target.display()));
+		return Err(say!(
+			"リンクのため残しました（`{}`）",
+			"refusing cleanup on symlink or junction `{}`",
+			target.display()
+		));
 	}
 	let name = target
 		.file_name()
@@ -222,7 +264,7 @@ pub(crate) fn plan_disposal(target: &Path, scanned: &Scanned, part: Part) -> Res
 		take(target, rule, &mut plan).map_err(|r| r.to_string())?;
 		return Ok(plan);
 	}
-	let entries = fs::read_dir(target).map_err(|e| format!("cannot read `{}`: {e}", target.display()))?;
+	let entries = fs::read_dir(target).map_err(|e| say!("`{}` を読めません: {e}", "cannot read `{}`: {e}", target.display()))?;
 	for entry in entries {
 		match entry {
 			Ok(entry) => {
@@ -310,7 +352,7 @@ fn keep_whole_folders_together(target: &Path, depth: usize, cutoff_unix_secs: i6
 /// builds waiting meanwhile.
 pub(crate) fn check_move(source: &Path, scanned: &Scanned) -> Result<(Vec<File>, Seen), String> {
 	if scanned.at_unix_secs <= 0 {
-		return Err(NO_SCAN_TIME.to_owned());
+		return Err(no_scan_time());
 	}
 	let path = source.to_string_lossy();
 	if temp_depth(&path).is_some() || temp_inside(&path).is_some() {
@@ -410,7 +452,34 @@ fn list_folder(folder: &Path, more: &mut Vec<Work>) -> std::io::Result<()> {
 	Ok(())
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+/// Calls `note` for `path` and everything in it, from several threads and in no particular order. Links are not followed.
+/// `None` when a part cannot be read, or once `note` returns `None`.
+pub(crate) fn look_at_all(path: &Path, note: impl Fn(&Path, &fs::Metadata) -> Option<()> + Sync) -> Option<()> {
+	let is_complete = AtomicBool::new(true);
+	let look = |work: Work, more: &mut Vec<Work>| -> Option<()> {
+		match work {
+			Work::Folder(folder) => list_folder(&folder, more).ok()?,
+			Work::Entries(entries) => {
+				for path in entries {
+					let meta = fs::symlink_metadata(&path).ok()?;
+					note(&path, &meta)?;
+					if meta.is_dir() && !is_symlink_or_reparse(&meta) {
+						more.push(Work::Folder(path));
+					}
+				}
+			}
+		}
+		Some(())
+	};
+	share_work(Work::Entries(vec![path.to_path_buf()]), |work, more| {
+		let is_read = look(work, more).is_some();
+		is_complete.fetch_and(is_read, Relaxed);
+		is_read
+	});
+	is_complete.into_inner().then_some(())
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 	m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -650,34 +719,54 @@ pub(crate) fn ensure_recycle_bin_fits(target: &Path, bytes: u64) -> Result<(), S
 			.creation_flags(CREATE_NO_WINDOW)
 			.output()
 			.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-			.map_err(|e| format!("cannot run {program}: {e}"))
+			.map_err(|e| say!("{program} を実行できません: {e}", "cannot run {program}: {e}"))
 	};
 	let raw = target.to_string_lossy();
 	let drive = raw
 		.trim_start_matches(r"\\?\")
 		.get(..2)
 		.filter(|d| d.ends_with(':'))
-		.ok_or_else(|| format!("`{}` はごみ箱のある場所ではないため、動かしていません", target.display()))?
+		.ok_or_else(|| {
+			say!(
+				"`{}` はごみ箱のある場所ではないため、動かしていません",
+				"there is no Recycle Bin where `{}` is, so it was not moved",
+				target.display()
+			)
+		})?
 		.to_owned();
 	let volume = run("mountvol.exe", &[&format!(r"{drive}\"), "/L"])?;
 	let guid = volume
 		.split_once('{')
 		.and_then(|(_, rest)| rest.split_once('}'))
 		.map(|(g, _)| g.to_owned())
-		.ok_or_else(|| format!("{drive} のごみ箱を確かめられないため、動かしていません"))?;
+		.ok_or_else(|| {
+			say!(
+				"{drive} のごみ箱を確かめられないため、動かしていません",
+				"the Recycle Bin of {drive} cannot be checked, so nothing was moved"
+			)
+		})?;
 	let limits = parse_bin_limits(&run("reg.exe", &["query", &format!(r"{BIT_BUCKET}\{{{guid}}}")])?);
 	if limits.nuke_on_delete {
-		return Err(format!("{drive} はごみ箱を使わない設定のため、動かしていません"));
+		return Err(say!(
+			"{drive} はごみ箱を使わない設定のため、動かしていません",
+			"{drive} is set to not use the Recycle Bin, so nothing was moved"
+		));
 	}
 	let root = PathBuf::from(format!(r"{drive}\"));
 	let capacity = limits
 		.max_bytes
 		.or_else(|| crate::volumes::query_volume_space(&root).map(|(total, _)| total / DEFAULT_SHARE))
-		.ok_or_else(|| format!("{drive} のごみ箱の上限を確かめられないため、動かしていません"))?;
+		.ok_or_else(|| {
+			say!(
+				"{drive} のごみ箱の上限を確かめられないため、動かしていません",
+				"the size limit of the Recycle Bin of {drive} cannot be checked, so nothing was moved"
+			)
+		})?;
 	let used = crate::executor::measure_recycle_bin_bytes(&root).unwrap_or(0);
 	if used.saturating_add(bytes) > capacity {
-		return Err(format!(
+		return Err(say!(
 			"ごみ箱に入りきらないため、動かしていません（必要 {}、残り {}）。ごみ箱を空にするか、別ドライブへ移してください",
+			"it does not fit in the Recycle Bin, so it was not moved (needs {}, {} left). Empty the Recycle Bin or move it to another drive",
 			unstorage_core::format_bytes(bytes),
 			unstorage_core::format_bytes(capacity.saturating_sub(used)),
 		));
@@ -744,7 +833,7 @@ mod tests {
 			assert!(
 				plan_disposal(item, &Scanned::on_disk(item, later), Part::Whole)
 					.unwrap_err()
-					.contains("ビルド中"),
+					.contains("a build is running"),
 				"{}",
 				item.display()
 			);
@@ -811,7 +900,7 @@ mod tests {
 			&sessions.join("done").join("work"),
 		] {
 			let refused = plan_disposal(picked, &Scanned::on_disk(picked, later), Part::Whole).unwrap_err();
-			assert!(refused.contains("7日以内"), "{refused}");
+			assert!(refused.contains("within the last 7 days"), "{refused}");
 		}
 
 		// Seen from a later day, only `live` was used since.
@@ -874,12 +963,12 @@ mod tests {
 			assert!(
 				plan_disposal(picked, &Scanned::on_disk(picked, later), Part::Whole)
 					.unwrap_err()
-					.contains("ビルド中")
+					.contains("a build is running")
 			);
 			assert!(
 				check_move(picked, &Scanned::on_disk(picked, later))
 					.unwrap_err()
-					.contains("ビルド中")
+					.contains("a build is running")
 			);
 		}
 		lock.unlock().unwrap();
@@ -947,7 +1036,7 @@ mod tests {
 		assert!(
 			plan_disposal(&p.build(), &Scanned::on_disk(&p.build(), later), Part::OldBuilds)
 				.unwrap_err()
-				.contains("ビルド中")
+				.contains("a build is running")
 		);
 	}
 
@@ -1028,7 +1117,7 @@ mod tests {
 			assert!(
 				plan_disposal(&item, &scanned, Part::Whole)
 					.unwrap_err()
-					.contains("走査の後に変わった")
+					.contains("changed after the scan")
 			);
 			assert!(check_move(&item, &scanned).is_err());
 			let away = fx.0.join("away");

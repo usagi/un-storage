@@ -4,15 +4,18 @@
 //! first rename, so an interrupted run never leaves a payload whose origin is unknown. Nothing here overwrites an
 //! existing file, and links are never followed.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value, json};
-use unstorage_core::CUSTODY_DIR_NAME;
+use unstorage_core::{CUSTODY_DIR_NAME, pick, say};
 
 use crate::archive::number;
-use crate::disposal::{Part, Seen, current_unix_secs, inspect, plan_disposal, remove_unit};
+use crate::disposal::{Part, Seen, current_unix_secs, inspect, lock, look_at_all, plan_disposal, remove_unit};
 use crate::executor::{is_symlink_or_reparse, refuse_protected_path};
 use crate::scanned::Scanned;
 
@@ -45,6 +48,30 @@ struct Held {
 	/// Every entry the digest was made from.
 	seen: Seen,
 	is_as_checked: bool,
+}
+
+/// What the digest of a held item takes from one entry besides its name.
+enum Facts {
+	/// Dates of folders change when a part in use is released later, so only files carry one.
+	Folder,
+	/// Size, both dates, and the number.
+	File([Vec<u8>; 4]),
+}
+
+impl Facts {
+	fn of(path: &Path, meta: &fs::Metadata) -> Option<Self> {
+		if meta.is_dir() && !is_symlink_or_reparse(meta) {
+			return Some(Self::Folder);
+		}
+		let nanos = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+		Some(Self::File([
+			meta.len().to_le_bytes().to_vec(),
+			nanos(meta.modified().ok()?).to_le_bytes().to_vec(),
+			meta.created().map_or(0, nanos).to_le_bytes().to_vec(),
+			// Another file may have all of the above in common. On drives without numbers, that has to do.
+			number(path, meta).unwrap_or(0).to_le_bytes().to_vec(),
+		]))
+	}
 }
 
 /// Whether nothing is there. A path that cannot be read is something.
@@ -109,34 +136,37 @@ impl CustodyEntry {
 			if is_gone(&stored) {
 				continue;
 			}
-			let mut open = vec![stored.clone()];
-			while let Some(path) = open.pop() {
-				let meta = fs::symlink_metadata(&path).ok()?;
-				held.seen.note(&path, &meta);
+			let is_as_checked = AtomicBool::new(true);
+			let found = Mutex::new(Vec::new());
+			look_at_all(&stored, |path, meta| {
 				let below = path.strip_prefix(&stored).ok()?;
 				let origin = if below.as_os_str().is_empty() {
 					unit.clone()
 				} else {
 					unit.join(below)
 				};
-				held.is_as_checked &= checked.is_none_or(|seen| seen.covers(&origin, &meta));
+				is_as_checked.fetch_and(checked.is_none_or(|seen| seen.covers(&origin, meta)), Relaxed);
+				let one = (path.to_path_buf(), Seen::digest(path, meta), Facts::of(path, meta)?);
+				lock(&found).push(one);
+				Some(())
+			})?;
+			held.is_as_checked &= is_as_checked.into_inner();
+			// The threads find things in any order, but the digest needs always the same one.
+			let mut inside: HashMap<PathBuf, Vec<(PathBuf, Facts)>> = HashMap::new();
+			for (path, digest, facts) in found.into_inner().unwrap_or_else(PoisonError::into_inner) {
+				held.seen.insert(digest);
+				inside.entry(path.parent()?.to_path_buf()).or_default().push((path, facts));
+			}
+			let mut open = inside.remove(&self.slot(i))?;
+			while let Some((path, facts)) = open.pop() {
 				add(path.strip_prefix(&self.dir).ok()?.as_os_str().as_encoded_bytes());
-				if meta.is_dir() && !is_symlink_or_reparse(&meta) {
-					let mut inside: Vec<PathBuf> = fs::read_dir(&path)
-						.ok()?
-						.map(|e| e.map(|e| e.path()))
-						.collect::<std::io::Result<_>>()
-						.ok()?;
-					inside.sort();
-					open.extend(inside);
-				} else {
-					// Dates of folders change when a part in use is released later, so only files carry one.
-					let nanos = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-					add(&meta.len().to_le_bytes());
-					add(&nanos(meta.modified().ok()?).to_le_bytes());
-					add(&meta.created().map_or(0, nanos).to_le_bytes());
-					// Another file may have all of the above in common. On drives without numbers, that has to do.
-					add(&number(&path, &meta).unwrap_or(0).to_le_bytes());
+				if let Facts::File(numbers) = facts {
+					for n in &numbers {
+						add(n);
+					}
+				} else if let Some(mut entries) = inside.remove(&path) {
+					entries.sort_by(|a, b| a.0.cmp(&b.0));
+					open.append(&mut entries);
 				}
 			}
 		}
@@ -221,7 +251,11 @@ impl CustodyStore {
 		let mut plan = plan_disposal(target, scanned, part)?;
 		let root = self.root_for(target)?;
 		if root.starts_with(target) {
-			return Err(format!("`{}` には預かり場所が入っているため、動かしていません", target.display()));
+			return Err(say!(
+				"`{}` には預かり場所が入っているため、動かしていません",
+				"`{}` contains the custody folder, so nothing was moved",
+				target.display()
+			));
 		}
 		let now = current_unix_secs();
 		let mut entry = CustodyEntry {
@@ -258,8 +292,9 @@ impl CustodyStore {
 		}
 		if locked_count == entry.units.len() {
 			discard_empty_entry(&entry);
-			return Err(format!(
+			return Err(say!(
 				"`{}` は使用中のため預かれませんでした: {}",
+				"`{}` is in use and could not be put in custody: {}",
 				target.display(),
 				first_error.unwrap_or_default()
 			));
@@ -308,13 +343,14 @@ impl CustodyStore {
 		self.ensure_owned(entry)?;
 		let parts = entry.present();
 		if parts.is_empty() {
-			return Err("預かった物が見つかりません".to_owned());
+			return Err(say!("預かった物が見つかりません", "the item in custody was not found"));
 		}
 		let mut problems = Vec::new();
 		for (i, stored, original) in parts {
 			if fs::symlink_metadata(original).is_ok() {
-				problems.push(format!(
+				problems.push(say!(
 					"元の場所に新しい物があるため、預かったままにしました（{}）",
+					"something new is in its original place, so it stays in custody ({})",
 					original.display()
 				));
 				continue;
@@ -327,7 +363,11 @@ impl CustodyStore {
 				Ok(()) => {
 					let _ = fs::remove_dir(entry.slot(i));
 				}
-				Err(e) => problems.push(format!("戻せませんでした（{}）: {e}", original.display())),
+				Err(e) => problems.push(say!(
+					"戻せませんでした（{}）: {e}",
+					"could not be moved back ({}): {e}",
+					original.display()
+				)),
 			}
 		}
 		if entry.present().is_empty() {
@@ -336,7 +376,7 @@ impl CustodyStore {
 		if let Some(first) = problems.first() {
 			entry.clone().keep();
 			return Err(if problems.len() > 1 {
-				format!("{first} ほか {} 件", problems.len() - 1)
+				say!("{first} ほか {} 件", "{first}, and {} more", problems.len() - 1)
 			} else {
 				first.clone()
 			});
@@ -349,9 +389,13 @@ impl CustodyStore {
 	/// # Errors
 	/// Returns a reason when the entry does not belong to this store, or when it cannot be read completely.
 	pub fn release(&self, entry: &CustodyEntry) -> Result<ReleaseReport, String> {
-		let now = entry
-			.look(None)
-			.ok_or_else(|| format!("`{}` の中に読めない物があるため、消していません", entry.original.display()))?;
+		let now = entry.look(None).ok_or_else(|| {
+			say!(
+				"`{}` の中に読めない物があるため、消していません",
+				"something in `{}` cannot be read, so nothing was deleted",
+				entry.original.display()
+			)
+		})?;
 		self.release_seen(entry, &now.seen)
 	}
 
@@ -410,14 +454,23 @@ impl CustodyStore {
 			},
 			_ => None,
 		};
-		let drive = drive_of(target).ok_or_else(|| format!("`{}` のある場所では預かれないため、動かしていません", target.display()))?;
+		let drive = drive_of(target).ok_or_else(|| {
+			say!(
+				"`{}` のある場所では預かれないため、動かしていません",
+				"nothing can be held where `{}` is, so it was not moved",
+				target.display()
+			)
+		})?;
 		if drive_of(&self.home) == Some(drive) {
 			return Ok(self.home_root());
 		}
 		let user = std::env::var("USERNAME")
 			.ok()
 			.filter(|u| !u.is_empty() && !u.contains(['/', '\\', ':']) && u != "." && u != "..")
-			.ok_or("利用者の名前が分からないため、預かり場所を作れません")?;
+			.ok_or(pick(
+				"利用者の名前が分からないため、預かり場所を作れません",
+				"the user name is unknown, so there is no custody folder",
+			))?;
 		Ok(PathBuf::from(format!(r"{drive}:\")).join(CUSTODY_DIR_NAME).join(user))
 	}
 
@@ -426,9 +479,12 @@ impl CustodyStore {
 	fn root_for(&self, target: &Path) -> Result<PathBuf, String> {
 		use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 		let nearest = |p: &Path| p.ancestors().find_map(|a| fs::metadata(a).ok());
-		let home = nearest(&self.home).ok_or("預かり場所のあるドライブを確かめられません")?;
+		let home = nearest(&self.home).ok_or(pick(
+			"預かり場所のあるドライブを確かめられません",
+			"the drive of the custody folder cannot be checked",
+		))?;
 		let device = fs::symlink_metadata(target)
-			.map_err(|e| format!("`{}` を確かめられません: {e}", target.display()))?
+			.map_err(|e| say!("`{}` を確かめられません: {e}", "`{}` cannot be checked: {e}", target.display()))?
 			.dev();
 		if device == home.dev() {
 			return Ok(self.home_root());
@@ -437,7 +493,13 @@ impl CustodyStore {
 			.ancestors()
 			.take_while(|a| fs::symlink_metadata(a).is_ok_and(|m| m.dev() == device))
 			.last()
-			.ok_or_else(|| format!("`{}` のあるドライブを確かめられません", target.display()))?;
+			.ok_or_else(|| {
+				say!(
+					"`{}` のあるドライブを確かめられません",
+					"the drive of `{}` cannot be checked",
+					target.display()
+				)
+			})?;
 		// Nobody else may look into it or put anything there, even at the top of a shared `/tmp`.
 		let root = top.join(format!("{CUSTODY_DIR_NAME}-{}", home.uid())).join(CUSTODY_DIR_NAME);
 		let own = root.parent().unwrap_or(&root);
@@ -446,8 +508,9 @@ impl CustodyStore {
 		if is_private {
 			Ok(root)
 		} else {
-			Err(format!(
+			Err(say!(
 				"`{}` に預かり場所を作れないため、動かしていません。別ドライブへ移すか、完全に削除してください",
+				"no custody folder can be made in `{}`, so nothing was moved. Move it to another drive or delete it permanently",
 				top.display()
 			))
 		}
@@ -470,11 +533,14 @@ impl CustodyStore {
 		if self.known_roots().iter().any(|r| r == root) {
 			return Ok(());
 		}
-		let line = root.to_str().ok_or("預かり場所の名前を記録できません")?;
+		let line = root.to_str().ok_or(pick(
+			"預かり場所の名前を記録できません",
+			"the name of the custody folder cannot be recorded",
+		))?;
 		fs::create_dir_all(&self.home)
 			.and_then(|()| fs::OpenOptions::new().create(true).append(true).open(self.home.join(ROOTS_FILE)))
 			.and_then(|mut f| writeln!(f, "{line}"))
-			.map_err(|e| format!("預かり場所を記録できません: {e}"))
+			.map_err(|e| say!("預かり場所を記録できません: {e}", "the custody folder cannot be recorded: {e}"))
 	}
 
 	/// Refuses anything that is not a plain folder directly below a known root, so a redirected folder is never emptied.
@@ -489,22 +555,42 @@ impl CustodyStore {
 		if parent_known && plain {
 			Ok(())
 		} else {
-			Err(format!("`{}` は預かり場所として確かめられません", entry.dir.display()))
+			Err(say!(
+				"`{}` は預かり場所として確かめられません",
+				"`{}` is not a known custody folder",
+				entry.dir.display()
+			))
 		}
 	}
 }
 
 fn create_entry_dir(root: &Path, now: i64) -> Result<PathBuf, String> {
-	fs::create_dir_all(root).map_err(|e| format!("預かり場所 `{}` を作れません: {e}", root.display()))?;
+	fs::create_dir_all(root).map_err(|e| {
+		say!(
+			"預かり場所 `{}` を作れません: {e}",
+			"the custody folder `{}` cannot be made: {e}",
+			root.display()
+		)
+	})?;
 	for seq in 0..10_000_u32 {
 		let dir = root.join(format!("{now}-{seq}"));
 		match fs::create_dir(&dir) {
 			Ok(()) => return Ok(dir),
 			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-			Err(e) => return Err(format!("預かり場所 `{}` に書けません: {e}", root.display())),
+			Err(e) => {
+				return Err(say!(
+					"預かり場所 `{}` に書けません: {e}",
+					"cannot write to the custody folder `{}`: {e}",
+					root.display()
+				));
+			}
 		}
 	}
-	Err(format!("預かり場所 `{}` に空きの番号がありません", root.display()))
+	Err(say!(
+		"預かり場所 `{}` に空きの番号がありません",
+		"the custody folder `{}` has no free number",
+		root.display()
+	))
 }
 
 /// Removes the record and the now empty folders. Non-recursive on purpose: anything unexpected keeps its folder.
@@ -521,9 +607,13 @@ fn discard_empty_entry(entry: &CustodyEntry) {
 
 fn write_record(entry: &CustodyEntry) -> Result<(), String> {
 	let as_text = |p: &Path| {
-		p.to_str()
-			.map(str::to_owned)
-			.ok_or_else(|| format!("名前を記録できないため、動かしていません（{}）", p.display()))
+		p.to_str().map(str::to_owned).ok_or_else(|| {
+			say!(
+				"名前を記録できないため、動かしていません（{}）",
+				"the name cannot be recorded, so it was not moved ({})",
+				p.display()
+			)
+		})
 	};
 	let units = entry.units.iter().map(|u| as_text(u)).collect::<Result<Vec<_>, _>>()?;
 	let record = json!({
@@ -545,7 +635,10 @@ fn write_record(entry: &CustodyEntry) -> Result<(), String> {
 		.and_then(|()| fs::rename(&partial, entry.dir.join(RECORD_FILE)));
 	written.map_err(|e| {
 		let _ = fs::remove_file(&partial);
-		format!("預かりの記録を書けないため、動かしていません: {e}")
+		say!(
+			"預かりの記録を書けないため、動かしていません: {e}",
+			"the custody record cannot be written, so nothing was moved: {e}"
+		)
 	})
 }
 
@@ -674,6 +767,52 @@ mod tests {
 		assert_eq!(fx.store.release_due(current_unix_secs() + 8 * 86_400), ReleaseReport::default());
 		assert!(fx.store.entries()[0].kept);
 		assert_eq!(fx.store.release(&fx.store.entries()[0]).unwrap().released.len(), 1);
+	}
+
+	/// The digest as earlier versions made it. Items they hold must still count as unchanged.
+	fn seal_in_order(entry: &CustodyEntry) -> u64 {
+		let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+		let mut add = |bytes: &[u8]| {
+			for &b in bytes.iter().chain(&[0xff]) {
+				hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+			}
+		};
+		for (_, stored, _) in entry.present() {
+			let mut open = vec![stored];
+			while let Some(path) = open.pop() {
+				add(path.strip_prefix(&entry.dir).unwrap().as_os_str().as_encoded_bytes());
+				let meta = fs::symlink_metadata(&path).unwrap();
+				if meta.is_dir() {
+					let mut inside: Vec<PathBuf> = fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()).collect();
+					inside.sort();
+					open.extend(inside);
+				} else {
+					let nanos = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+					add(&meta.len().to_le_bytes());
+					add(&nanos(meta.modified().unwrap()).to_le_bytes());
+					add(&meta.created().map_or(0, nanos).to_le_bytes());
+					add(&number(&path, &meta).unwrap_or(0).to_le_bytes());
+				}
+			}
+		}
+		hash
+	}
+
+	#[test]
+	fn the_digest_does_not_depend_on_the_order_of_the_threads() {
+		let fx = Fixture::new("order");
+		for folder in 0..60 {
+			let at = fx.cache().join(format!("d{}", folder % 7)).join(format!("s{folder}"));
+			fs::create_dir_all(at.join("empty")).unwrap();
+			for file in 0..if folder == 5 { 300 } else { 9 } {
+				fs::write(at.join(format!("f{file}.o")), "x").unwrap();
+			}
+			fs::write(at.with_extension("txt"), "beside").unwrap();
+		}
+		let entry = fx.hold();
+		assert!(!entry.kept);
+		assert_eq!(entry.seal, Some(seal_in_order(&entry)));
+		assert!(entry.unchanged().is_some());
 	}
 
 	#[test]

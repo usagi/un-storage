@@ -883,6 +883,23 @@ impl State {
 		}
 	}
 
+	/// Findings and reasons are worded when they are made, so they are made anew once another language is chosen.
+	fn say_again(&mut self) {
+		self.notice.clear();
+		let Some(old) = self.data.clone() else {
+			return;
+		};
+		let new = old.with_recomputed_insights(self.exclude_dot_dirs);
+		self.basket.reword(|item| {
+			let finding = |i: &DiscoveryInsight| i.factual_title == item.reason;
+			new.insights
+				.get(old.insights.iter().position(finding)?)
+				.map(|i| i.factual_title.clone())
+		});
+		self.data = Some(new);
+		self.refresh_basket_visuals();
+	}
+
 	fn refresh_basket_visuals(&mut self) {
 		self.cached_plan = None;
 		self.basket_exact.clear();
@@ -2642,7 +2659,10 @@ impl State {
 				self.visual_tier = t.clamp(1, 3);
 				self.persist_settings();
 			}
-			Lang => i18n::cycle(),
+			Lang => {
+				i18n::cycle();
+				self.say_again();
+			}
 			Unpm => match unpm::launch_bundled_manager() {
 				Ok(msg) | Err(msg) => self.notice = msg,
 			},

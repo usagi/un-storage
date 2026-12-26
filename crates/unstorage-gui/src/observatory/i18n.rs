@@ -12,6 +12,7 @@ use std::{
 		atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 	},
 };
+use unstorage_core::lang::{detect_os_locale, locale_tag_is_ja, use_japanese};
 use unuit_ui::i18n::Catalog;
 
 macro_rules! messages {
@@ -438,42 +439,6 @@ messages! {
 	NoticeVhdxCompactedFmt => ("notice.vhdx_done", "VHDX compacted! Reclaimed +%{gained} (%{before} -> %{after}). Free space is now %{free}.", "VHDX 仮想ディスクの圧縮が完了しました！ ＋%{gained} 縮小（%{before} → %{after}）・現在の空き容量: %{free}"),
 }
 
-fn detect_os_locale() -> String {
-	if let Some(val) = ["LC_ALL", "LC_MESSAGES", "LANG"]
-		.into_iter()
-		.filter_map(|k| env::var(k).ok())
-		.find(|v| !v.trim().is_empty())
-	{
-		return val;
-	}
-	#[cfg(windows)]
-	{
-		use std::os::windows::process::CommandExt;
-		use std::process::Command;
-		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-		if let Ok(out) = Command::new("reg")
-			.args(["query", r"HKCU\Control Panel\International", "/v", "LocaleName"])
-			.creation_flags(CREATE_NO_WINDOW)
-			.output()
-			&& out.status.success()
-		{
-			let s = String::from_utf8_lossy(&out.stdout);
-			if let Some(tok) = s.split_whitespace().last() {
-				return tok.to_owned();
-			}
-		}
-	}
-	"en-US".to_owned()
-}
-
-#[must_use]
-pub fn locale_tag_is_ja(raw: &str) -> bool {
-	raw.trim()
-		.split(['-', '_', '.', '@'])
-		.next()
-		.is_some_and(|lang| lang.eq_ignore_ascii_case("ja"))
-}
-
 fn preference_file_path() -> io::Result<PathBuf> {
 	#[cfg(windows)]
 	let base = env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -543,6 +508,12 @@ static JA_FONT_AVAILABLE: AtomicBool = AtomicBool::new(true);
 
 pub fn set_japanese_font_available(avail: bool) {
 	JA_FONT_AVAILABLE.store(avail, Relaxed);
+	tell_the_rest();
+}
+
+/// Reasons and findings come from the other crates, which know only this much about languages.
+fn tell_the_rest() {
+	use_japanese(is_ja());
 }
 
 pub fn init() {
@@ -550,6 +521,7 @@ pub fn init() {
 	if !system_has_cjk_font() {
 		JA_FONT_AVAILABLE.store(false, Relaxed);
 	}
+	tell_the_rest();
 }
 
 fn system_has_cjk_font() -> bool {
@@ -644,6 +616,7 @@ pub fn cycle() {
 	};
 	(*guard).clone_from(&next);
 	drop(guard);
+	tell_the_rest();
 
 	if let Ok(path) = preference_file_path() {
 		if let Some(parent) = path.parent() {
@@ -693,4 +666,5 @@ pub fn diagnostic_note() -> Option<String> {
 #[cfg(test)]
 pub fn set_pref_for_test(mode: usize) {
 	TEST_OVERRIDE.store(mode, Relaxed);
+	tell_the_rest();
 }

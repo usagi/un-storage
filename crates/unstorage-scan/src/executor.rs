@@ -14,9 +14,12 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+#[cfg(any(windows, test))]
+use unstorage_core::pick;
 use unstorage_core::{
 	ArenaTree, CUSTODY_DIR_NAME, CleanupBasket, NodeFlags, PlannedAction, TEMP_IDLE_SECS, foreign_in_build, format_bytes, is_temp_name,
 	plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath},
+	say,
 };
 
 use crate::archive::{Moved, copy_and_verify};
@@ -146,7 +149,10 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 			issues.push(PlanIssue {
 				severity: PlanIssueSeverity::Blocker,
 				kind: PlanIssueKind::ProtectedSubtree,
-				message: "Protected system or VCS (.git) subtree cannot be modified.".to_owned(),
+				message: say!(
+					"保護されたシステム領域か、バージョン管理 (.git) の中のため変更できません。",
+					"Protected system or VCS (.git) subtree cannot be modified."
+				),
 			});
 		}
 
@@ -170,8 +176,9 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 				issues.push(PlanIssue {
 					severity: PlanIssueSeverity::Blocker,
 					kind: PlanIssueKind::ContainsForeignFiles { bytes },
-					message: format!(
+					message: say!(
 						"ビルド以外のファイル（{}）が中にあるため、まとめては消せません。候補の画面でビルド分だけを選んでください。",
+						"It holds {} of files that no build made, so it cannot go as a whole. Pick only the build output under Suggestions.",
 						format_bytes(bytes)
 					),
 				});
@@ -184,20 +191,26 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 					issues.push(PlanIssue {
 						severity: PlanIssueSeverity::Blocker,
 						kind: PlanIssueKind::VirtualGuestPathNotDirectlyMovable,
-						message: "VHDX の未回収余白はファイル移動ではなく仮想ディスク圧縮（VHDX シュリンク）で回収します。".to_owned(),
+						message: say!(
+							"VHDX の未回収余白はファイル移動ではなく仮想ディスク圧縮（VHDX シュリンク）で回収します。",
+							"Unused space in a virtual disk comes back by compacting the disk, not by moving files."
+						),
 					});
 				} else if fs::symlink_metadata(&vhdx_file).is_err() {
 					issues.push(PlanIssue {
 						severity: PlanIssueSeverity::Warning,
 						kind: PlanIssueKind::MissingOnDisk,
-						message: "Path no longer exists on disk.".to_owned(),
+						message: say!("もうディスク上にありません。", "Path no longer exists on disk."),
 					});
 				}
 			} else {
 				issues.push(PlanIssue {
 					severity: PlanIssueSeverity::Blocker,
 					kind: PlanIssueKind::VirtualGuestPathNotDirectlyMovable,
-					message: "圧縮対象の .vhdx ファイルパスを特定できませんでした。".to_owned(),
+					message: say!(
+						"圧縮対象の .vhdx ファイルパスを特定できませんでした。",
+						"The .vhdx file to compact could not be found."
+					),
 				});
 			}
 		} else if let Some((vhdx_host_path, guest_path)) = parse_wsl_virtual_target(&src_str, &tree.root_path) {
@@ -213,7 +226,10 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 				issues.push(PlanIssue {
 					severity: PlanIssueSeverity::Blocker,
 					kind: PlanIssueKind::ProtectedSubtree,
-					message: "7日以内に使われた一時ファイルが中にあるため残します。".to_owned(),
+					message: say!(
+						"7日以内に使われた一時ファイルが中にあるため残します。",
+						"It stays because temporary files in it were used within the last 7 days."
+					),
 				});
 			} else if let Err(msg) = resolve_wsl_distro_for_vhdx(&vhdx_host_path) {
 				issues.push(PlanIssue {
@@ -229,8 +245,10 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 					issues.push(PlanIssue {
 						severity: PlanIssueSeverity::Blocker,
 						kind: PlanIssueKind::SameVolumeArchiveZeroGain { volume_identity: src_vol },
-						message: "Archive destination is on the same physical volume as the VHDX image (0 B net free space gained)."
-							.to_owned(),
+						message: say!(
+							"移動先が仮想ディスク (.vhdx) と同じドライブのため、空きは増えません。",
+							"Archive destination is on the same physical volume as the VHDX image (0 B net free space gained)."
+						),
 					});
 				}
 				let entry = archive_demands.entry(destination_root.clone()).or_insert(0);
@@ -240,7 +258,10 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 			issues.push(PlanIssue {
 				severity: PlanIssueSeverity::Blocker,
 				kind: PlanIssueKind::VirtualGuestPathNotDirectlyMovable,
-				message: "仮想ディスク内部のパスを特定できなかったためスキップします。".to_owned(),
+				message: say!(
+					"仮想ディスク内部のパスを特定できなかったためスキップします。",
+					"The path inside the virtual disk could not be determined, so it is skipped."
+				),
 			});
 		} else {
 			let src_path = Path::new(&src_str);
@@ -249,7 +270,7 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 					issues.push(PlanIssue {
 						severity: PlanIssueSeverity::Warning,
 						kind: PlanIssueKind::MissingOnDisk,
-						message: "Path no longer exists on disk.".to_owned(),
+						message: say!("もうディスク上にありません。", "Path no longer exists on disk."),
 					});
 				}
 				Ok(meta) => {
@@ -257,7 +278,10 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 						issues.push(PlanIssue {
 							severity: PlanIssueSeverity::Blocker,
 							kind: PlanIssueKind::UnexpectedReparsePoint,
-							message: "Target is a symbolic link or reparse junction on disk; refusing traversal.".to_owned(),
+							message: say!(
+								"リンクのため、中をたどらずに残します。",
+								"Target is a symbolic link or reparse junction on disk; refusing traversal."
+							),
 						});
 					}
 					let disk_mtime = extract_mtime_secs(&meta);
@@ -268,7 +292,10 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 								scanned_at_unix_secs: tree.scanned_at_unix_secs,
 								current_mtime_unix_secs: disk_mtime,
 							},
-							message: "Target was modified after snapshot scan; rescan before cleanup.".to_owned(),
+							message: say!(
+								"走査の後に変わっています。もう一度走査してください。",
+								"Target was modified after snapshot scan; rescan before cleanup."
+							),
 						});
 					}
 
@@ -280,7 +307,10 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 							issues.push(PlanIssue {
 								severity: PlanIssueSeverity::Blocker,
 								kind: PlanIssueKind::SameVolumeArchiveZeroGain { volume_identity: src_vol },
-								message: "Archive destination is on the same physical volume (0 B net free space gained).".to_owned(),
+								message: say!(
+									"移動先が同じドライブのため、空きは増えません。",
+									"Archive destination is on the same physical volume (0 B net free space gained)."
+								),
 							});
 						}
 						let entry = archive_demands.entry(destination_root.clone()).or_insert(0);
@@ -321,7 +351,10 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 							required_bytes: required,
 							available_bytes: free_bytes,
 						},
-						message: format!("Archive destination `{dest_root}` has {free_bytes} B free, less than required {required} B."),
+						message: say!(
+							"移動先 `{dest_root}` の空きが足りません（空き {free_bytes} B、必要 {required} B）。",
+							"Archive destination `{dest_root}` has {free_bytes} B free, less than required {required} B."
+						),
 					});
 				}
 			}
@@ -417,7 +450,10 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 				failed_untouched_count += 1;
 				outcomes.push(ItemOutcome::FailedUntouched {
 					source_path: src_path,
-					error: "圧縮対象の .vhdx ファイルパスを解決できませんでした".to_owned(),
+					error: say!(
+						"圧縮対象の .vhdx ファイルパスを解決できませんでした",
+						"the .vhdx file to compact could not be found"
+					),
 				});
 			}
 			continue;
@@ -456,7 +492,12 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 						let unc_src = PathBuf::from(format!(r"\\wsl.localhost\{distro}\{clean_rel}"));
 						let dst_path = Path::new(destination_root).join("WSL2").join(&distro).join(&clean_rel);
 						// Noted before the last look at the dates, so whatever comes later is on neither side.
-						let checked = Seen::look(&unc_src).ok_or_else(|| format!("`{guest_path}` の中に読めない物があるため残しました"))?;
+						let checked = Seen::look(&unc_src).ok_or_else(|| {
+							say!(
+								"`{guest_path}` の中に読めない物があるため残しました",
+								"kept because something in `{guest_path}` cannot be read"
+							)
+						})?;
 						let builds_wait = hold_wsl_guest_path(&distro, &guest_path, plan.scanned_at_unix_secs)?;
 						let moved = move_wsl_unc_to_archive(&unc_src, &dst_path, &guest_path, &checked)?;
 						drop(builds_wait);
@@ -470,7 +511,12 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 							left_count,
 						});
 					}
-					PlannedAction::RemoveOldBuilds => return Err("WSL の中の古い版は、まだ見分けられません".to_owned()),
+					PlannedAction::RemoveOldBuilds => {
+						return Err(say!(
+							"WSL の中の古い版は、まだ見分けられません",
+							"old versions inside WSL cannot be told apart yet"
+						));
+					}
 					PlannedAction::CompactVhdxSlack => {
 						skipped_blocked_count += 1;
 						outcomes.push(ItemOutcome::ManualVhdxCompactionRequired {
@@ -496,7 +542,7 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 			failed_untouched_count += 1;
 			outcomes.push(ItemOutcome::FailedUntouched {
 				source_path: src_path,
-				error: crate::disposal::NO_SCAN_TIME.to_owned(),
+				error: crate::disposal::no_scan_time(),
 			});
 			continue;
 		}
@@ -531,7 +577,12 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 			}
 			PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds if mode == ExecutionMode::HoldInCustody => {
 				let held = CustodyStore::for_user()
-					.ok_or_else(|| "預かり場所を決められないため、動かしていません".to_owned())
+					.ok_or_else(|| {
+						say!(
+							"預かり場所を決められないため、動かしていません",
+							"there is no place for custody, so nothing was moved"
+						)
+					})
 					.and_then(|store| store.hold_part(&src_path, &scanned, part));
 				match held {
 					Ok(done) => {
@@ -756,8 +807,9 @@ pub fn empty_system_recycle_bin(drive_or_root: &Path) -> Result<u64, String> {
 
 		let after_bytes = sum_dir_bytes_skipping_desktop_ini(&bin_root);
 		if before_bytes > (16 << 20) && after_bytes >= before_bytes {
-			return Err(format!(
-				"{upper}: ドライブのごみ箱を空にできませんでした。使用中か、ほかの利用者の物です"
+			return Err(say!(
+				"{upper}: ドライブのごみ箱を空にできませんでした。使用中か、ほかの利用者の物です",
+				"The Recycle Bin of {upper}: could not be emptied. It is in use or belongs to another user"
 			));
 		}
 		Ok(after_bytes)
@@ -817,14 +869,20 @@ pub fn parse_wsl_virtual_target(source_path: &str, tree_root_path: &str) -> Opti
 /// Returns a descriptive reason if `guest_path` points to a protected Linux/host/VCS boundary.
 pub fn validate_wsl_guest_delete_path(guest_path: &str) -> Result<(), String> {
 	if !guest_path.starts_with('/') || guest_path.contains(['\0', '\n', '\r']) {
-		return Err(format!("invalid WSL guest path `{guest_path}`"));
+		return Err(say!(
+			"WSL の中のパスとして正しくありません（`{guest_path}`）",
+			"invalid WSL guest path `{guest_path}`"
+		));
 	}
 	let segs: Vec<&str> = guest_path.split('/').filter(|s| !s.is_empty()).collect();
 	if segs.is_empty() {
-		return Err("refusing cleanup on WSL `/` root".to_owned());
+		return Err(say!("WSL の `/` そのものは片付けられません", "refusing cleanup on WSL `/` root"));
 	}
 	if segs.iter().any(|&s| matches!(s, "." | ".." | ".git" | ".svn" | ".hg")) {
-		return Err(format!("refusing cleanup on protected VCS or relative WSL path `{guest_path}`"));
+		return Err(say!(
+			"バージョン管理の中か、相対パスのため残しました（`{guest_path}`）",
+			"refusing cleanup on protected VCS or relative WSL path `{guest_path}`"
+		));
 	}
 	let top = segs[0];
 	if matches!(
@@ -849,13 +907,22 @@ pub fn validate_wsl_guest_delete_path(guest_path: &str) -> Result<(), String> {
 			| "var"
 			| "wsl"
 	) {
-		return Err(format!("refusing cleanup inside protected Linux system/mount path `{guest_path}`"));
+		return Err(say!(
+			"Linux のシステム領域のため残しました（`{guest_path}`）",
+			"refusing cleanup inside protected Linux system/mount path `{guest_path}`"
+		));
 	}
 	if segs.len() < 2 {
-		return Err(format!("refusing cleanup on top-level WSL directory `{guest_path}`"));
+		return Err(say!(
+			"WSL の最上位のフォルダーのため残しました（`{guest_path}`）",
+			"refusing cleanup on top-level WSL directory `{guest_path}`"
+		));
 	}
 	if top == "home" && segs.len() <= 2 {
-		return Err(format!("refusing cleanup on WSL user home root `{guest_path}`"));
+		return Err(say!(
+			"WSL の利用者フォルダーそのもののため残しました（`{guest_path}`）",
+			"refusing cleanup on WSL user home root `{guest_path}`"
+		));
 	}
 	Ok(())
 }
@@ -918,7 +985,7 @@ fn running_wsl_distros() -> Result<Vec<String>, String> {
 		.env("WSL_UTF8", "1")
 		.creation_flags(CREATE_NO_WINDOW)
 		.output()
-		.map_err(|e| format!("failed to launch wsl.exe: {e}"))?;
+		.map_err(|e| say!("wsl.exe を起動できません: {e}", "failed to launch wsl.exe: {e}"))?;
 	// Without running distributions this prints a localized sentence, so only registered names count.
 	let listed = String::from_utf8_lossy(&out.stdout);
 	let registered = registered_wsl_distros();
@@ -947,8 +1014,9 @@ fn release_wsl_disk(distro: &str, vhdx: &Path) -> Result<(), String> {
 	let wsl = |args: &[&str]| Command::new("wsl.exe").args(args).creation_flags(CREATE_NO_WINDOW).output();
 	let others = |running: Vec<String>| running.into_iter().filter(|name| name != distro).collect::<Vec<_>>();
 	let refuse = |names: &[String]| {
-		Err(format!(
+		Err(say!(
 			"ほかの WSL 環境（{}）が動いているため、圧縮できません。その作業を終えて止めてから、もう一度試してください",
+			"cannot compact while other WSL distributions are running ({}). Finish the work there, stop them, and try again",
 			names.join("、")
 		))
 	};
@@ -966,7 +1034,10 @@ fn release_wsl_disk(distro: &str, vhdx: &Path) -> Result<(), String> {
 		if started.elapsed() > PATIENCE {
 			let busy = others(running_wsl_distros()?);
 			return if busy.is_empty() {
-				Err("仮想ディスクがまだ使われているため、圧縮できません。WSL をすべて終えてから試してください".to_owned())
+				Err(say!(
+					"仮想ディスクがまだ使われているため、圧縮できません。WSL をすべて終えてから試してください",
+					"cannot compact because the virtual disk is still in use. Close everything in WSL and try again"
+				))
 			} else {
 				refuse(&busy)
 			};
@@ -992,8 +1063,9 @@ pub fn resolve_wsl_distro_for_vhdx(vhdx_path: &Path) -> Result<String, String> {
 		if let Some(distro) = match_wsl_distro(&mappings, &norm_vhdx)? {
 			return Ok(distro);
 		}
-		Err(format!(
+		Err(say!(
 			"この `.vhdx` (`{}`) に紐づく登録済み WSL2 ディストリビューションが見つかりませんでした",
+			"no registered WSL2 distribution uses this `.vhdx` (`{}`)",
 			vhdx_path.display()
 		))
 	}
@@ -1011,7 +1083,10 @@ pub fn resolve_wsl_distro_for_vhdx(vhdx_path: &Path) -> Result<String, String> {
 fn match_wsl_distro(mappings: &[(String, String)], vhdx: &str) -> Result<Option<String>, String> {
 	let mut hits = mappings.iter().filter(|(disk, _)| disk == vhdx);
 	match (hits.next(), hits.next()) {
-		(Some((_, a)), Some((_, b))) => Err(format!("`{vhdx}` に WSL 環境が複数（{a}、{b}）見つかったため、何もしていません")),
+		(Some((_, a)), Some((_, b))) => Err(say!(
+			"`{vhdx}` に WSL 環境が複数（{a}、{b}）見つかったため、何もしていません",
+			"more than one WSL distribution uses `{vhdx}` ({a}, {b}), so nothing was done"
+		)),
 		(hit, _) => Ok(hit.map(|(_, name)| name.clone())),
 	}
 }
@@ -1028,7 +1103,7 @@ IFS= read -r AROUND
 IFS= read -r TARGET
 export CUTOFF REPOS WHY AROUND TARGET
 if [ -z "$TARGET" ] || [ ! -e "$TARGET" ] || [ -L "$TARGET" ]; then
-	echo "missing or symbolic link: $TARGET" >&2
+	echo "@MISSING@: $TARGET" >&2
 	exit 3
 fi
 LOCKS="$(
@@ -1042,7 +1117,7 @@ LOCKS="$(
 	find "$TARGET" -type f \( -name .cargo-lock -o -name .cargo-build-lock -o -name .cargo-artifact-lock \) -print
 )"
 busy() {
-	echo "ビルド中か、確かめられないため残しました" >&2
+	echo "@BUILDING@" >&2
 	exit 6
 }
 set -- sh -e -c "$1"
@@ -1075,7 +1150,7 @@ unchanged
 if [ "$REPOS" != allow ]; then
 	REPO="$(find "$TARGET" \( -name .git -o -name .hg -o -name .svn \) -print -quit)"
 	if [ -n "$REPO" ]; then
-		echo "中にバージョン管理の履歴があるため残しました: $REPO" >&2
+		echo "@HISTORY@: $REPO" >&2
 		exit 5
 	fi
 fi
@@ -1126,6 +1201,34 @@ else
 	echo "$GONE 0 0"
 fi"#;
 
+/// Fills in what the scripts say. The texts end up between double quotes, so they hold nothing a shell would act on.
+#[cfg(any(windows, test))]
+fn with_reasons(script: &str) -> String {
+	script
+		.replace("@MISSING@", pick("無いか、リンクです", "missing, or a link"))
+		.replace(
+			"@BUILDING@",
+			pick(
+				"ビルド中か、確かめられないため残しました",
+				"kept because a build is running or that cannot be told",
+			),
+		)
+		.replace(
+			"@HISTORY@",
+			pick(
+				"中にバージョン管理の履歴があるため残しました",
+				"kept because it contains version history",
+			),
+		)
+		.replace(
+			"@FAR_TRASH@",
+			pick(
+				"WSL のごみ箱が別のファイルシステムにあるため残しました。完全な削除か、別のドライブへの移動を選んでください",
+				"kept because the Trash of WSL is on another file system. Delete it permanently or move it to another drive",
+			),
+		)
+}
+
 /// Starts `action` inside `distro` behind [`WSL_GUARD`]. Its stdin stays open.
 #[cfg(windows)]
 fn start_guarded_wsl_script(
@@ -1141,21 +1244,33 @@ fn start_guarded_wsl_script(
 
 	validate_wsl_guest_delete_path(guest_path)?;
 	if scanned_at_unix_secs <= 0 {
-		return Err(crate::disposal::NO_SCAN_TIME.to_owned());
+		return Err(crate::disposal::no_scan_time());
 	}
 	let (cutoff, why, around) = wsl_temp_around(guest_path).map_or_else(
-		|| (scanned_at_unix_secs, "走査の後に変わったため残しました", guest_path.to_owned()),
-		|around| (scanned_at_unix_secs - TEMP_IDLE_SECS, "7日以内に使われたため残しました", around),
+		|| {
+			(
+				scanned_at_unix_secs,
+				pick("走査の後に変わったため残しました", "kept because it changed after the scan"),
+				guest_path.to_owned(),
+			)
+		},
+		|around| {
+			(
+				scanned_at_unix_secs - TEMP_IDLE_SECS,
+				pick("7日以内に使われたため残しました", "kept because it was used within the last 7 days"),
+				around,
+			)
+		},
 	);
 	let mut child = Command::new("wsl.exe")
-		.args(["-d", distro, "--exec", "/bin/sh", "-e", "-c", WSL_GUARD, "sh"])
-		.arg(format!("{WSL_CHECK}{action}"))
+		.args(["-d", distro, "--exec", "/bin/sh", "-e", "-c", &with_reasons(WSL_GUARD), "sh"])
+		.arg(with_reasons(&format!("{WSL_CHECK}{action}")))
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped())
 		.creation_flags(CREATE_NO_WINDOW)
 		.spawn()
-		.map_err(|e| format!("failed to launch wsl.exe: {e}"))?;
+		.map_err(|e| say!("wsl.exe を起動できません: {e}", "failed to launch wsl.exe: {e}"))?;
 	let repos = if allow_repositories { "allow" } else { "refuse" };
 	let told = child
 		.stdin
@@ -1163,7 +1278,10 @@ fn start_guarded_wsl_script(
 		.map(|sin| write!(sin, "{cutoff}\n{repos}\n{why}\n{around}\n{guest_path}\n"));
 	if let Some(Err(e)) = told {
 		let _ = child.wait();
-		return Err(format!("failed to write path to wsl.exe stdin: {e}"));
+		return Err(say!(
+			"wsl.exe へパスを渡せません: {e}",
+			"failed to write path to wsl.exe stdin: {e}"
+		));
 	}
 	Ok(child)
 }
@@ -1171,7 +1289,9 @@ fn start_guarded_wsl_script(
 #[cfg(windows)]
 fn finish_wsl_script(child: std::process::Child, distro: &str, guest_path: &str) -> Result<String, String> {
 	// Closes stdin first.
-	let out = child.wait_with_output().map_err(|e| format!("failed waiting for wsl.exe: {e}"))?;
+	let out = child
+		.wait_with_output()
+		.map_err(|e| say!("wsl.exe の終わりを待てません: {e}", "failed waiting for wsl.exe: {e}"))?;
 	if !out.status.success() {
 		let err = String::from_utf8_lossy(&out.stderr);
 		return Err(format!("WSL (`{distro}`) `{guest_path}`: {}", err.trim()));
@@ -1188,12 +1308,16 @@ fn delete_wsl_guest_path_guarded(distro: &str, guest_path: &str, scanned_at_unix
 		let mut numbers = told.split_whitespace().map(|n| n.parse::<u64>().ok());
 		let mut next = || numbers.next().flatten();
 		let (Some(gone), Some(left), Some(bytes)) = (next(), next(), next()) else {
-			return Err(format!(
-				"WSL (`{distro}`) `{guest_path}`: どれだけ消えたか確かめられません。もう一度走査してください"
+			return Err(say!(
+				"WSL (`{distro}`) `{guest_path}`: どれだけ消えたか確かめられません。もう一度走査してください",
+				"WSL (`{distro}`) `{guest_path}`: how much is gone cannot be told. Please scan again"
 			));
 		};
 		if gone == 0 {
-			return Err(format!("`{guest_path}` は消せませんでした（{left} 件）"));
+			return Err(say!(
+				"`{guest_path}` は消せませんでした（{left} 件）",
+				"`{guest_path}` could not be deleted ({left} left)"
+			));
 		}
 		Ok((usize::try_from(left).unwrap_or(usize::MAX), bytes))
 	}
@@ -1231,7 +1355,7 @@ TRASH="${XDG_DATA_HOME:-$HOME/$DOT_LOCAL/share}/Trash"
 mkdir -p "$TRASH/files" "$TRASH/info"
 # From one file system to another, `mv` copies and deletes without looking again.
 if [ "$(stat -c %d -- "$TARGET")" != "$(stat -c %d -- "$TRASH/files")" ]; then
-	echo "WSL のごみ箱が別のファイルシステムにあるため残しました。完全な削除か、別のドライブへの移動を選んでください" >&2
+	echo "@FAR_TRASH@" >&2
 	exit 7
 fi
 BASE="$(basename -- "$TARGET")"
@@ -1280,7 +1404,10 @@ fn hold_wsl_guest_path(distro: &str, guest_path: &str, scanned_at_unix_secs: i64
 			return Ok(GuestHold { child });
 		}
 		finish_wsl_script(child, distro, guest_path)?;
-		Err(format!("WSL (`{distro}`) `{guest_path}`: 確かめられないため残しました"))
+		Err(say!(
+			"WSL (`{distro}`) `{guest_path}`: 確かめられないため残しました",
+			"WSL (`{distro}`) `{guest_path}`: kept because it cannot be checked"
+		))
 	}
 	#[cfg(not(windows))]
 	{
@@ -1295,7 +1422,7 @@ fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, guest_path: &str, ch
 		return Err(format!("destination `{}` already exists", dst_path.display()));
 	}
 	if let Some(parent) = dst_path.parent() {
-		fs::create_dir_all(parent).map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
+		fs::create_dir_all(parent).map_err(|e| say!("`{}` を作れません: {e}", "cannot create `{}`: {e}", parent.display()))?;
 	}
 	move_by_copy(unc_src, dst_path, checked)
 }
@@ -1345,11 +1472,20 @@ pub fn compact_vhdx_file(vhdx_or_slack_path: &Path) -> Result<VhdxCompactOutcome
 	let raw_str = vhdx_or_slack_path.to_string_lossy();
 	let vhdx_path = resolve_vhdx_host_path(&raw_str, "").unwrap_or_else(|| vhdx_or_slack_path.to_path_buf());
 	if !vhdx_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vhdx")) {
-		return Err(format!("`{}` is not a `.vhdx` virtual disk file", vhdx_path.display()));
+		return Err(say!(
+			"`{}` は仮想ディスク (.vhdx) ではありません",
+			"`{}` is not a `.vhdx` virtual disk file",
+			vhdx_path.display()
+		));
 	}
-	let meta = fs::symlink_metadata(&vhdx_path).map_err(|e| format!("cannot stat `{}`: {e}", vhdx_path.display()))?;
+	let meta =
+		fs::symlink_metadata(&vhdx_path).map_err(|e| say!("`{}` を確かめられません: {e}", "cannot stat `{}`: {e}", vhdx_path.display()))?;
 	if is_symlink_or_reparse(&meta) || !meta.is_file() {
-		return Err(format!("refusing VHDX compaction on non-regular file `{}`", vhdx_path.display()));
+		return Err(say!(
+			"普通のファイルではないため圧縮しません（`{}`）",
+			"refusing VHDX compaction on non-regular file `{}`",
+			vhdx_path.display()
+		));
 	}
 	let before_bytes = meta.len();
 	let distro = resolve_wsl_distro_for_vhdx(&vhdx_path).ok();
@@ -1366,22 +1502,28 @@ pub fn compact_vhdx_file(vhdx_or_slack_path: &Path) -> Result<VhdxCompactOutcome
 
 		let vhdx_str = vhdx_path.to_string_lossy().into_owned();
 		if vhdx_str.contains(['"', '\n', '\r']) {
-			return Err("invalid character in VHDX path".to_owned());
+			return Err(say!("仮想ディスクのパスに使えない文字があります", "invalid character in VHDX path"));
 		}
 		let out = Command::new("powershell")
 			.args(["-NoProfile", "-NonInteractive", "-Command", COMPACT_LAUNCHER])
 			.env("UNSTORAGE_WORKER", compaction_worker(&vhdx_str))
 			.creation_flags(CREATE_NO_WINDOW)
 			.output()
-			.map_err(|e| format!("failed to invoke VHDX compaction launcher: {e}"))?;
+			.map_err(|e| say!("圧縮の処理を起動できません: {e}", "failed to invoke VHDX compaction launcher: {e}"))?;
 		if !out.status.success() {
 			let detail = match out.status.code() {
 				Some(COMPACT_FAILED) => {
-					"ほかの WSL 環境やアプリが仮想ディスクを使っている可能性があります。閉じてから試してください".to_owned()
+					say!(
+						"ほかの WSL 環境やアプリが仮想ディスクを使っている可能性があります。閉じてから試してください",
+						"another WSL distribution or app may be using the virtual disk. Close it and try again"
+					)
 				}
 				_ => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
 			};
-			return Err(format!("VHDX を圧縮できませんでした（管理者の許可が無いか、使用中です）: {detail}"));
+			return Err(say!(
+				"VHDX を圧縮できませんでした（管理者の許可が無いか、使用中です）: {detail}",
+				"the virtual disk could not be compacted (no administrator approval, or in use): {detail}"
+			));
 		}
 
 		let after_bytes = fs::metadata(&vhdx_path).map_or(before_bytes, |m| m.len());
@@ -1478,8 +1620,9 @@ fn delete_part(target: &Path, scanned: &Scanned, part: Part) -> Result<RemovalRe
 		report.locked_count += locked;
 	}
 	if !removed_any {
-		return Err(format!(
+		return Err(say!(
 			"`{}` は使用中のため消せませんでした（{} 件）",
+			"`{}` is in use and could not be deleted ({} left)",
 			target.display(),
 			report.locked_count
 		));
@@ -1492,7 +1635,11 @@ pub(crate) fn refuse_protected_path(target: &Path) -> Result<(), String> {
 	use std::path::Component;
 
 	if !target.is_absolute() {
-		return Err(format!("refusing direct delete on relative path `{}`", target.display()));
+		return Err(say!(
+			"相対パスのため残しました（`{}`）",
+			"refusing direct delete on relative path `{}`",
+			target.display()
+		));
 	}
 	let normals: Vec<String> = target
 		.components()
@@ -1502,15 +1649,23 @@ pub(crate) fn refuse_protected_path(target: &Path) -> Result<(), String> {
 		})
 		.collect();
 	if normals.is_empty() {
-		return Err(format!("refusing direct delete on volume root `{}`", target.display()));
+		return Err(say!(
+			"ドライブそのもののため残しました（`{}`）",
+			"refusing direct delete on volume root `{}`",
+			target.display()
+		));
 	}
 	for seg in &normals {
 		let low = seg.to_ascii_lowercase();
 		if matches!(low.as_str(), ".git" | ".svn" | ".hg") {
-			return Err(format!("refusing direct delete inside protected VCS path `{}`", target.display()));
+			return Err(say!(
+				"バージョン管理の中のため残しました（`{}`）",
+				"refusing direct delete inside protected VCS path `{}`",
+				target.display()
+			));
 		}
 		if seg == CUSTODY_DIR_NAME {
-			return Err(format!("`{}` は預かり中の物です", target.display()));
+			return Err(say!("`{}` は預かり中の物です", "`{}` is held in custody", target.display()));
 		}
 	}
 	let first_low = normals[0].to_ascii_lowercase();
@@ -1533,16 +1688,25 @@ pub(crate) fn refuse_protected_path(target: &Path) -> Result<(), String> {
 			| "bin"
 			| "lib"
 	) {
-		return Err(format!(
+		return Err(say!(
+			"システムかアプリの領域のため残しました（`{}`）",
 			"refusing direct delete inside protected OS/program root `{}`",
 			target.display()
 		));
 	}
 	if normals.len() == 1 && !matches!(first_low.as_str(), "amd" | "nvidia" | "intel") {
-		return Err(format!("refusing direct delete on top-level directory `{}`", target.display()));
+		return Err(say!(
+			"ドライブ直下のフォルダーのため残しました（`{}`）",
+			"refusing direct delete on top-level directory `{}`",
+			target.display()
+		));
 	}
 	if unstorage_core::is_fixed_place(&target.to_string_lossy()) {
-		return Err(format!("refusing cleanup of a home folder as a whole `{}`", target.display()));
+		return Err(say!(
+			"利用者フォルダーそのもののため残しました（`{}`）",
+			"refusing cleanup of a home folder as a whole `{}`",
+			target.display()
+		));
 	}
 	Ok(())
 }
@@ -1582,8 +1746,9 @@ fn trash_part(target: &Path, scanned: &Scanned, part: Part) -> Result<RemovalRep
 			}
 		}
 		if report.locked_count == plan.units.len() {
-			return Err(format!(
+			return Err(say!(
 				"`{}` をごみ箱へ移せませんでした: {}",
+				"`{}` could not be moved to the Recycle Bin: {}",
 				target.display(),
 				failure.unwrap_or_default()
 			));
@@ -1626,10 +1791,13 @@ exit [int]($failed -gt 0)";
 
 	let mut list = String::new();
 	for unit in units {
-		let path = unit
-			.to_str()
-			.filter(|p| !p.contains(['\n', '\r']))
-			.ok_or_else(|| format!("unsupported characters in `{}`", unit.display()))?;
+		let path = unit.to_str().filter(|p| !p.contains(['\n', '\r'])).ok_or_else(|| {
+			say!(
+				"名前に扱えない文字があります（`{}`）",
+				"unsupported characters in `{}`",
+				unit.display()
+			)
+		})?;
 		list.push_str(path);
 		list.push('\n');
 	}
@@ -1640,14 +1808,17 @@ exit [int]($failed -gt 0)";
 		.stderr(Stdio::piped())
 		.creation_flags(CREATE_NO_WINDOW)
 		.spawn()
-		.map_err(|e| format!("failed to invoke Recycle Bin helper: {e}"))?;
+		.map_err(|e| say!("ごみ箱へ移す処理を起動できません: {e}", "failed to invoke Recycle Bin helper: {e}"))?;
 	let feeder = child
 		.stdin
 		.take()
 		.map(|mut sin| std::thread::spawn(move || sin.write_all(list.as_bytes())));
-	let out = child
-		.wait_with_output()
-		.map_err(|e| format!("failed waiting for Recycle Bin helper: {e}"))?;
+	let out = child.wait_with_output().map_err(|e| {
+		say!(
+			"ごみ箱へ移す処理の終わりを待てません: {e}",
+			"failed waiting for Recycle Bin helper: {e}"
+		)
+	})?;
 	if let Some(feeder) = feeder {
 		let _ = feeder.join();
 	}
@@ -1663,7 +1834,7 @@ fn resolve_unix_trash_dir(target: &Path) -> Result<PathBuf, String> {
 	use std::os::unix::fs::MetadataExt;
 
 	let target_dev = fs::symlink_metadata(target)
-		.map_err(|e| format!("cannot stat `{}`: {e}", target.display()))?
+		.map_err(|e| say!("`{}` を確かめられません: {e}", "cannot stat `{}`: {e}", target.display()))?
 		.dev();
 
 	let home_trash = if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
@@ -1695,8 +1866,8 @@ fn resolve_unix_trash_dir(target: &Path) -> Result<PathBuf, String> {
 pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_secs: i64) -> Result<PathBuf, String> {
 	let info_dir = trash_dir.join("info");
 	let files_dir = trash_dir.join("files");
-	fs::create_dir_all(&info_dir).map_err(|e| format!("cannot create `{}`: {e}", info_dir.display()))?;
-	fs::create_dir_all(&files_dir).map_err(|e| format!("cannot create `{}`: {e}", files_dir.display()))?;
+	fs::create_dir_all(&info_dir).map_err(|e| say!("`{}` を作れません: {e}", "cannot create `{}`: {e}", info_dir.display()))?;
+	fs::create_dir_all(&files_dir).map_err(|e| say!("`{}` を作れません: {e}", "cannot create `{}`: {e}", files_dir.display()))?;
 
 	let abs_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
 	let base_name = target
@@ -1734,7 +1905,9 @@ pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_s
 				return Ok(info_path);
 			}
 			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-			Err(e) => return Err(format!("cannot create `{}`: {e}", info_path.display())),
+			Err(e) => {
+				return Err(say!("`{}` を作れません: {e}", "cannot create `{}`: {e}", info_path.display()));
+			}
 		}
 	}
 	Err("exhausted unique Trash entry attempts".to_owned())
@@ -1748,17 +1921,27 @@ pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_s
 /// Returns an error if `destination` already exists or if copying/renaming fails (leaving `source` intact).
 pub(crate) fn move_path_to_archive(source: &Path, destination: &Path, checked: &Seen) -> Result<Option<Moved>, String> {
 	if fs::symlink_metadata(destination).is_ok() {
-		return Err(format!(
+		return Err(say!(
+			"移動先に同じ名前の物があるため、上書きせずに残しました（`{}`）",
 			"archive destination `{}` already exists; refusing overwrite",
 			destination.display()
 		));
 	}
-	let meta = fs::symlink_metadata(source).map_err(|e| format!("cannot stat `{}`: {e}", source.display()))?;
+	let meta = fs::symlink_metadata(source).map_err(|e| say!("`{}` を確かめられません: {e}", "cannot stat `{}`: {e}", source.display()))?;
 	if is_symlink_or_reparse(&meta) {
-		return Err("refusing to archive-move symbolic link or reparse point".to_owned());
+		return Err(say!(
+			"リンクのため移動しません",
+			"refusing to archive-move symbolic link or reparse point"
+		));
 	}
 	if let Some(parent) = destination.parent() {
-		fs::create_dir_all(parent).map_err(|e| format!("cannot create archive parent `{}`: {e}", parent.display()))?;
+		fs::create_dir_all(parent).map_err(|e| {
+			say!(
+				"移動先のフォルダー `{}` を作れません: {e}",
+				"cannot create archive parent `{}`: {e}",
+				parent.display()
+			)
+		})?;
 	}
 
 	// Fast path: atomic same-filesystem rename
@@ -1773,8 +1956,9 @@ fn move_by_copy(source: &Path, destination: &Path, checked: &Seen) -> Result<Mov
 	let copy = copy_and_verify(source, destination, checked)?;
 	let moved = copy.remove_original();
 	if moved.left_count == copy.len() {
-		return Err(format!(
+		return Err(say!(
 			"`{}` へ写しましたが、使用中か、写した後に変わったため、元はすべて残っています",
+			"it was copied to `{}`, but the original is in use or changed afterwards, so all of it is still there",
 			destination.display()
 		));
 	}
@@ -1843,6 +2027,19 @@ mod tests {
 
 	use super::*;
 	use crate::{ScanOptions, scan_directory_with_options};
+
+	#[test]
+	fn the_scripts_for_wsl_say_plain_words() {
+		for script in [WSL_GUARD, WSL_CHECK, WSL_DELETE, WSL_TRASH] {
+			let filled = with_reasons(script);
+			assert!(!filled.contains("echo \"@"), "{filled}");
+			for (before, after) in script.lines().zip(filled.lines()).filter(|(before, after)| before != after) {
+				// Nothing in a reason may mean anything to the shell.
+				let special = |line: &str| line.matches(['"', '$', '`', '\\']).count();
+				assert_eq!(special(before), special(after), "{after}");
+			}
+		}
+	}
 
 	#[test]
 	fn freedesktop_trash_spec_creates_trashinfo_handles_collisions_and_preserves_files() {

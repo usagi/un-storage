@@ -13,11 +13,11 @@
 //!   **zero file contents were read**.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 
 use crate::cargo_output::analyze_cargo_output;
 use crate::temp::{idle_temp_parts, removable_bytes};
 use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId, ReclaimCategory, format_bytes};
+use crate::{pick, say};
 
 /// Below this, idle temporary files are not worth a row.
 const MIN_IDLE_TEMP_BYTES: u64 = 16 << 20;
@@ -228,9 +228,15 @@ pub fn analyze_rust_target_trim(tree: &ArenaTree, target_node: NodeId, now_unix_
 
 		let mtime = tree.mtime_unix_secs[p_idx];
 		let keep_reason = if now_unix_secs <= 0 || mtime <= 0 {
-			Some("最終更新時刻が不明なため安全側で温存".to_owned())
+			Some(say!(
+				"最終更新時刻が不明なため安全側で温存",
+				"kept to be safe because its date is unknown"
+			))
 		} else if now_unix_secs.saturating_sub(mtime) <= active_cutoff_secs {
-			Some(format!("直近 {active_window_days} 日以内に更新あり（deps・実行ファイルを温存）"))
+			Some(say!(
+				"直近 {active_window_days} 日以内に更新あり（deps・実行ファイルを温存）",
+				"changed within the last {active_window_days} days (deps and programs stay)"
+			))
 		} else {
 			None
 		};
@@ -256,23 +262,38 @@ pub fn analyze_rust_target_trim(tree: &ArenaTree, target_node: NodeId, now_unix_
 		full_clean_bytes: size_of(&full_clean_nodes),
 		full_clean_nodes,
 		full_clean_impact: if foreign_nodes.is_empty() {
-			"release バイナリも含め target 全体を整理（次回はフルビルド）"
+			pick(
+				"release バイナリも含め target 全体を整理（次回はフルビルド）",
+				"Clears all of target, release programs included (the next build is a full one)",
+			)
 		} else {
-			"release を含む cargo の生成物だけを整理し、ほかのファイルは残す（次回はフルビルド）"
+			pick(
+				"release を含む cargo の生成物だけを整理し、ほかのファイルは残す（次回はフルビルド）",
+				"Clears only what Cargo made, release included, and keeps other files (the next build is a full one)",
+			)
 		},
 		intermediate_bytes: size_of(&intermediate_nodes),
 		intermediate_nodes,
-		intermediate_impact: "ビルド済みの実行ファイルを残し、途中の物をすべて整理（次回はフルビルド）",
+		intermediate_impact: pick(
+			"ビルド済みの実行ファイルを残し、途中の物をすべて整理（次回はフルビルド）",
+			"Keeps the finished programs and clears everything in between (the next build is a full one)",
+		),
 		program_bytes: size_of(&program_nodes),
 		program_nodes,
 		dormant_profiles_bytes: size_of(&dormant_profile_nodes),
 		dormant_profile_nodes,
 		kept_active_profiles,
 		kept_profile_reasons,
-		dormant_profiles_impact: "増分キャッシュと、しばらく使っていないビルドの途中の物を整理（実行ファイルは残します）",
+		dormant_profiles_impact: pick(
+			"増分キャッシュと、しばらく使っていないビルドの途中の物を整理（実行ファイルは残します）",
+			"Clears incremental caches and the intermediate files of builds not used lately (programs stay)",
+		),
 		incremental_only_bytes: size_of(&incremental_nodes),
 		incremental_nodes,
-		incremental_only_impact: "増分キャッシュのみ整理（実行バイナリと外部クレート deps はすべて温存）",
+		incremental_only_impact: pick(
+			"増分キャッシュのみ整理（実行バイナリと外部クレート deps はすべて温存）",
+			"Clears incremental caches only (programs and dependencies stay)",
+		),
 		foreign_bytes: size_of(&foreign_nodes),
 		foreign_nodes,
 	}
@@ -405,9 +426,18 @@ fn walk_discovery(
 				item_count: 1,
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
-				factual_title: "WSL2 仮想ディスクの未回収余白 (VHDX スラック)".to_owned(),
-				detection_recipe: "検出根拠: VHDX ホスト割当量と WSL2 ゲスト ext4 実使用量の差分（中身未読取）".to_owned(),
-				suggested_action: "ファイルを1つも消さず、仮想ディスクを縮めるだけで回収できます".to_owned(),
+				factual_title: say!(
+					"WSL2 仮想ディスクの未回収余白 (VHDX スラック)",
+					"Unused space in a WSL2 virtual disk (VHDX slack)"
+				),
+				detection_recipe: say!(
+					"検出根拠: VHDX ホスト割当量と WSL2 ゲスト ext4 実使用量の差分（中身未読取）",
+					"Found by: size of the VHDX on the host minus what ext4 uses inside (contents not read)"
+				),
+				suggested_action: say!(
+					"ファイルを1つも消さず、仮想ディスクを縮めるだけで回収できます",
+					"Comes back by shrinking the virtual disk, without deleting a single file"
+				),
 			});
 		} else if is_root_child && name.eq_ignore_ascii_case("hiberfil.sys") && bytes >= 512 * 1024 * 1024 {
 			out.push(DiscoveryInsight {
@@ -422,11 +452,15 @@ fn walk_discovery(
 				item_count: 1,
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
-				factual_title: "Windows 休止状態ファイル (hiberfil.sys)".to_owned(),
-				detection_recipe: "検出根拠: システムドライブ直下の休止状態予約ファイルサイズのみ".to_owned(),
-				suggested_action:
-					"休止状態を使わないデスクトップ機なら、管理者ターミナルで `powercfg /h off` を実行すると即座にこの容量が空きます"
-						.to_owned(),
+				factual_title: say!("Windows 休止状態ファイル (hiberfil.sys)", "Windows hibernation file (hiberfil.sys)"),
+				detection_recipe: say!(
+					"検出根拠: システムドライブ直下の休止状態予約ファイルサイズのみ",
+					"Found by: size of the hibernation file at the top of the system drive"
+				),
+				suggested_action: say!(
+					"休止状態を使わないデスクトップ機なら、管理者ターミナルで `powercfg /h off` を実行すると即座にこの容量が空きます",
+					"On a desktop PC that never hibernates, `powercfg /h off` in an administrator terminal frees this space at once"
+				),
 			});
 		} else if parent_name.eq_ignore_ascii_case("Windows") && name.eq_ignore_ascii_case("MEMORY.DMP") && bytes >= 64 * 1024 * 1024 {
 			out.push(DiscoveryInsight {
@@ -441,9 +475,18 @@ fn walk_discovery(
 				item_count: 1,
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
-				factual_title: "Windows カーネルメモリダンプ (MEMORY.DMP)".to_owned(),
-				detection_recipe: "検出根拠: Windows 直下のブルースクリーン診断ダンプファイル".to_owned(),
-				suggested_action: "Windows 標準の「一時ファイル削除」設定またはディスククリーンアップから安全に削除できます".to_owned(),
+				factual_title: say!(
+					"Windows カーネルメモリダンプ (MEMORY.DMP)",
+					"Windows kernel memory dump (MEMORY.DMP)"
+				),
+				detection_recipe: say!(
+					"検出根拠: Windows 直下のブルースクリーン診断ダンプファイル",
+					"Found by: blue screen dump file in the Windows folder"
+				),
+				suggested_action: say!(
+					"Windows 標準の「一時ファイル削除」設定またはディスククリーンアップから安全に削除できます",
+					"Safe to remove with \"Temporary files\" in Windows Settings or with Disk Cleanup"
+				),
 			});
 		}
 		return;
@@ -476,11 +519,10 @@ fn walk_discovery(
 				item_count: tree.descendant_count[idx],
 				target_nodes: Vec::new(),
 				excluded_nodes: vec![(node, "shared Cargo crate registry protected against automatic cleanup")],
-				factual_title: format!("共有 Cargo クレートキャッシュ (.cargo/registry · {})", format_bytes(bytes)),
-				detection_recipe: "検出根拠: .cargo/registry 配下の共有クレート保管領域（中身未読取）".to_owned(),
+				factual_title: say!("共有 Cargo クレートキャッシュ (.cargo/registry · {})", "Shared Cargo crate cache (.cargo/registry · {})", format_bytes(bytes)),
+				detection_recipe: say!("検出根拠: .cargo/registry 配下の共有クレート保管領域（中身未読取）", "Found by: shared crate storage under .cargo/registry (contents not read)"),
 				suggested_action:
-					"削除すると稼働中・オフラインの Cargo ビルドが失敗するため自動掃除から保護済みです（整理する場合は全ビルド停止後に `cargo cache` 等で確認）"
-						.to_owned(),
+					say!("削除すると稼働中・オフラインの Cargo ビルドが失敗するため自動掃除から保護済みです（整理する場合は全ビルド停止後に `cargo cache` 等で確認）", "Kept out of automatic cleanup, because running or offline builds would fail without it (to clear it, stop all builds and use a tool such as `cargo cache`)"),
 			});
 		}
 		return;
@@ -531,9 +573,18 @@ fn walk_discovery(
 			item_count: tree.descendant_count[idx],
 			target_nodes: vec![node],
 			excluded_nodes: Vec::new(),
-			factual_title: format!("ごみ箱に溜まっている削除済みデータ ({name})"),
-			detection_recipe: "検出根拠: OS ごみ箱フォルダの物理占有サイズ合計のみ（ファイル中身は未読取）".to_owned(),
-			suggested_action: "「ごみ箱を空にする」を押すと、今すぐこの容量すべてがドライブの空き容量として回復します".to_owned(),
+			factual_title: say!(
+				"ごみ箱に溜まっている削除済みデータ ({name})",
+				"Deleted data in the Recycle Bin ({name})"
+			),
+			detection_recipe: say!(
+				"検出根拠: OS ごみ箱フォルダの物理占有サイズ合計のみ（ファイル中身は未読取）",
+				"Found by: total size of the Recycle Bin folder (contents not read)"
+			),
+			suggested_action: say!(
+				"「ごみ箱を空にする」を押すと、今すぐこの容量すべてがドライブの空き容量として回復します",
+				"Emptying the Recycle Bin gives all of this space back at once"
+			),
 		});
 		return;
 	}
@@ -558,9 +609,18 @@ fn walk_discovery(
 			item_count: tree.descendant_count[idx],
 			target_nodes: vec![node],
 			excluded_nodes: Vec::new(),
-			factual_title: format!("旧 Windows アップデートバックアップ・一時展開領域 ({name})"),
-			detection_recipe: "検出根拠: ドライブ直下の Windows 大型更新バックアップディレクトリ名とサイズのみ".to_owned(),
-			suggested_action: "Windows 標準「ストレージ → 一時ファイル」（またはディスククリーンアップ）から安全に削除できます".to_owned(),
+			factual_title: say!(
+				"旧 Windows アップデートバックアップ・一時展開領域 ({name})",
+				"Backup or temporary files of an earlier Windows update ({name})"
+			),
+			detection_recipe: say!(
+				"検出根拠: ドライブ直下の Windows 大型更新バックアップディレクトリ名とサイズのみ",
+				"Found by: name and size of the update backup folder at the top of the drive"
+			),
+			suggested_action: say!(
+				"Windows 標準「ストレージ → 一時ファイル」（またはディスククリーンアップ）から安全に削除できます",
+				"Safe to remove with \"Storage > Temporary files\" in Windows Settings (or with Disk Cleanup)"
+			),
 		});
 		return;
 	}
@@ -581,9 +641,18 @@ fn walk_discovery(
 			item_count: tree.descendant_count[idx],
 			target_nodes: vec![node],
 			excluded_nodes: Vec::new(),
-			factual_title: "Windows Update ダウンロード済み更新キャッシュ (SoftwareDistribution\\Download)".to_owned(),
-			detection_recipe: "検出根拠: Windows Update パッケージ一時保管フォルダの占有サイズのみ".to_owned(),
-			suggested_action: "Windows 標準「一時ファイル削除」設定を起動して安全にクリーンアップできます".to_owned(),
+			factual_title: say!(
+				"Windows Update ダウンロード済み更新キャッシュ (SoftwareDistribution\\Download)",
+				"Downloaded Windows updates (SoftwareDistribution\\Download)"
+			),
+			detection_recipe: say!(
+				"検出根拠: Windows Update パッケージ一時保管フォルダの占有サイズのみ",
+				"Found by: size of the folder for downloaded update packages"
+			),
+			suggested_action: say!(
+				"Windows 標準「一時ファイル削除」設定を起動して安全にクリーンアップできます",
+				"Safe to remove with \"Temporary files\" in Windows Settings"
+			),
 		});
 		return;
 	}
@@ -600,9 +669,18 @@ fn walk_discovery(
 			item_count: tree.descendant_count[idx],
 			target_nodes: vec![node],
 			excluded_nodes: Vec::new(),
-			factual_title: "Windows Update 配信最適化キャッシュ (DeliveryOptimization)".to_owned(),
-			detection_recipe: "検出根拠: Windows Update 配信最適化キャッシュフォルダの占有サイズのみ".to_owned(),
-			suggested_action: "Windows 標準「一時ファイル削除」設定からワンクリックで削除できます".to_owned(),
+			factual_title: say!(
+				"Windows Update 配信最適化キャッシュ (DeliveryOptimization)",
+				"Windows Update delivery cache (DeliveryOptimization)"
+			),
+			detection_recipe: say!(
+				"検出根拠: Windows Update 配信最適化キャッシュフォルダの占有サイズのみ",
+				"Found by: size of the Delivery Optimization cache folder"
+			),
+			suggested_action: say!(
+				"Windows 標準「一時ファイル削除」設定からワンクリックで削除できます",
+				"One click removes it in \"Temporary files\" in Windows Settings"
+			),
 		});
 		return;
 	}
@@ -623,9 +701,18 @@ fn walk_discovery(
 			item_count: tree.descendant_count[idx],
 			target_nodes: vec![node],
 			excluded_nodes: Vec::new(),
-			factual_title: format!("Windows システム一時・エラー診断レポート ({name})"),
-			detection_recipe: "検出根拠: OS 一時・診断レポート保管フォルダのサイズ統計のみ".to_owned(),
-			suggested_action: "Windows 標準「一時ファイル削除」設定から安全にクリーンアップできます".to_owned(),
+			factual_title: say!(
+				"Windows システム一時・エラー診断レポート ({name})",
+				"Windows temporary files and error reports ({name})"
+			),
+			detection_recipe: say!(
+				"検出根拠: OS 一時・診断レポート保管フォルダのサイズ統計のみ",
+				"Found by: size of the folders for temporary files and error reports"
+			),
+			suggested_action: say!(
+				"Windows 標準「一時ファイル削除」設定から安全にクリーンアップできます",
+				"Safe to remove with \"Temporary files\" in Windows Settings"
+			),
 		});
 		return;
 	}
@@ -650,9 +737,18 @@ fn walk_discovery(
 				item_count: tree.descendant_count[idx],
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
-				factual_title: "ユーザー一時ファイル (AppData\\Local\\Temp)".to_owned(),
-				detection_recipe: "検出根拠: Windows 標準のユーザー一時フォルダ (%TEMP%) の占有サイズ".to_owned(),
-				suggested_action: "7日以上使われていない物だけを片付けます（使用中・最近の物は残します）".to_owned(),
+				factual_title: say!(
+					"ユーザー一時ファイル (AppData\\Local\\Temp)",
+					"Your temporary files (AppData\\Local\\Temp)"
+				),
+				detection_recipe: say!(
+					"検出根拠: Windows 標準のユーザー一時フォルダ (%TEMP%) の占有サイズ",
+					"Found by: size of the standard folder for temporary files (%TEMP%)"
+				),
+				suggested_action: say!(
+					"7日以上使われていない物だけを片付けます（使用中・最近の物は残します）",
+					"Clears only what was not used for 7 days (recent files and files in use stay)"
+				),
 			});
 			return;
 		}
@@ -672,9 +768,18 @@ fn walk_discovery(
 				item_count: tree.descendant_count[idx],
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
-				factual_title: format!("アプリのクラッシュダンプ・更新一時残り ({name})"),
-				detection_recipe: "検出根拠: AppData\\Local 配下のダンプ・更新一時フォルダの占有サイズ".to_owned(),
-				suggested_action: "アプリの通常動作には不要な過去ログ・一時データのため、削除して空きを増やせます".to_owned(),
+				factual_title: say!(
+					"アプリのクラッシュダンプ・更新一時残り ({name})",
+					"Crash dumps and update leftovers of apps ({name})"
+				),
+				detection_recipe: say!(
+					"検出根拠: AppData\\Local 配下のダンプ・更新一時フォルダの占有サイズ",
+					"Found by: size of dump and update folders under AppData\\Local"
+				),
+				suggested_action: say!(
+					"アプリの通常動作には不要な過去ログ・一時データのため、削除して空きを増やせます",
+					"Old logs and temporary data that apps do not need to run; deleting them frees space"
+				),
 			});
 			return;
 		}
@@ -695,9 +800,18 @@ fn walk_discovery(
 				item_count: tree.descendant_count[idx],
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
-				factual_title: format!("iTunes / iOS 更新の一時ファームウェア残り ({name})"),
-				detection_recipe: "検出根拠: iTunes が端末更新時に展開した一時イメージ保管フォルダ（中身未読取）".to_owned(),
-				suggested_action: "バックアップデータではなく更新用の一時展開ファイルの残りのため、削除して空きを回復できます".to_owned(),
+				factual_title: say!(
+					"iTunes / iOS 更新の一時ファームウェア残り ({name})",
+					"Firmware left over from iTunes / iOS updates ({name})"
+				),
+				detection_recipe: say!(
+					"検出根拠: iTunes が端末更新時に展開した一時イメージ保管フォルダ（中身未読取）",
+					"Found by: folder in which iTunes unpacks update images (contents not read)"
+				),
+				suggested_action: say!(
+					"バックアップデータではなく更新用の一時展開ファイルの残りのため、削除して空きを回復できます",
+					"These are leftovers of updates, not backups; deleting them frees space"
+				),
 			});
 			return;
 		}
@@ -720,11 +834,19 @@ fn walk_discovery(
 				item_count: tree.descendant_count[idx],
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
-				factual_title: format!("{name} ドライバーインストーラーの展開残り ({})", tree.node_path(node)),
-				detection_recipe:
-					"検出根拠: ドライブ直下にドライバー導入ツールが展開した一時パッケージフォルダ（Git等の開発資産なしを確認）".to_owned(),
-				suggested_action: "導入完了済みのドライバー本体 (Program Files / Windows) には影響せず、削除して空きを増やせます"
-					.to_owned(),
+				factual_title: say!(
+					"{name} ドライバーインストーラーの展開残り ({})",
+					"Unpacked {name} driver installer ({})",
+					tree.node_path(node)
+				),
+				detection_recipe: say!(
+					"検出根拠: ドライブ直下にドライバー導入ツールが展開した一時パッケージフォルダ（Git等の開発資産なしを確認）",
+					"Found by: folder that a driver installer unpacked at the top of the drive (no Git or other project files in it)"
+				),
+				suggested_action: say!(
+					"導入完了済みのドライバー本体 (Program Files / Windows) には影響せず、削除して空きを増やせます",
+					"Installed drivers (Program Files / Windows) are not affected; deleting it frees space"
+				),
 			});
 			return;
 		}
@@ -741,9 +863,18 @@ fn walk_discovery(
 				item_count: tree.descendant_count[idx],
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
-				factual_title: "NVIDIA ドライバー更新のダウンロード済みパッケージ (NVIDIA\\Downloader)".to_owned(),
-				detection_recipe: "検出根拠: NVIDIA 更新ツールのインストーラーキャッシュフォルダ".to_owned(),
-				suggested_action: "適用済みの旧ドライバーインストーラーを整理して空き容量を回復できます".to_owned(),
+				factual_title: say!(
+					"NVIDIA ドライバー更新のダウンロード済みパッケージ (NVIDIA\\Downloader)",
+					"Downloaded NVIDIA driver packages (NVIDIA\\Downloader)"
+				),
+				detection_recipe: say!(
+					"検出根拠: NVIDIA 更新ツールのインストーラーキャッシュフォルダ",
+					"Found by: installer cache folder of the NVIDIA updater"
+				),
+				suggested_action: say!(
+					"適用済みの旧ドライバーインストーラーを整理して空き容量を回復できます",
+					"Clearing installers of drivers already applied frees space"
+				),
 			});
 			return;
 		}
@@ -760,9 +891,18 @@ fn walk_discovery(
 				item_count: tree.descendant_count[idx],
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
-				factual_title: "NVIDIA ドライバーのインストーラー履歴保管領域 (Installer2)".to_owned(),
-				detection_recipe: "検出根拠: Program Files\\NVIDIA Corporation\\Installer2 の占有サイズ".to_owned(),
-				suggested_action: "Program Files 配下（管理者権限保護）のため場所を開いて確認できます".to_owned(),
+				factual_title: say!(
+					"NVIDIA ドライバーのインストーラー履歴保管領域 (Installer2)",
+					"Stored NVIDIA driver installers (Installer2)"
+				),
+				detection_recipe: say!(
+					"検出根拠: Program Files\\NVIDIA Corporation\\Installer2 の占有サイズ",
+					"Found by: size of Program Files\\NVIDIA Corporation\\Installer2"
+				),
+				suggested_action: say!(
+					"Program Files 配下（管理者権限保護）のため場所を開いて確認できます",
+					"It lies under Program Files, which needs administrator rights; open the folder to look at it"
+				),
 			});
 			return;
 		}
@@ -788,9 +928,15 @@ fn walk_discovery(
 				item_count: tree.descendant_count[idx],
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
-				factual_title: format!("GPU シェーダーコンパイルキャッシュ ({vendor})"),
-				detection_recipe: "検出根拠: DirectX / OpenGL / Vulkan ドライバーのシェーダーキャッシュフォルダ".to_owned(),
-				suggested_action: "削除してもゲーム・3Dアプリ起動時に自動再生成されます（現在使用中のファイルは自動スキップ）".to_owned(),
+				factual_title: say!("GPU シェーダーコンパイルキャッシュ ({vendor})", "GPU shader cache ({vendor})"),
+				detection_recipe: say!(
+					"検出根拠: DirectX / OpenGL / Vulkan ドライバーのシェーダーキャッシュフォルダ",
+					"Found by: shader cache folder of the DirectX / OpenGL / Vulkan driver"
+				),
+				suggested_action: say!(
+					"削除してもゲーム・3Dアプリ起動時に自動再生成されます（現在使用中のファイルは自動スキップ）",
+					"Games and 3D apps make it again when they start (files in use are skipped)"
+				),
 			});
 			return;
 		}
@@ -807,10 +953,18 @@ fn walk_discovery(
 				item_count: tree.descendant_count[idx],
 				target_nodes: Vec::new(),
 				excluded_nodes: vec![(node, "MSI/Visual Studio uninstaller & repair cache protected")],
-				factual_title: "Visual Studio / アプリ修復用パッケージキャッシュ (ProgramData\\Package Cache)".to_owned(),
-				detection_recipe: "検出根拠: Windows インストーラー修復用キャッシュフォルダのサイズ統計のみ".to_owned(),
-				suggested_action: "直接消すとアプリのアンインストール時にエラーになるため保護済みです（不要コンポーネントは Visual Studio Installer 等から削除）"
-					.to_owned(),
+				factual_title: say!(
+					"Visual Studio / アプリ修復用パッケージキャッシュ (ProgramData\\Package Cache)",
+					"Packages for repairing Visual Studio and other apps (ProgramData\\Package Cache)"
+				),
+				detection_recipe: say!(
+					"検出根拠: Windows インストーラー修復用キャッシュフォルダのサイズ統計のみ",
+					"Found by: size of the installer repair cache folder"
+				),
+				suggested_action: say!(
+					"直接消すとアプリのアンインストール時にエラーになるため保護済みです（不要コンポーネントは Visual Studio Installer 等から削除）",
+					"Protected, because apps could not be uninstalled without it (remove unneeded components in the Visual Studio Installer)"
+				),
 			});
 			return;
 		}
@@ -832,10 +986,15 @@ fn walk_discovery(
 			item_count: tree.descendant_count[idx],
 			target_nodes: vec![node],
 			excluded_nodes: Vec::new(),
-			factual_title: format!("Conda / Mamba 仮想環境 ({name})"),
-			detection_recipe: "検出根拠: 直下に conda-meta ディレクトリが存在する環境構造のみ（ファイル内容は未読取）".to_owned(),
-			suggested_action: "公式ツール委譲: 直接フォルダ削除はせず、`conda env list` を確認の上で不要環境は `conda env remove -p <path>` で整理できます"
-				.to_owned(),
+			factual_title: say!("Conda / Mamba 仮想環境 ({name})", "Conda / Mamba environment ({name})"),
+			detection_recipe: say!(
+				"検出根拠: 直下に conda-meta ディレクトリが存在する環境構造のみ（ファイル内容は未読取）",
+				"Found by: a conda-meta folder directly inside (contents not read)"
+			),
+			suggested_action: say!(
+				"公式ツール委譲: 直接フォルダ削除はせず、`conda env list` を確認の上で不要環境は `conda env remove -p <path>` で整理できます",
+				"Use the official tool: check `conda env list`, then remove environments you do not need with `conda env remove -p <path>`"
+			),
 		});
 		return;
 	}
@@ -894,19 +1053,24 @@ fn walk_discovery(
 					excluded_nodes.push((child, "recently built or unknown-mtime profile; keeps its dependencies by default"));
 				}
 			}
-			let mut action = format!(
+			let mut action = say!(
 				"選べる範囲: 増分キャッシュ {}  →  実行ファイルは残す {}  →  全体 {}",
+				"Choose how much: incremental caches {}  →  all but programs {}  →  everything {}",
 				format_bytes(plan.incremental_only_bytes),
 				format_bytes(plan.intermediate_bytes),
 				format_bytes(plan.full_clean_bytes),
 			);
 			if !plan.foreign_nodes.is_empty() {
-				let _ = write!(action, "（ほかに、ビルド以外の {} は残します）", format_bytes(plan.foreign_bytes));
+				action.push_str(&say!(
+					"（ほかに、ビルド以外の {} は残します）",
+					" ({} not made by a build stays)",
+					format_bytes(plan.foreign_bytes)
+				));
 			}
 			let title_prefix = if is_vhdx_guest {
-				"WSL2 Rust ビルドキャッシュ"
+				pick("WSL2 Rust ビルドキャッシュ", "WSL2 Rust build cache")
 			} else {
-				"Rust ビルドキャッシュ"
+				pick("Rust ビルドキャッシュ", "Rust build cache")
 			};
 			out.push(DiscoveryInsight {
 				rule_id: "cache.rust.target_surgical",
@@ -925,23 +1089,38 @@ fn walk_discovery(
 				target_nodes: vec![node],
 				excluded_nodes,
 				factual_title: format!("{title_prefix} ({subject})"),
-				detection_recipe: ev.explanation_ja().to_owned(),
+				detection_recipe: pick(ev.explanation_ja(), ev.explanation()).to_owned(),
 				suggested_action: action,
 			});
 		} else {
 			let title = if is_vhdx_guest {
-				format!("WSL2 内のビルド・アプリキャッシュ ({subject})")
+				say!(
+					"WSL2 内のビルド・アプリキャッシュ ({subject})",
+					"Build or app cache inside WSL2 ({subject})"
+				)
 			} else {
-				format!("再生成できるキャッシュ ({subject})")
+				say!("再生成できるキャッシュ ({subject})", "Cache that can be made again ({subject})")
 			};
 			let action = if is_wsl_sys_path {
-				"WSL2 システム領域内のキャッシュです（必要に応じて WSL 内のパッケージ管理コマンドで整理できます）".to_owned()
+				say!(
+					"WSL2 システム領域内のキャッシュです（必要に応じて WSL 内のパッケージ管理コマンドで整理できます）",
+					"A cache in the system area of WSL2 (clear it with the package manager inside WSL if needed)"
+				)
 			} else if needs_review {
-				"自分で置いたファイルが混じっている可能性があります。中を確かめてから選んでください".to_owned()
+				say!(
+					"自分で置いたファイルが混じっている可能性があります。中を確かめてから選んでください",
+					"Files of your own may be among them. Look inside before you choose"
+				)
 			} else if is_vhdx_guest {
-				"バスケットへ入れると WSL 経由で安全に削除し、仮想ディスク (.vhdx) 圧縮までまとめて実行できます".to_owned()
+				say!(
+					"バスケットへ入れると WSL 経由で安全に削除し、仮想ディスク (.vhdx) 圧縮までまとめて実行できます",
+					"Put it in the basket to delete it safely through WSL and compact the virtual disk (.vhdx) in one go"
+				)
 			} else {
-				"バスケットへ入れて安全に整理できます（次回使用時に自動で再作成されます）".to_owned()
+				say!(
+					"バスケットへ入れて安全に整理できます（次回使用時に自動で再作成されます）",
+					"Put it in the basket to clear it safely (it is made again the next time it is needed)"
+				)
 			};
 			out.push(DiscoveryInsight {
 				rule_id: "cache.regenerable",
@@ -956,7 +1135,7 @@ fn walk_discovery(
 				target_nodes: vec![node],
 				excluded_nodes: Vec::new(),
 				factual_title: title,
-				detection_recipe: ev.explanation_ja().to_owned(),
+				detection_recipe: pick(ev.explanation_ja(), ev.explanation()).to_owned(),
 				suggested_action: action,
 			});
 		}
@@ -997,10 +1176,19 @@ fn walk_discovery(
 			item_count: tree.descendant_count[idx],
 			target_nodes: vec![node],
 			excluded_nodes: excluded_siblings,
-			factual_title: format!("Documents 内のゲーム画面写真・録画 ({name}, {}件)", tree.descendant_count[idx]),
-			detection_recipe: "検出根拠: Documents 配下のメディア用フォルダ名と物理サイズのみ（画像中身は未読取・隣接セーブデータは除外）"
-				.to_owned(),
-			suggested_action: "見直しトレイ: 思い出フォルダや別ドライブへ引っ越し整理（自動削除対象には含めません）".to_owned(),
+			factual_title: say!(
+				"Documents 内のゲーム画面写真・録画 ({name}, {}件)",
+				"Game screenshots and recordings in Documents ({name}, {} items)",
+				tree.descendant_count[idx]
+			),
+			detection_recipe: say!(
+				"検出根拠: Documents 配下のメディア用フォルダ名と物理サイズのみ（画像中身は未読取・隣接セーブデータは除外）",
+				"Found by: name and size of media folders under Documents (pictures not read, save data next to them left out)"
+			),
+			suggested_action: say!(
+				"見直しトレイ: 思い出フォルダや別ドライブへ引っ越し整理（自動削除対象には含めません）",
+				"Review Tray: move them to a folder for memories or to another drive (never deleted automatically)"
+			),
 		});
 		return;
 	}
@@ -1022,14 +1210,20 @@ fn walk_discovery(
 			item_count: tree.descendant_count[idx],
 			target_nodes: Vec::new(),
 			excluded_nodes: vec![(node, "user save data protected against automatic cleanup")],
-			factual_title: format!(
+			factual_title: say!(
 				"AppData 内の大容量セーブ領域 ({}, {}件)",
+				"Large save data in AppData ({}, {} items)",
 				format_bytes(bytes),
 				tree.descendant_count[idx]
 			),
-			detection_recipe: "検出根拠: 普段見えない AppData 内のセーブ系フォルダ名とサイズ統計のみ（セーブ内容は未読取）".to_owned(),
-			suggested_action:
-				"セーブ領域のため自動削除から保護済み（回収見込み 0 B 計上）。自動保存やログ肥大化の確認用にフォルダを開けます".to_owned(),
+			detection_recipe: say!(
+				"検出根拠: 普段見えない AppData 内のセーブ系フォルダ名とサイズ統計のみ（セーブ内容は未読取）",
+				"Found by: name and size of save folders in the hidden AppData (saves not read)"
+			),
+			suggested_action: say!(
+				"セーブ領域のため自動削除から保護済み（回収見込み 0 B 計上）。自動保存やログ肥大化の確認用にフォルダを開けます",
+				"Save data is never deleted automatically (counted as 0 B to gain). Open the folder to check for piles of autosaves or logs"
+			),
 		});
 		return;
 	}
@@ -1113,9 +1307,18 @@ fn inspect_downloads_folder(tree: &ArenaTree, downloads_node: NodeId, out: &mut 
 			item_count: installer_count,
 			target_nodes: installer_nodes,
 			excluded_nodes: Vec::new(),
-			factual_title: format!("Downloads 内のインストーラー・イメージ形式 ({installer_count}件)"),
-			detection_recipe: "検出根拠: Downloads 直下の拡張子 (.exe/.msi/.iso 等) とサイズのみ（中身未読取）".to_owned(),
-			suggested_action: "見直しトレイ: 導入完了済みのインストーラーを選んで整理できます".to_owned(),
+			factual_title: say!(
+				"Downloads 内のインストーラー・イメージ形式 ({installer_count}件)",
+				"Installers and disk images in Downloads ({installer_count} files)"
+			),
+			detection_recipe: say!(
+				"検出根拠: Downloads 直下の拡張子 (.exe/.msi/.iso 等) とサイズのみ（中身未読取）",
+				"Found by: extension (.exe/.msi/.iso and so on) and size directly in Downloads (contents not read)"
+			),
+			suggested_action: say!(
+				"見直しトレイ: 導入完了済みのインストーラーを選んで整理できます",
+				"Review Tray: pick the installers you are done with"
+			),
 		});
 	}
 	if !extracted_archive_nodes.is_empty() {
@@ -1132,10 +1335,18 @@ fn inspect_downloads_folder(tree: &ArenaTree, downloads_node: NodeId, out: &mut 
 			item_count: extracted_count,
 			target_nodes: extracted_archive_nodes,
 			excluded_nodes: Vec::new(),
-			factual_title: format!("Downloads 内の展開済みフォルダが隣接する圧縮ファイル ({extracted_count}件)"),
-			detection_recipe: "検出根拠: 同一フォルダ内に拡張子を除いた同名ディレクトリが存在することを確認（アーカイブ中身は未読取）"
-				.to_owned(),
-			suggested_action: "見直しトレイ: 展開後のフォルダと重複している元アーカイブを確認して整理できます".to_owned(),
+			factual_title: say!(
+				"Downloads 内の展開済みフォルダが隣接する圧縮ファイル ({extracted_count}件)",
+				"Archives in Downloads with their unpacked folder beside them ({extracted_count} files)"
+			),
+			detection_recipe: say!(
+				"検出根拠: 同一フォルダ内に拡張子を除いた同名ディレクトリが存在することを確認（アーカイブ中身は未読取）",
+				"Found by: a folder of the same name next to the archive (archives not read)"
+			),
+			suggested_action: say!(
+				"見直しトレイ: 展開後のフォルダと重複している元アーカイブを確認して整理できます",
+				"Review Tray: check the archives that repeat what is in the unpacked folder"
+			),
 		});
 	}
 	if !large_media_nodes.is_empty() {
@@ -1152,9 +1363,18 @@ fn inspect_downloads_folder(tree: &ArenaTree, downloads_node: NodeId, out: &mut 
 			item_count: large_count,
 			target_nodes: large_media_nodes,
 			excluded_nodes: Vec::new(),
-			factual_title: format!("Downloads に置かれたままの大容量動画・モデル・データ ({large_count}件)"),
-			detection_recipe: "検出根拠: Downloads 直下の 256 MiB 以上の動画・モデル重み・データ拡張子のみ（中身未読取）".to_owned(),
-			suggested_action: "見直しトレイ: 所定の保管ドライブやプロジェクトフォルダへの引っ越しを検討できます".to_owned(),
+			factual_title: say!(
+				"Downloads に置かれたままの大容量動画・モデル・データ ({large_count}件)",
+				"Large videos, models, and data left in Downloads ({large_count} files)"
+			),
+			detection_recipe: say!(
+				"検出根拠: Downloads 直下の 256 MiB 以上の動画・モデル重み・データ拡張子のみ（中身未読取）",
+				"Found by: extension of videos, model weights, and data of 256 MiB or more directly in Downloads (contents not read)"
+			),
+			suggested_action: say!(
+				"見直しトレイ: 所定の保管ドライブやプロジェクトフォルダへの引っ越しを検討できます",
+				"Review Tray: consider moving them to a storage drive or a project folder"
+			),
 		});
 	}
 	if doc_nodes.len() >= 5 {
@@ -1171,10 +1391,10 @@ fn inspect_downloads_folder(tree: &ArenaTree, downloads_node: NodeId, out: &mut 
 			item_count: doc_count,
 			target_nodes: doc_nodes,
 			excluded_nodes: Vec::new(),
-			factual_title: format!("Downloads に散らばった書類ファイル束 (PDF/Office 等 {doc_count}件)"),
+			factual_title: say!("Downloads に散らばった書類ファイル束 (PDF/Office 等 {doc_count}件)", "Documents scattered in Downloads (PDF, Office, and so on: {doc_count} files)"),
 			detection_recipe:
-				"検出根拠: 容量図では小さく埋もれやすい文書拡張子 (.pdf/.xlsx/.docx 等) の件数集計のみ（文書中身は一切未読取）".to_owned(),
-			suggested_action: "見直しトレイ: 削除はせず、フォルダを開いて書類保管先への仕分けや不要分の整理に使えます".to_owned(),
+				say!("検出根拠: 容量図では小さく埋もれやすい文書拡張子 (.pdf/.xlsx/.docx 等) の件数集計のみ（文書中身は一切未読取）", "Found by: number of files with document extensions (.pdf/.xlsx/.docx and so on), which are easy to miss in a size map (documents not read)"),
+			suggested_action: say!("見直しトレイ: 削除はせず、フォルダを開いて書類保管先への仕分けや不要分の整理に使えます", "Review Tray: nothing is deleted; open the folder to sort them"),
 		});
 	}
 }
@@ -1206,11 +1426,19 @@ fn inspect_rustup_toolchains(tree: &ArenaTree, toolchains_node: NodeId, out: &mu
 			item_count: count,
 			target_nodes: nodes,
 			excluded_nodes: Vec::new(),
-			factual_title: format!("Rustup 複数ツールチェイン並存 ({count}世代: {})", names.join(", ")),
-			detection_recipe: "検出根拠: .rustup/toolchains 配下のサブディレクトリ一覧のみ".to_owned(),
-			suggested_action:
-				"公式ツール委譲: 直接ファイル削除はせず、使っていない旧版は `rustup toolchain uninstall <name>` で安全に整理できます"
-					.to_owned(),
+			factual_title: say!(
+				"Rustup 複数ツールチェイン並存 ({count}世代: {})",
+				"Several Rustup toolchains side by side ({count}: {})",
+				names.join(", ")
+			),
+			detection_recipe: say!(
+				"検出根拠: .rustup/toolchains 配下のサブディレクトリ一覧のみ",
+				"Found by: list of folders under .rustup/toolchains"
+			),
+			suggested_action: say!(
+				"公式ツール委譲: 直接ファイル削除はせず、使っていない旧版は `rustup toolchain uninstall <name>` で安全に整理できます",
+				"Use the official tool: remove old versions you do not use with `rustup toolchain uninstall <name>`"
+			),
 		});
 	}
 }
@@ -1266,11 +1494,19 @@ fn inspect_directory_patterns(tree: &ArenaTree, dir_node: NodeId, opts: Discover
 			item_count: tree.descendant_count[dir_idx],
 			target_nodes: vec![dir_node],
 			excluded_nodes: Vec::new(),
-			factual_title: format!("派生 Git Worktree 作業コピー ({})", tree.node_name(dir_node)),
-			detection_recipe: "検出根拠: `.git` がフォルダではなくリンク用ファイルである Git Worktree 構造を確認（ソース内容は未読取）"
-				.to_owned(),
-			suggested_action: "見直しトレイ: 完了したブランチや別作業用の Worktree なら、`git worktree list` を確認の上でビルド成果物や作業ツリーを整理できます"
-				.to_owned(),
+			factual_title: say!(
+				"派生 Git Worktree 作業コピー ({})",
+				"Working copy made by Git Worktree ({})",
+				tree.node_name(dir_node)
+			),
+			detection_recipe: say!(
+				"検出根拠: `.git` がフォルダではなくリンク用ファイルである Git Worktree 構造を確認（ソース内容は未読取）",
+				"Found by: `.git` is a link file instead of a folder, as in a Git Worktree (sources not read)"
+			),
+			suggested_action: say!(
+				"見直しトレイ: 完了したブランチや別作業用の Worktree なら、`git worktree list` を確認の上でビルド成果物や作業ツリーを整理できます",
+				"Review Tray: if its branch is done, check `git worktree list`, then clear its build output or the working copy"
+			),
 		});
 	}
 
@@ -1288,14 +1524,19 @@ fn inspect_directory_patterns(tree: &ArenaTree, dir_node: NodeId, opts: Discover
 			item_count: model_weights_count,
 			target_nodes: model_weights_nodes,
 			excluded_nodes: Vec::new(),
-			factual_title: format!(
+			factual_title: say!(
 				"機械学習モデル重み・チェックポイント ({}, {model_weights_count}ファイル)",
+				"Machine learning weights and checkpoints ({}, {model_weights_count} files)",
 				tree.node_name(dir_node)
 			),
-			detection_recipe: "検出根拠: モデル重み拡張子 (.safetensors/.gguf/.ckpt/.onnx/.pth) とサイズ合計のみ（中身未読取）".to_owned(),
-			suggested_action:
-				"見直しトレイ: 再取得に通信量が大きいため、削除よりも空き容量の大きい別ドライブへの引っ越し・リンク配置に適しています"
-					.to_owned(),
+			detection_recipe: say!(
+				"検出根拠: モデル重み拡張子 (.safetensors/.gguf/.ckpt/.onnx/.pth) とサイズ合計のみ（中身未読取）",
+				"Found by: extension of model weights (.safetensors/.gguf/.ckpt/.onnx/.pth) and their total size (contents not read)"
+			),
+			suggested_action: say!(
+				"見直しトレイ: 再取得に通信量が大きいため、削除よりも空き容量の大きい別ドライブへの引っ越し・リンク配置に適しています",
+				"Review Tray: downloading them again takes long, so moving them to a drive with more room is better than deleting them"
+			),
 		});
 	}
 
@@ -1315,10 +1556,18 @@ fn inspect_directory_patterns(tree: &ArenaTree, dir_node: NodeId, opts: Discover
 				item_count: count_u32,
 				target_nodes: nodes,
 				excluded_nodes: Vec::new(),
-				factual_title: format!("連番・世代シリーズフォルダ群 (`{prefix}*` · {count}世代)"),
-				detection_recipe: "検出根拠: 同一親フォルダ内に共通接頭辞＋連番を持つサブディレクトリが複数並んでいる構造のみ".to_owned(),
-				suggested_action:
-					"見直しトレイ: 最新の数世代を手元に残し、過去の世代をまとめて別ドライブへアーカイブ移動するのに適しています".to_owned(),
+				factual_title: say!(
+					"連番・世代シリーズフォルダ群 (`{prefix}*` · {count}世代)",
+					"Series of numbered folders (`{prefix}*` · {count} generations)"
+				),
+				detection_recipe: say!(
+					"検出根拠: 同一親フォルダ内に共通接頭辞＋連番を持つサブディレクトリが複数並んでいる構造のみ",
+					"Found by: several folders side by side with the same beginning and a number"
+				),
+				suggested_action: say!(
+					"見直しトレイ: 最新の数世代を手元に残し、過去の世代をまとめて別ドライブへアーカイブ移動するのに適しています",
+					"Review Tray: keep the latest few here and move the older ones to another drive together"
+				),
 			});
 		}
 	}

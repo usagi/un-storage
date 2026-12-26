@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use unstorage_core::{pick, say};
 
 use crate::wsl::{DiscoveredVhdx, discover_wsl_vhdx_files};
 
@@ -26,7 +27,6 @@ pub enum SystemTargetKind {
 /// Capacity and usage snapshot of a single system volume or virtual disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemStorageEntry {
-	pub display_name: String,
 	pub path: PathBuf,
 	pub kind: SystemTargetKind,
 	/// Total capacity in bytes (for `.vhdx`, host physical allocated bytes).
@@ -73,6 +73,23 @@ pub struct DetailedStorageEntry {
 	pub counted_in_physical_total: bool,
 }
 
+impl DetailedStorageEntry {
+	/// What this storage is called on screen, in the language chosen now.
+	#[must_use]
+	pub fn display_name(&self) -> String {
+		let label = match &self.entry.kind {
+			SystemTargetKind::VirtualDiskImage { label } => return say!("WSL2 / 仮想ディスク: {label}", "WSL2 / virtual disk: {label}"),
+			SystemTargetKind::MountedVolume => self.volume_label.as_deref().filter(|l| !l.is_empty()),
+		};
+		let kind = match self.backing {
+			VolumeBackingKind::CloudOrVirtualMount => pick("仮想/クラウド", "Virtual/cloud"),
+			_ => pick("ドライブ", "Drive"),
+		};
+		let root = self.entry.path.display();
+		label.map_or_else(|| format!("{kind} {root}"), |label| format!("{kind} {root} ({label})"))
+	}
+}
+
 /// Deduplicated machine-wide storage inventory separating true physical capacity from virtual mounts and `.vhdx` files.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SystemStorageReport {
@@ -110,7 +127,6 @@ pub fn discover_system_storage_report() -> SystemStorageReport {
 			vhdx_host_bytes = vhdx_host_bytes.saturating_add(host_file_bytes);
 			entries.push(DetailedStorageEntry {
 				entry: SystemStorageEntry {
-					display_name: format!("WSL2 / 仮想ディスク: {label}"),
 					path,
 					kind: SystemTargetKind::VirtualDiskImage { label },
 					total_bytes: host_file_bytes,
@@ -312,18 +328,8 @@ fn finalize_windows_probes(probes: &[WinProbe]) -> Vec<DetailedStorageEntry> {
 			(VolumeBackingKind::PhysicalLocal, true)
 		};
 
-		let display_name = match (&p.label, backing) {
-			(Some(lbl), VolumeBackingKind::CloudOrVirtualMount) if !lbl.is_empty() => {
-				format!("仮想/クラウド {} ({lbl})", p.root)
-			}
-			(_, VolumeBackingKind::CloudOrVirtualMount) => format!("仮想/クラウド {}", p.root),
-			(Some(lbl), _) if !lbl.is_empty() => format!("ドライブ {} ({lbl})", p.root),
-			_ => format!("ドライブ {}", p.root),
-		};
-
 		out.push(DetailedStorageEntry {
 			entry: SystemStorageEntry {
-				display_name,
 				path: PathBuf::from(&p.root),
 				kind: SystemTargetKind::MountedVolume,
 				total_bytes: p.total,
@@ -553,11 +559,6 @@ pub fn parse_posix_df_detailed(stdout: &str) -> Vec<DetailedStorageEntry> {
 
 		out.push(DetailedStorageEntry {
 			entry: SystemStorageEntry {
-				display_name: if backing == VolumeBackingKind::CloudOrVirtualMount {
-					format!("仮想/共有ボリューム {mount}")
-				} else {
-					format!("ボリューム {mount}")
-				},
 				path: PathBuf::from(mount),
 				kind: SystemTargetKind::MountedVolume,
 				total_bytes: total,

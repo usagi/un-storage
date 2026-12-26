@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use unstorage_core::pick;
 
 /// Play-history status parsed from Steam's `appmanifest_<appid>.acf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +126,10 @@ pub fn parse_appmanifest_acf(acf_text: &str, steamapps_dir: &Path, now_unix_secs
 		size_on_disk_bytes,
 		last_played_unix_secs: last_played,
 		state,
-		detection_recipe: "検出根拠: Steam 公式 appmanifest_*.acf の SizeOnDisk と LastPlayed 記録のみ（ゲームファイル変更なし）",
+		detection_recipe: pick(
+			"検出根拠: Steam 公式 appmanifest_*.acf の SizeOnDisk と LastPlayed 記録のみ（ゲームファイル変更なし）",
+			"Found by: SizeOnDisk and LastPlayed in Steam's own appmanifest_*.acf (game files untouched)",
+		),
 	})
 }
 

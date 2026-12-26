@@ -153,6 +153,15 @@ impl CleanupBasket {
 		self.adopted.len() != before
 	}
 
+	/// Words the reasons of the user's own items anew, for example after another language was chosen. `None` keeps one.
+	pub fn reword(&mut self, reason: impl Fn(&StagedCandidate) -> Option<String>) {
+		for item in &mut self.adopted {
+			if let Some(new) = reason(item) {
+				item.reason = new;
+			}
+		}
+	}
+
 	/// User-adopted items scheduled for confirmation & execution.
 	#[must_use]
 	pub fn items(&self) -> &[StagedCandidate] {

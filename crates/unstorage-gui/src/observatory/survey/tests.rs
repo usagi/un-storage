@@ -639,6 +639,27 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 	assert_eq!(i18n::msg(Msg::HdrHistory), "History");
 	assert_eq!(i18n::msg(Msg::HdrSettings), "Settings");
 
+	// Findings and the reasons in the Basket follow the language.
+	let titles = |s: &State| -> Vec<String> { s.data.as_ref().unwrap().insights.iter().map(|i| i.factual_title.clone()).collect() };
+	i18n::set_pref_for_test(1);
+	s.say_again();
+	let (node, reason) = (target, titles(&s)[0].clone());
+	let action = PlannedAction::MoveToTrash;
+	let item = StagedCandidate {
+		node,
+		action,
+		reclaimable_bytes: 1,
+		proposed_by_mcp: false,
+		reason,
+	};
+	s.basket.stage(&s.data.as_ref().unwrap().t, item).unwrap();
+	let before = titles(&s);
+	i18n::set_pref_for_test(2);
+	s.say_again();
+	assert!(titles(&s).iter().zip(&before).all(|(new, old)| new != old && new.is_ascii()));
+	assert_eq!(s.basket.items()[0].reason, titles(&s)[0]);
+	s.basket.unstage(target);
+
 	// Stage `inc` into Basket + seed history log + ExecutionReport banner
 	s.basket
 		.stage(

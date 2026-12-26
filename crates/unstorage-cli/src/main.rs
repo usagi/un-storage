@@ -8,6 +8,8 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(not(feature = "desktop"))]
+use unstorage_core::lang;
 use unstorage_core::{
 	ArenaTree, CleanupBasket, DiffKind, DiffOptions, DiscoveryOptions, EcosystemOptions, ExportFilter, InsightKind, NodeId,
 	PlanIssueSeverity, PlannedAction, ReclaimCategory, StagedCandidate, TrustTier, analyze_ecosystems, analyze_rust_target_trim,
@@ -27,6 +29,8 @@ fn verify_startup_transaction_clean() -> Result<(), Box<dyn std::error::Error>> 
 		unstorage_gui::observatory::i18n::init();
 		unstorage_gui::observatory::unpm::verify_startup_transaction_clean().map_err(io::Error::other)?;
 	}
+	#[cfg(not(feature = "desktop"))]
+	lang::use_japanese(lang::locale_tag_is_ja(&lang::detect_os_locale()));
 	#[cfg(all(not(feature = "desktop"), windows))]
 	{
 		if let Ok(exe) = env::current_exe()
@@ -425,6 +429,23 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 	Ok(())
 }
 
+fn tier_label(tier: TrustTier) -> &'static str {
+	match tier {
+		TrustTier::DirectBasketSafe => unstorage_core::pick(
+			"Tier 1 — Direct Basket Safe (再生成可能キャッシュ・粒度選択可)",
+			"Tier 1 — Direct Basket Safe (caches that can be made again, in steps)",
+		),
+		TrustTier::HumanReviewTray => unstorage_core::pick(
+			"Tier 2 — Human Review Tray (見直し・引っ越しトレイ／自動削除対象外)",
+			"Tier 2 — Human Review Tray (to look over or move, never deleted automatically)",
+		),
+		TrustTier::ExternalToolHandoff => unstorage_core::pick(
+			"Tier 3 — Official Tool / Launcher Handoff (公式ツール委譲)",
+			"Tier 3 — Official Tool / Launcher Handoff",
+		),
+	}
+}
+
 fn cmd_suggest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 	let mut target = ".";
 	let mut limit = 30_usize;
@@ -474,11 +495,7 @@ fn cmd_suggest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 		if group.is_empty() {
 			continue;
 		}
-		let heading = match tier {
-			TrustTier::DirectBasketSafe => "Tier 1 — Direct Basket Safe (再生成可能キャッシュ・粒度選択可)",
-			TrustTier::HumanReviewTray => "Tier 2 — Human Review Tray (見直し・引っ越しトレイ／自動削除対象外)",
-			TrustTier::ExternalToolHandoff => "Tier 3 — Official Tool / Launcher Handoff (公式ツール委譲)",
-		};
+		let heading = tier_label(tier);
 		println!("\n{heading}:");
 		for item in group {
 			let est_mark = if item.is_estimated { "~" } else { "" };
@@ -514,7 +531,10 @@ fn cmd_suggest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 			println!("\nSteam Library Handoff (`appmanifest_*.acf` non-destructive inspection):");
 			for g in &games {
 				let status = match g.state {
-					SteamPlayState::InstalledNeverLaunched => "Backlog / Never Launched (削除提案なし)".to_owned(),
+					SteamPlayState::InstalledNeverLaunched => unstorage_core::say!(
+						"Backlog / Never Launched (削除提案なし)",
+						"Backlog / Never Launched (not suggested for removal)"
+					),
 					SteamPlayState::Active { days_since_played } => format!("Active ({days_since_played}d ago)"),
 					SteamPlayState::Dormant { days_since_played } => {
 						format!("Dormant ({days_since_played}d untouched -> steam://nav/games)")
@@ -571,7 +591,7 @@ fn cmd_volumes() {
 		};
 		println!(
 			"  [{backing_badge}] {:<28} used {:>10} / {:>10} (free {:>10})  [fs={fs_str} id={id_str}{label_part} · {counted_note}]",
-			item.entry.display_name,
+			item.display_name(),
 			format_bytes(item.entry.used_bytes),
 			format_bytes(item.entry.total_bytes),
 			format_bytes(item.entry.free_bytes),

@@ -640,19 +640,25 @@ impl McpServer {
 					let (status_tag, guidance) = match g.state {
 						SteamPlayState::InstalledNeverLaunched => (
 							"installed_never_launched_backlog",
-							"未起動（積みゲー／プレイ予定）: 放置扱いでの削除提案は行いません",
+							unstorage_core::pick(
+								"未起動（積みゲー／プレイ予定）: 放置扱いでの削除提案は行いません",
+								"Never launched (backlog or planned): not suggested for removal",
+							),
 						),
 						SteamPlayState::Active { days_since_played } => (
 							"active",
 							if days_since_played == 0 {
-								"本日プレイ中"
+								unstorage_core::pick("本日プレイ中", "Played today")
 							} else {
-								"直近プレイ中"
+								unstorage_core::pick("直近プレイ中", "Played recently")
 							},
 						),
 						SteamPlayState::Dormant { .. } => (
 							"dormant_uninstall_candidate",
-							"長期間未起動: Steam クライアント (steam://nav/games) からアンインストール整理を検討可能（クラウドセーブ対応有無を確認）",
+							unstorage_core::pick(
+								"長期間未起動: Steam クライアント (steam://nav/games) からアンインストール整理を検討可能（クラウドセーブ対応有無を確認）",
+								"Not launched for long: consider uninstalling it in the Steam client (steam://nav/games) after checking whether it has cloud saves",
+							),
 						),
 					};
 					json!({
@@ -1177,7 +1183,7 @@ fn build_physical_system_storage_json() -> Value {
 				VolumeBackingKind::VirtualDiskFile => "virtual_disk_file",
 			};
 			json!({
-				"display_name": d.entry.display_name,
+				"display_name": d.display_name(),
 				"path": d.entry.path.to_string_lossy(),
 				"backing": backing,
 				"counted_in_physical_total": d.counted_in_physical_total,

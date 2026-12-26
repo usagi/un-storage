@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod ecosystem;
 pub mod export;
 pub mod forecast;
+pub mod lang;
 pub mod place;
 pub mod plan;
 pub mod relief;
@@ -31,6 +32,7 @@ pub use ecosystem::{
 };
 pub use export::{ExportFilter, export_jsonl, export_markdown_report, export_streaming_csv, format_bytes};
 pub use forecast::{FreeSpace, Horizon, forecast};
+pub use lang::pick;
 pub use place::is_fixed_place;
 pub use plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath};
 pub use relief::{ReliefPlan, ReliefStep, is_low_on_space, plan_relief};
@@ -392,7 +394,13 @@ pub fn split_virtual_guest_path(raw_path: &str) -> Option<(String, String)> {
 		(lhs, rhs)
 	} else {
 		let lhs = normalized.strip_suffix("/[vhdx-unreclaimed-slack]")?;
-		return Some((extract_vhdx_distro_label(lhs), "[未回収の仮想ディスク余白 (VHDX Slack)]".to_owned()));
+		return Some((
+			extract_vhdx_distro_label(lhs),
+			crate::say!(
+				"[未回収の仮想ディスク余白 (VHDX Slack)]",
+				"[Unused virtual disk space (VHDX slack)]"
+			),
+		));
 	};
 	let guest_path = if guest_rel.is_empty() {
 		"/".to_owned()
