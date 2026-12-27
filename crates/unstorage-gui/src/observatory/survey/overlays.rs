@@ -292,29 +292,20 @@ impl State {
 		);
 		text(c, hero.x + 16., hero.y + 7., hero.w - 96., 14., p.ink, title, 0.);
 
-		if plan.items.is_empty() {
-			// Nothing is planned, so there is no before and after.
-		} else if vol_total > 0 {
-			let gain = if direct_delete {
-				ready_bytes
-			} else {
-				plan.executable_immediate_freed_bytes
-			};
-			let free_after = free_now.saturating_add(gain).min(vol_total);
-			let trash_line = i18n::fmt(Msg::BasketHeroTrashFmt, &[("size", &size(plan.executable_trash_bytes))]);
-			let ba_line = i18n::fmt(
-				Msg::BasketHeroBeforeAfterFmt,
-				&[("free", &size(free_now)), ("after", &size(free_after)), ("gain", &size(gain))],
+		let estimate = recovery::Estimate::executable(&plan);
+		let (gain, later) = estimate.gains(direct_delete);
+		if !plan.items.is_empty() {
+			let timing = estimate.label(direct_delete);
+			text(c, hero.x + 16., hero.y + 30., hero.w - 32., 13.5, p.mint, timing, 0.);
+		}
+		if !plan.items.is_empty() && vol_total > 0 {
+			let after = free_now.saturating_add(gain).min(vol_total);
+			let released = after.saturating_add(later).min(vol_total);
+			let timeline = i18n::fmt(
+				Msg::FreeTimeline,
+				&[("free", &size(free_now)), ("after", &size(after)), ("later", &size(released))],
 			);
-			let ba_line = if direct_delete || plan.executable_trash_bytes == 0 {
-				ba_line
-			} else if gain == 0 {
-				trash_line
-			} else {
-				format!("{ba_line}   ·   {trash_line}")
-			};
-			text(c, hero.x + 16., hero.y + 30., hero.w - 96., 13.5, p.mint, ba_line, 0.);
-
+			text(c, hero.x + 360., hero.y + 8., hero.w - 376., 12., p.ink, timeline, 1.);
 			let grid = PixelGrid::new(c.geometry().2);
 			let raw_gauge = area(hero.x + 16., hero.y + 56., hero.w - 32., 12.);
 			let gauge = grid.map_or(raw_gauge, |g| g.snap(raw_gauge));
@@ -352,12 +343,6 @@ impl State {
 					c.rect_radii_gradient(gain_r, radii, p.mint, mix_rgb(p.mint, 0x00ff_ffff, 0.22), 0., 1.);
 				}
 			}
-		} else {
-			let ba_line = i18n::fmt(
-				Msg::BasketHeroNoVolFmt,
-				&[("gain", &size(ready_bytes)), ("n", &plan.items.len().to_string())],
-			);
-			text(c, hero.x + 16., hero.y + 36., hero.w - 32., 14.5, p.mint, ba_line, 0.);
 		}
 
 		let mut cur_y = hero.bottom() + 10.;
@@ -1423,7 +1408,7 @@ impl State {
 		}
 		if caps.is_staged || caps.is_partial {
 			items.push((Action::ToggleCheck(cm.node), i18n::msg(Msg::CtxRemoveBasket), false));
-		} else if caps.can_stage_delete {
+		} else if caps.can_stage_delete && (self.active_tab == WorkspaceTab::Explorer || self.may_check(&d, cm.node)) {
 			let parts = self.has_parts_to_tidy(&d, cm.node);
 			let label = if parts { Msg::ListPutPartsBtn } else { Msg::CtxAddBasket };
 			items.push((Action::ToggleCheck(cm.node), i18n::msg(label), true));

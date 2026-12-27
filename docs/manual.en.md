@@ -11,7 +11,7 @@ U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scope
 1. **Launch and choose a target**  
    Extract the Windows ZIP and run `unstorage.exe` (no extra runtime required). On GNU/Linux, extract the tar.gz and run `./unstorage`. Pick a drive, folder, WSL2 `ext4.vhdx` image, or saved `.unsnap` snapshot to start inspecting.
 2. **Look at the disc, then pick what to tidy up**  
-   **1. Disk** shows what takes up space. Gold is free space and the green rim is what can be tidied up. Click to select, double-click or press Enter to look inside, and press Esc or the center of the disc to go back. **Review What Can Go** opens **2. Tidy Up**, a list of what can go, sorted by how much could go at most. Check only the rows you want to clean. The number on a row is what goes into the Basket. For a Rust `target/`, **How Far…** offers four choices. Dot-folders (`.target`, `.cargo/registry`, `.venv`, `.cache`, etc.) are excluded from auto-suggestions by default.
+   **1. Disk** shows what takes up space. Gold is free space and the green rim is what can be tidied up. Click to select, double-click or press Enter to look inside, and press Esc or the center of the disc to go back. Select a file or folder on the disc or in the list beside it and choose **Put in Basket**, even without a suggestion. For folders with suggestions inside, choose **Add the Whole Folder** for everything, or right-click and choose **Put What Can Go in Basket** (Space) for just the suggested items. **Review What Can Go** opens **2. Tidy Up**, a list of what can go, sorted by how much could go at most. Check only the rows you want to clean. The number on a row is what goes into the Basket. For a Rust `target/`, **How Far…** offers four choices. Dot-folders (`.target`, `.cargo/registry`, `.venv`, `.cache`, etc.) are excluded from auto-suggestions by default.
 3. **Check Before → After free space and execute**  
    Open **3. Basket** to review the projected host drive recovery and action mode (held for 7 days by default; permanent delete, cross-drive archive move, or WSL2 `.vhdx` compaction). Every item is written to a log of the run, which you can open later from **History**.
 
@@ -51,7 +51,12 @@ The same goes for `/tmp` inside WSL2. If anything in one of the folders directly
 <details>
 <summary>The List (Folders and Largest Files)</summary>
 
-Press **As a List** on the Disk screen to see the same place as a table.
+Choose **Disc + tree** on the Disk screen to see the disc and folder tree together. The disc shows the expanded folder or the selected file’s parent. Click a sector to reveal its row. Toggle **Disc + tree** to use the full width for the list.
+
+- **Multiple selection** — Ctrl-click to add or deselect rows in a list or search results. Shift-click or Shift+↑/↓ selects a range. **Add whole items** includes folder contents. Selecting a parent and child adds just the parent. Protected items, build outputs needing a scope and overlapping plans are skipped. **Remove from Basket** removes exact matches only. Esc clears the selection.
+- **Filters** — Open Search (Ctrl+F), choose presets, edit their values and press Enter. For example, `ext:mp4,mkv min:1GiB before:2026-01-01` finds videos of at least 1 GiB modified before 2026 across the whole scan. Add a name fragment to narrow the results. Filters match files only.
+- **Limits** — `min:` and `max:` include the stated allocated size. Use whole numbers in B, KB through TB or KiB through TiB. Dates use local time and YYYY-MM-DD. The day in `since:` is included and the day in `before:` is excluded.
+- **Free space** — The list estimates gains from selected items. Step 3 counts only items that pass validation. Holding items frees no space immediately. The additional amount after seven days assumes successful release. Permanent deletion and cross-drive moves count toward immediate gains. Removing files inside WSL alone does not free host space.
 
 - **Folders**: press the mark on the left, or double-click, to open a folder in place. The green part is what can be tidied up. With an earlier record, a column shows the change. Press a heading to sort.
 - **Largest Files**: up to 1,000 of the largest files, wherever they are. Double-click one to see it among its folders.

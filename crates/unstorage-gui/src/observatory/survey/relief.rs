@@ -95,7 +95,22 @@ impl State {
 			return;
 		}
 		let Some(plan) = plan else {
-			draw_mint_cta(self, c, button, Action::ShowInsights, i18n::msg(Msg::DiscReviewBtn), p);
+			let files = Action::List(Listing::Files);
+			if d.insights.iter().any(|ins| !self.insight_is_gone(d, ins)) {
+				let review = area(x, button.y, button.w.min(tw - 154.), button.h);
+				draw_mint_cta(self, c, review, Action::ShowInsights, i18n::msg(Msg::DiscReviewBtn), p);
+				draw_button(
+					self,
+					c,
+					area(review.right() + 10., button.y, 144., button.h),
+					files,
+					i18n::msg(Msg::ListFiles),
+					false,
+					p,
+				);
+			} else {
+				draw_mint_cta(self, c, button, files, i18n::msg(Msg::ListFiles), p);
+			}
 			return;
 		};
 		if self.refresh.is_some() {

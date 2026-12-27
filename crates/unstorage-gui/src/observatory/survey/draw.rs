@@ -918,8 +918,6 @@ impl State {
 			return;
 		};
 
-		let t = &d.t;
-		let total = t.allocated_bytes[0];
 		let footer = h - 94.;
 
 		// ── Bottom Status Strip (`y = h - 28 .. h`) ──
@@ -975,25 +973,23 @@ impl State {
 			WorkspaceTab::Suggestions | WorkspaceTab::Explorer => {
 				// ── Persistent Bottom Basket Recovery Dock (`y = footer .. footer + 62`) ──
 				let basket_count = self.basket_exact.len();
-				let gain = self.staged_total_bytes;
+				let (gain, _) = self.estimate.gains(self.deletes_directly());
 				let (vol_total, free_now) = self.effective_volume_info(d);
 				let dock_r = area(12., footer, w - 24., 62.);
 				if basket_count > 0 {
 					let dock_radii = if tier >= 3 { [6., 18., 6., 6.] } else { [8.; 4] };
 					draw_glass_surface(c, dock_r, dock_radii, tier, true, eff_theme, p);
 					let info_w = (w - 404.).max(220.);
-					let head = i18n::fmt(Msg::DockSelectedHeadFmt, &[("n", &basket_count.to_string()), ("gain", &size(gain))]);
+					let head = i18n::fmt(
+						Msg::DockSelectedHeadFmt,
+						&[("n", &basket_count.to_string()), ("gain", &size(self.staged_total_bytes))],
+					);
 					text(c, 24., footer + 7., info_w, 13.5, p.mint, head, 0.);
 
+					let label = self.estimate.label(self.deletes_directly());
+					let bar_x = 24. + (info_w * 0.80).min(620.);
+					text(c, 24., footer + 33., bar_x - 34., 12., p.ink, label, 0.);
 					if vol_total > 0 {
-						let free_after = free_now.saturating_add(gain).min(vol_total);
-						let sub = i18n::fmt(
-							Msg::DockSelectedSubVolFmt,
-							&[("free", &size(free_now)), ("after", &size(free_after))],
-						);
-						text(c, 24., footer + 33., (info_w * 0.65).max(200.), 12., p.ink, sub, 0.);
-
-						let bar_x = 24. + (info_w * 0.66).clamp(260., 420.);
 						let bar_w = (info_w - (bar_x - 24.) - 12.).max(0.);
 						if bar_w >= 72. {
 							let grid = PixelGrid::new(dpi);
@@ -1034,9 +1030,6 @@ impl State {
 								}
 							}
 						}
-					} else {
-						let sub = i18n::fmt(Msg::DockSelectedSubNoVolFmt, &[("total", &size(total))]);
-						text(c, 24., footer + 33., info_w, 12., p.dim, sub, 0.);
 					}
 
 					if self.job.is_none() {
@@ -1095,6 +1088,25 @@ impl State {
 
 		// After the tabs, because each of them starts by discarding what can be clicked below the top bar.
 		self.draw_refresh_status(c, w, status_y, p);
+
+		if self.editing == Some(Find) {
+			self.hits.retain(|(_, a)| matches!(a, Submit | Close));
+			self.track = None;
+			c.rect(area(0., 50., w, 76.), 0., p.panel, 0.);
+			let mut x = 18.;
+			for (preset, label, width) in [
+				("ext:zip,7z,rar,tar,gz", i18n::msg(Msg::FilterTypes), 120.),
+				("ext:mp4,mkv,mov,webm,avi", i18n::msg(Msg::FilterVideo), 96.),
+				("min:1GiB", "≥ 1 GiB", 104.),
+				("max:100MiB", "≤ 100 MiB", 112.),
+				("before:", i18n::msg(Msg::FilterOlder), 148.),
+				("since:", i18n::msg(Msg::FilterRecent), 148.),
+			] {
+				draw_button(self, c, area(x, 58., width, 30.), Action::FilterPreset(preset), label, false, p);
+				x += width + 10.;
+			}
+			text(c, 18., 94., w - 36., 12., p.ink, i18n::msg(Msg::FilterHint), 0.);
+		}
 
 		// ── Floating Right-Click Context Menu ──
 		if self.context_menu.is_some() && !executing_cleanup && self.modal == ModalKind::None {

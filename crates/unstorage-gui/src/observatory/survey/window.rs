@@ -190,6 +190,14 @@ impl App {
 			match k {
 				Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => s.scroll(1),
 				Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => s.scroll(-1),
+				Key::Named(NamedKey::Space) if !event.repeat => {
+					if let (Some(d), Some(n)) = (&s.data, s.disc.picked())
+						&& s.may_check(d, n)
+						&& !State::is_recycle_bin_node(d, n)
+					{
+						s.act(ToggleCheck(n), &self.proxy);
+					}
+				}
 				Key::Named(NamedKey::Enter) => {
 					if let Some(n) = s.disc.picked() {
 						s.act(Action::DiscOpen(n), &self.proxy);
@@ -209,6 +217,14 @@ impl App {
 		}
 
 		match k {
+			Key::Named(NamedKey::Space) if !s.selection.many.is_empty() => {
+				if !event.repeat {
+					let remove = s.selection.many.iter().all(|&id| s.is_node_staged(id));
+					s.act(Action::Batch(!remove), &self.proxy);
+				}
+			}
+			Key::Named(NamedKey::Delete) if !s.selection.many.is_empty() => s.act(Action::Batch(false), &self.proxy),
+			Key::Named(NamedKey::Escape) if !s.selection.many.is_empty() => s.act(Action::ClearSelection, &self.proxy),
 			Key::Named(NamedKey::ArrowLeft) if self.mods.alt_key() => s.act(Back, &self.proxy),
 			Key::Named(NamedKey::Backspace | NamedKey::Escape) => s.act(Up, &self.proxy),
 			Key::Named(key) if s.listing == Listing::Gone => match key {
@@ -252,7 +268,12 @@ impl App {
 					NamedKey::End => s.rows.len() - 1,
 					_ => return,
 				};
-				s.act(Row(s.rows[j.min(s.rows.len() - 1)]), &self.proxy);
+				let id = s.rows[j.min(s.rows.len() - 1)];
+				if self.mods.shift_key() && s.job.is_none() {
+					s.select_row(id, self.mods.control_key(), true);
+				} else {
+					s.act(Row(id), &self.proxy);
+				}
 			}
 			_ => {}
 		}
@@ -439,8 +460,16 @@ impl ApplicationHandler<Answer> for App {
 					if let Some(a) = s.press.take()
 						&& Some(a) == hit
 					{
-						let action = s.pointer_action(a, x, y);
-						s.act(action, &self.proxy);
+						if let Action::Row(n) = a
+							&& (self.mods.control_key() || self.mods.shift_key())
+							&& s.job.is_none()
+						{
+							s.click = None;
+							s.select_row(n, self.mods.control_key(), self.mods.shift_key());
+						} else {
+							let action = s.pointer_action(a, x, y);
+							s.act(action, &self.proxy);
+						}
 					}
 				}
 			}
@@ -451,11 +480,10 @@ impl ApplicationHandler<Answer> for App {
 			} => {
 				let s = &mut self.state;
 				if s.modal == ModalKind::None
-					&& !s.is_busy_executing()
-					&& s.active_tab == WorkspaceTab::Explorer
-					&& let Some(Action::Row(n)) = s.hit(x, y)
+					&& s.job.is_none()
+					&& let Some(action @ (Action::Row(n) | Action::DiscPick(n))) = s.hit(x, y)
 				{
-					s.act(Action::Row(n), &self.proxy);
+					s.act(action, &self.proxy);
 					s.context_menu = Some(ContextMenuState { node: n, x, y });
 				} else {
 					s.context_menu = None;

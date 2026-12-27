@@ -21,9 +21,11 @@
 pub(super) mod data;
 mod disc;
 mod draw;
+mod filters;
 mod growth;
 mod list;
 mod overlays;
+mod recovery;
 mod relief;
 #[cfg(test)]
 mod tests;
@@ -154,6 +156,10 @@ enum Action {
 	Sort(usize),
 	Track,
 	List(Listing),
+	ToggleSplit,
+	Batch(bool),
+	ClearSelection,
+	FilterPreset(&'static str),
 	ListMenu(Id),
 	Submit,
 	Close,
@@ -312,12 +318,15 @@ struct Cause {
 pub(super) struct State {
 	click: Option<(Id, Instant, f32, f32)>,
 	disc: disc::Disc,
+	tree_disc: disc::Disc,
 	relief: relief::Relief,
 
 	data: Option<Arc<Data>>,
 	/// The open tree compared with an earlier record, for the list alone.
 	since: Option<Arc<Data>>,
 	listing: Listing,
+	split: bool,
+	selection: list::Selection,
 	expanded: HashSet<Id>,
 	rows: Vec<Id>,
 	/// Size of the largest row, which the bars are drawn against.
@@ -390,6 +399,7 @@ pub(super) struct State {
 	basket_exact: HashMap<Id, PlannedAction>,
 	basket_branch_bytes: HashMap<Id, u64>,
 	staged_total_bytes: u64,
+	estimate: recovery::Estimate,
 	cleaned_nodes: HashSet<Id>,
 	live_recycle_bytes: Option<u64>,
 	live_free_bytes_override: Option<u64>,
@@ -424,6 +434,8 @@ impl Default for State {
 			data: None,
 			since: None,
 			listing: Listing::default(),
+			split: true,
+			selection: list::Selection::default(),
 			expanded: HashSet::new(),
 			rows: vec![],
 			widest: 1,
@@ -455,6 +467,7 @@ impl Default for State {
 
 			phase: AppPhase::Launcher,
 			disc: disc::Disc::default(),
+			tree_disc: disc::Disc::default(),
 			relief: relief::Relief::default(),
 			active_tab: WorkspaceTab::Disk,
 			modal: ModalKind::None,
@@ -485,6 +498,7 @@ impl Default for State {
 			basket_exact: HashMap::new(),
 			basket_branch_bytes: HashMap::new(),
 			staged_total_bytes: 0,
+			estimate: recovery::Estimate::default(),
 			cleaned_nodes: HashSet::new(),
 			live_recycle_bytes: None,
 			live_free_bytes_override: None,
@@ -905,22 +919,18 @@ impl State {
 		self.basket_exact.clear();
 		self.basket_branch_bytes.clear();
 		self.staged_total_bytes = 0;
+		self.estimate = recovery::Estimate::default();
 
 		let Some(d) = &self.data else {
 			return;
 		};
-		let items = self.basket.items();
-		for cand in items {
+		for cand in self.basket.outermost(&d.t) {
 			if self.cleaned_nodes.contains(&cand.node) {
 				continue;
 			}
-			let covered_by_ancestor = items
-				.iter()
-				.any(|other| other.node != cand.node && d.t.is_ancestor(other.node, cand.node, false));
-			if covered_by_ancestor {
-				continue;
-			}
 			self.basket_exact.insert(cand.node, cand.action.clone());
+			self.estimate
+				.add(&cand.action, cand.reclaimable_bytes, d.t.is_virtual_guest_node(cand.node));
 			self.staged_total_bytes = self.staged_total_bytes.saturating_add(cand.reclaimable_bytes);
 
 			let mut p = d.t.parent.get(cand.node.0 as usize).copied().unwrap_or(Id::NONE);
@@ -1769,6 +1779,7 @@ impl State {
 		self.sort = if data.earlier.is_some() { list::BY_GROWTH } else { list::BY_SIZE };
 		self.desc = true;
 		self.disc = disc::Disc::default();
+		self.tree_disc = disc::Disc::default();
 		self.click = None;
 		self.since = None;
 		self.selected = None;
@@ -1872,8 +1883,12 @@ impl State {
 		if let Some((_, a)) = self.hits.iter().rev().find(|(b, _)| b.contains(x, y)) {
 			return Some(*a);
 		}
-		if self.modal == ModalKind::None && self.active_tab == WorkspaceTab::Disk && self.data.is_some() {
-			return self.disc.hit(x, y);
+		if self.context_menu.is_none() && self.modal == ModalKind::None && self.editing.is_none() && self.data.is_some() {
+			match self.active_tab {
+				WorkspaceTab::Disk => return self.disc.hit(x, y),
+				WorkspaceTab::Explorer if self.split && self.listing == Listing::Folders => return self.tree_disc.hit(x, y),
+				_ => {}
+			}
 		}
 		None
 	}
@@ -1895,6 +1910,10 @@ impl State {
 				self.editing = None;
 				self.input.blur();
 				self.show_listing(Listing::Folders);
+				return;
+			}
+			if let Err(e) = filters::Filters::parse(&v) {
+				self.notice = e;
 				return;
 			}
 			if let Some(d) = self.data.clone() {
@@ -2209,7 +2228,12 @@ impl State {
 			Id(0)
 		};
 		let (tab, sort, desc) = (self.active_tab, self.sort, self.desc);
-		let selected = self.selected.map(nearest);
+		let many: HashSet<_> = self.selection.many.iter().copied().filter_map(moved).collect();
+		let selected = if many.is_empty() {
+			self.selected.map(nearest)
+		} else {
+			self.selected.and_then(moved).or_else(|| many.iter().copied().min_by_key(|id| id.0))
+		};
 		let row = self.offset;
 		let expanded: HashSet<Id> = self.expanded.iter().copied().filter_map(moved).collect();
 		let scopes: HashMap<Id, usize> = self
@@ -2255,6 +2279,9 @@ impl State {
 		self.expanded = expanded;
 		self.selected = selected;
 		self.show_listing(Listing::Folders);
+		if many.len() > 1 {
+			self.selection.many = many;
+		}
 		self.offset = row;
 		self.disc.open(disc_root);
 		if let Some(n) = disc_picked {
@@ -2397,6 +2424,7 @@ impl State {
 				self.modal = ModalKind::None;
 				self.active_tab = WorkspaceTab::Disk;
 			}
+			DiscPick(id) if self.active_tab == WorkspaceTab::Explorer => self.show_in_folders(id),
 			DiscPick(id) => self.disc.pick(id),
 			DiscOpen(id) => {
 				if let Some(d) = &self.data
@@ -2413,10 +2441,16 @@ impl State {
 				}
 			}
 			DiscUp => {
-				if let Some(d) = self.data.clone() {
-					self.disc.up(&d);
-					self.hover = None;
+				if self.active_tab == WorkspaceTab::Explorer {
+					let id = self.tree_disc.root();
+					if id != Id(0) {
+						self.expanded.remove(&id);
+						self.show_in_folders(id);
+					}
+				} else if let Some(d) = &self.data {
+					self.disc.up(d);
 				}
+				self.hover = None;
 			}
 			DiscReview(id) => self.review_from_disc(id),
 			DiscGrowth(on) => {
@@ -2621,7 +2655,21 @@ impl State {
 				};
 				self.set_input_text(&initial);
 			}
-			List(listing) => self.show_listing(listing),
+			List(listing) => {
+				if self.active_tab == WorkspaceTab::Disk {
+					self.active_tab = WorkspaceTab::Explorer;
+					(self.sort, self.desc) = (list::BY_SIZE, true);
+					self.selected = None;
+					if listing == Listing::Folders {
+						self.split = true;
+						if let Some(n) = self.disc.picked() {
+							self.show_in_folders(n);
+							return;
+						}
+					}
+				}
+				self.show_listing(listing);
+			}
 			ListMenu(node) => {
 				if let Some((r, _)) = self.hits.iter().find(|(_, action)| *action == a) {
 					self.context_menu = Some(ContextMenuState { node, x: r.x, y: r.y });
@@ -2685,10 +2733,14 @@ impl State {
 					self.show_in_folders(n);
 				}
 			}
-			Row(id) => {
-				self.selected = Some(id);
-				self.reveal = true;
+			Row(id) => self.select_row(id, false, false),
+			Action::Batch(add) => self.batch(add),
+			Action::ClearSelection => {
+				self.selection = list::Selection::default();
+				self.selected = None;
 			}
+			Action::ToggleSplit => self.split = !self.split,
+			Action::FilterPreset(key) => self.filter_preset(key),
 			Up => {
 				if self.modal != ModalKind::None {
 					self.modal = ModalKind::None;
@@ -2697,7 +2749,12 @@ impl State {
 				self.leave_list();
 			}
 			Copy => {
-				if let (Some(d), Some(id)) = (&self.data, self.selected) {
+				let selected = if self.active_tab == WorkspaceTab::Disk {
+					self.disc.picked()
+				} else {
+					self.selected
+				};
+				if let (Some(d), Some(id)) = (&self.data, selected) {
 					self.notice = match arboard::Clipboard::new().and_then(|mut c| c.set_text(d.path(id))) {
 						Ok(()) => i18n::msg(Msg::NoticeCopiedPath).into(),
 						Err(e) => e.to_string(),
@@ -3374,7 +3431,7 @@ impl State {
 				&& (x - px).abs() <= 5.
 				&& (y - py).abs() <= 5.
 			{
-				return if matches!(a, Action::DiscPick(_)) {
+				return if matches!(a, Action::DiscPick(_)) && self.active_tab == WorkspaceTab::Disk {
 					Action::DiscOpen(n)
 				} else {
 					Action::Open(n)

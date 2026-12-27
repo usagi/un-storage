@@ -129,15 +129,7 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 	let mut archive_demands: HashMap<String, u64> = HashMap::new();
 	let mut preliminary: Vec<ValidatedPlanItem> = Vec::with_capacity(adopted.len());
 
-	for cand in adopted {
-		// Skip nested child selections already covered by an adopted ancestor directory
-		let covered_by_ancestor = adopted
-			.iter()
-			.any(|other| other.node != cand.node && tree.is_ancestor(other.node, cand.node, false));
-		if covered_by_ancestor {
-			continue;
-		}
-
+	for cand in basket.outermost(tree) {
 		let idx = cand.node.0 as usize;
 		let src_str = tree.node_path(cand.node);
 		let rel_str = compute_relative_archive_subpath(&tree.root_path, &src_str);

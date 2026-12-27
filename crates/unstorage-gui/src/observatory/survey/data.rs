@@ -495,7 +495,7 @@ impl Data {
 	/// Everything whose name holds `q`, in the given order.
 	pub fn search(&self, q: &str, col: usize, desc: bool, m: &Meter) -> Result<Vec<Id>, String> {
 		let t = &self.t;
-		let needle = q.to_lowercase();
+		let filters = super::filters::Filters::parse(q)?;
 		let mut hits = vec![false; t.segments.len()];
 		m.phase(3, t.segments.len() + t.len());
 		for (symbol, name) in t.segments.iter() {
@@ -503,14 +503,7 @@ impl Data {
 				m.done.store(symbol.0 as usize, Relaxed);
 				m.check()?;
 			}
-			let lower = name.to_lowercase();
-			hits[symbol.0 as usize] = if let Some(suffix) = needle.strip_prefix('*') {
-				lower.ends_with(suffix)
-			} else if let Some(prefix) = needle.strip_suffix('*') {
-				lower.starts_with(prefix)
-			} else {
-				lower.contains(&needle)
-			};
+			hits[symbol.0 as usize] = filters.matches_name(&name.to_lowercase());
 		}
 		let mut out = Vec::new();
 		for (i, s) in t.name.iter().enumerate().skip(1) {
@@ -518,7 +511,10 @@ impl Data {
 				m.check()?;
 				m.done.store(i + t.segments.len(), Relaxed);
 			}
-			if !self.hidden[i] && hits[s.0 as usize] {
+			if !self.hidden[i]
+				&& hits[s.0 as usize]
+				&& filters.matches(t.flags[i].contains(Flags::IS_DIR), t.allocated_bytes[i], t.mtime_unix_secs[i])
+			{
 				out.push(Id(u32::try_from(i).map_err(|e| e.to_string())?));
 			}
 		}

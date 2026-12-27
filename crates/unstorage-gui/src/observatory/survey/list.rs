@@ -47,6 +47,12 @@ fn width_of(c: &mut Canvas<'_>, s: &str, pt: f32) -> f32 {
 		.unwrap_or(0.)
 }
 
+#[derive(Default)]
+pub(super) struct Selection {
+	pub anchor: Option<Id>,
+	pub many: HashSet<Id>,
+}
+
 impl Data {
 	/// Rows of the table while the folders in `open` are unfolded.
 	pub(super) fn open_rows(&self, open: &HashSet<Id>, col: usize, desc: bool) -> Vec<Id> {
@@ -109,6 +115,7 @@ impl State {
 	}
 
 	pub(super) fn show_listing(&mut self, listing: Listing) {
+		self.selection = Selection::default();
 		self.listing = listing;
 		self.query.clear();
 		self.hover = None;
@@ -142,6 +149,7 @@ impl State {
 		let Some(d) = self.data.clone().filter(|d| d.dir(n)) else {
 			return;
 		};
+		self.selection = Selection::default();
 		if self.expanded.remove(&n) {
 			if self.selected.is_some_and(|s| d.t.is_ancestor(n, s, false)) {
 				self.selected = Some(n);
@@ -158,6 +166,7 @@ impl State {
 		let (Some(d), Some(n), Listing::Folders) = (self.data.clone(), self.selected, self.listing) else {
 			return;
 		};
+		self.selection = Selection::default();
 		let open = d.dir(n) && self.expanded.contains(&n);
 		if inward == open && open {
 			let at = self.rows.iter().position(|&r| r == n);
@@ -232,7 +241,14 @@ impl State {
 		// The dock of the Basket takes the place below as soon as something is in it.
 		let bottom = if self.basket_exact.is_empty() { footer + 62. } else { footer - 6. };
 		let card = area(12., bottom - CARD_H, w - 24., CARD_H);
-		let panel = area(12., 54., w - 24., card.y - 60.);
+		let side = if self.split && self.listing == Listing::Folders {
+			let width = (w * 0.30).min(card.y - 64.);
+			self.draw_tree_disc(c, area(12., 54., width, card.y - 60.), &d, p);
+			width + 10.
+		} else {
+			0.
+		};
+		let panel = area(12. + side, 54., w - 24. - side, card.y - 60.);
 		let corner = if self.visual_tier >= 3 { 12. } else { 8. };
 		draw_glass_surface(c, panel, [corner; 4], self.visual_tier, false, self.effective_theme(), p);
 
@@ -266,7 +282,7 @@ impl State {
 	fn draw_list_switch(&mut self, c: &mut Canvas<'_>, panel: Bounds, d: &Data, p: Palette) {
 		let y = panel.y + 6.;
 		let mut x = panel.x + 12.;
-		let info = if self.listing == Listing::Search {
+		let mut info = if self.listing == Listing::Search {
 			draw_button(self, c, area(x, y, 96., 28.), Action::Up, i18n::msg(Msg::NavClear), false, p);
 			x += 108.;
 			i18n::fmt(Msg::ListFoundFmt, &[("q", &self.query), ("n", &disc::grouped(self.rows.len()))])
@@ -295,8 +311,29 @@ impl State {
 				}
 			}
 		};
+		if self.listing == Listing::Folders {
+			draw_step_button(
+				self,
+				c,
+				area(x, y, 126., 28.),
+				Action::ToggleSplit,
+				i18n::msg(Msg::Split),
+				self.split,
+				p,
+			);
+			x += 132.;
+		}
 		let left = x + 8.;
-		text(c, left, y + 5., panel.right() - 16. - left, 12., p.dim, info, 1.);
+		let room = panel.right() - 16. - left;
+		if self.listing == Listing::Folders && width_of(c, &info, 12.) > room {
+			let (total, free) = self.effective_volume_info(d);
+			info = if total > 0 {
+				format!("{}  {}", i18n::msg(Msg::DiscFree), size(free))
+			} else {
+				size(d.t.allocated_bytes[0])
+			};
+		}
+		text(c, left, y + 5., room, 12., p.dim, info, 1.);
 	}
 
 	fn draw_list_rows(&mut self, c: &mut Canvas<'_>, panel: Bounds, d: &Data, growth: bool, p: Palette) {
@@ -346,8 +383,10 @@ impl State {
 			let y = TOP + i as f32 * ROW;
 			let row = area(left, y, right - left, ROW - 1.);
 			let caps = self.capabilities(d, n);
-			let active = self.selected == Some(n);
-			let hot = [Action::Row(n), Action::Toggle(n)].iter().any(|&a| self.hover == Some(a));
+			let active = self.selected == Some(n) || self.selection.many.contains(&n);
+			let hot = [Action::Row(n), Action::Toggle(n), Action::DiscPick(n)]
+				.iter()
+				.any(|&a| self.hover == Some(a));
 			if active || hot {
 				c.rect(row, 5., if active { p.sel } else { p.raised }, 0.);
 			}
@@ -366,7 +405,7 @@ impl State {
 					depth += 1;
 					at = d.t.parent[at.0 as usize];
 				}
-				x += depth as f32 * INDENT;
+				x += (depth as f32 * INDENT).min((name_w - 216.).max(0.));
 				if d.dir(n) && d.t.first_child[j].is_some() {
 					let toggle = area(x, y, 24., ROW - 1.);
 					self.hits.push((toggle, Action::Toggle(n)));
@@ -536,6 +575,24 @@ impl State {
 
 	fn draw_list_card(&mut self, c: &mut Canvas<'_>, card: Bounds, d: &Data, p: Palette) {
 		let x = card.x + 18.;
+		if !self.selection.many.is_empty() {
+			let count = i18n::fmt(Msg::BatchCount, &[("n", &self.selection.many.len().to_string())]);
+			text(c, x, card.y + 13., card.w - 630., 15., p.ink, count, 0.);
+			text(c, x, card.y + 49., card.w - 36., 12., p.dim, i18n::msg(Msg::BatchHint), 0.);
+			if self.job.is_none() {
+				let mut right = card.right() - 18.;
+				for (a, label, width) in [
+					(Action::Batch(true), Msg::BatchAdd, 212.),
+					(Action::Batch(false), Msg::BatchRemove, 176.),
+					(Action::ClearSelection, Msg::BatchClear, 112.),
+				] {
+					right -= width;
+					draw_button(self, c, area(right, card.y + 8., width, 34.), a, i18n::msg(label), false, p);
+					right -= 10.;
+				}
+			}
+			return;
+		}
 		let Some(n) = self.selected.filter(|_| self.listing != Listing::Gone) else {
 			let hint = if self.listing == Listing::Gone {
 				Msg::VanishedExplain2
@@ -591,5 +648,83 @@ impl State {
 		text(c, x, card.y + 34., tw, 11.5, p.dim, path, 0.);
 		let (story, ink) = self.list_story(d, n, p);
 		text(c, x, card.y + 56., tw, 12.5, ink, story, 0.);
+	}
+}
+
+impl State {
+	pub(super) fn select_row(&mut self, n: Id, ctrl: bool, shift: bool) {
+		let mut focus = Some(n);
+		let selection = &mut self.selection;
+		if shift {
+			let anchor = *selection.anchor.get_or_insert(self.selected.unwrap_or(n));
+			if !ctrl {
+				selection.many.clear();
+			}
+			if let (Some(a), Some(b)) = (self.rows.iter().position(|&r| r == anchor), self.rows.iter().position(|&r| r == n)) {
+				selection.many.extend(&self.rows[a.min(b)..=a.max(b)]);
+			}
+		} else if ctrl {
+			selection.anchor = Some(n);
+			if selection.many.is_empty() {
+				selection.many.extend(self.selected);
+			}
+			if !selection.many.insert(n) {
+				selection.many.remove(&n);
+				focus = self.rows.iter().find(|r| selection.many.contains(r)).copied();
+			}
+		} else {
+			selection.many.clear();
+			selection.anchor = Some(n);
+		}
+		if selection.many.len() < 2 {
+			selection.many.clear();
+		}
+		self.selected = focus;
+		self.reveal = true;
+	}
+
+	pub(super) fn batch(&mut self, add: bool) {
+		let Some(d) = self.data.clone() else { return };
+		let selection = &self.selection.many;
+		let changed;
+		let mut rejected = None;
+		if add {
+			let mut eligible = HashSet::new();
+			for &n in selection {
+				if self.may_check(&d, n)
+					&& !self.is_target_or_branch_checked(n)
+					&& !Self::is_recycle_bin_node(&d, n)
+					&& !Self::is_vhdx_slack_node(&d, n)
+					&& !Self::is_rust_surgical(&d, n)
+					&& d.removable(n) == d.t.allocated_bytes[n.0 as usize]
+					&& (!d.dir(n) || foreign_in_build(&d.t, n).is_empty())
+				{
+					eligible.insert(n);
+				}
+			}
+			let mut roots: Vec<_> = eligible
+				.iter()
+				.copied()
+				.filter(|&n| !unstorage_core::basket::has_selected_parent(&d.t, &eligible, n))
+				.collect();
+			roots.sort_unstable_by_key(|id| id.0);
+			let candidates = roots.into_iter().map(|n| StagedCandidate {
+				node: n,
+				action: PlannedAction::MoveToTrash,
+				reclaimable_bytes: d.removable(n),
+				reason: Self::describe_node_reason(&d, n),
+				proposed_by_mcp: false,
+			});
+			(changed, rejected) = self.basket.stage_selection(&d.t, candidates);
+		} else {
+			changed = self.basket.unstage_selection(selection);
+		}
+		let skipped = selection.len() - changed;
+		self.refresh_basket_visuals();
+		self.notice = i18n::fmt(Msg::BatchResult, &[("n", &changed.to_string()), ("skip", &skipped.to_string())]);
+		if let Some(reason) = rejected {
+			self.notice.push_str("  ");
+			self.notice.push_str(reason);
+		}
 	}
 }

@@ -6,6 +6,7 @@ use crate::discovery::may_hold_user_files;
 use crate::place::is_fixed_place;
 use crate::temp::{TEMP_IDLE_SECS, idle_temp_parts, removable_bytes, temp_inside};
 use crate::{ArenaTree, ClassificationEvidence, NodeFlags, NodeId, ReclaimCategory};
+use std::collections::HashSet;
 
 const TEMP_IN_USE: &str = "Refusing: these temporary files were used within the last 7 days.";
 
@@ -57,6 +58,19 @@ impl RecoveryBreakdown {
 	}
 }
 
+/// Checks folder coverage in time proportional to the nesting depth.
+#[must_use]
+pub fn has_selected_parent<S: std::hash::BuildHasher>(tree: &ArenaTree, selected: &HashSet<NodeId, S>, node: NodeId) -> bool {
+	let mut at = tree.parent.get(node.0 as usize).copied().unwrap_or(NodeId::NONE);
+	while at.is_some() {
+		if selected.contains(&at) {
+			return true;
+		}
+		at = tree.parent[at.0 as usize];
+	}
+	false
+}
+
 /// Dry-run cleanup basket computing projected storage recovery before touching disk.
 ///
 /// Invariants:
@@ -85,6 +99,24 @@ impl CleanupBasket {
 	/// Returns an error if `node` is out of bounds, marked `ACCESS_DENIED`, or inside a protected system/VCS tree,
 	/// or if an external proposal is not proven to be rebuildable.
 	pub fn stage(&mut self, tree: &ArenaTree, mut candidate: StagedCandidate) -> Result<(), &'static str> {
+		Self::validate(tree, &mut candidate)?;
+		if self.adopted.iter().any(|existing| existing.node == candidate.node) {
+			return Ok(());
+		}
+
+		if candidate.proposed_by_mcp {
+			check_external_proposal(tree, candidate.node, &candidate.action)?;
+			if !self.mcp_proposals.iter().any(|existing| existing.node == candidate.node) {
+				self.mcp_proposals.push(candidate);
+			}
+		} else {
+			self.mcp_proposals.retain(|existing| existing.node != candidate.node);
+			self.adopted.push(candidate);
+		}
+		Ok(())
+	}
+
+	fn validate(tree: &ArenaTree, candidate: &mut StagedCandidate) -> Result<(), &'static str> {
 		let idx = candidate.node.0 as usize;
 		if idx >= tree.len() {
 			return Err("Candidate NodeId is out of bounds for this ArenaTree.");
@@ -111,20 +143,44 @@ impl CleanupBasket {
 			candidate.reclaimable_bytes = candidate.reclaimable_bytes.min(idle);
 		}
 
-		if self.adopted.iter().any(|existing| existing.node == candidate.node) {
-			return Ok(());
-		}
-
-		if candidate.proposed_by_mcp {
-			check_external_proposal(tree, candidate.node, &candidate.action)?;
-			if !self.mcp_proposals.iter().any(|existing| existing.node == candidate.node) {
-				self.mcp_proposals.push(candidate);
-			}
-		} else {
-			self.mcp_proposals.retain(|existing| existing.node != candidate.node);
-			self.adopted.push(candidate);
-		}
 		Ok(())
+	}
+
+	/// Adds directly selected items in one pass. Reports the count added and the first rejection.
+	/// External proposals must still go through the separate proposal queue.
+	#[must_use]
+	pub fn stage_selection(
+		&mut self,
+		tree: &ArenaTree,
+		candidates: impl IntoIterator<Item = StagedCandidate>,
+	) -> (usize, Option<&'static str>) {
+		let before = self.adopted.len();
+		let mut known: HashSet<_> = self.adopted.iter().map(|item| item.node).collect();
+		let mut rejection = None;
+		for mut item in candidates {
+			if item.proposed_by_mcp {
+				rejection.get_or_insert("External proposals require separate review.");
+			} else if let Err(e) = Self::validate(tree, &mut item) {
+				rejection.get_or_insert(e);
+			} else if known.insert(item.node) {
+				self.adopted.push(item);
+			}
+		}
+		self.mcp_proposals.retain(|item| !known.contains(&item.node));
+		(self.adopted.len() - before, rejection)
+	}
+
+	/// Removes exact matches only, preserving the plans of surrounding folders.
+	pub fn unstage_selection<S: std::hash::BuildHasher>(&mut self, nodes: &HashSet<NodeId, S>) -> usize {
+		let before = self.adopted.len();
+		self.adopted.retain(|i| !nodes.contains(&i.node));
+		before - self.adopted.len()
+	}
+
+	/// Iterates only the outermost adopted items in insertion order.
+	pub fn outermost<'a>(&'a self, tree: &'a ArenaTree) -> impl Iterator<Item = &'a StagedCandidate> {
+		let nodes: HashSet<_> = self.adopted.iter().map(|i| i.node).collect();
+		self.adopted.iter().filter(move |i| !has_selected_parent(tree, &nodes, i.node))
 	}
 
 	/// Explicitly adopts a pending MCP proposal into the user's active basket while retaining `proposed_by_mcp = true` provenance.
@@ -191,18 +247,12 @@ impl CleanupBasket {
 	/// and un-adopted external MCP proposals.
 	#[must_use]
 	pub fn recovery_breakdown(&self, tree: &ArenaTree) -> RecoveryBreakdown {
-		let mut out = RecoveryBreakdown::default();
-
-		for item in &self.adopted {
-			let covered_by_ancestor = self
-				.adopted
-				.iter()
-				.any(|other| other.node != item.node && tree.is_ancestor(other.node, item.node, false));
-			if covered_by_ancestor {
-				out.deduplicated_nested_count += 1;
-				continue;
-			}
-
+		let mut out = RecoveryBreakdown {
+			deduplicated_nested_count: self.adopted.len(),
+			..RecoveryBreakdown::default()
+		};
+		for item in self.outermost(tree) {
+			out.deduplicated_nested_count -= 1;
 			match &item.action {
 				PlannedAction::MoveToTrash | PlannedAction::RemoveOldBuilds => {
 					out.trash_pending_empty_bytes = out.trash_pending_empty_bytes.saturating_add(item.reclaimable_bytes);

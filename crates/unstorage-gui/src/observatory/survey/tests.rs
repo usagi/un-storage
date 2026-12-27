@@ -1231,6 +1231,7 @@ fn a_virtual_disk_is_shrunk_rather_than_picked_with_one_key() {
 	let d = s.data.clone().unwrap();
 	let disk = d.t.parent[slack.0 as usize];
 	assert!(!s.may_check(&d, disk));
+	assert_eq!(s.disc_basket_button(&d, disk), None);
 	assert!(s.may_check(&d, target));
 	let step = State::shrink_suggestion(&d, disk).unwrap();
 	assert_eq!(d.insights[step].node, Some(slack));
@@ -1245,6 +1246,7 @@ fn a_virtual_disk_is_shrunk_rather_than_picked_with_one_key() {
 	let mut s = State::default();
 	s.finish(Ok(Output::Tree(d.clone())));
 	assert!(!s.may_check(&d, file));
+	assert_eq!(s.disc_basket_button(&d, file), None);
 }
 
 #[test]
@@ -1349,6 +1351,10 @@ fn a_folder_of_other_things_gives_only_what_can_go() {
 	// What somebody put next to Cargo's own files stays, also when the profile is picked.
 	let debug = at("work/app/target/debug");
 	assert!(s.has_parts_to_tidy(&d, debug));
+	assert_eq!(
+		s.disc_basket_button(&d, debug),
+		Some((Action::ToggleCheck(debug), Msg::ListPutPartsBtn))
+	);
 	s.stage_parts(&d, debug);
 	assert_eq!(s.basket.items().iter().map(|i| i.node).collect::<Vec<_>>(), [deps]);
 
@@ -1370,6 +1376,7 @@ fn a_folder_of_other_things_gives_only_what_can_go() {
 	s.refresh_basket_visuals();
 	let app = at("work/app");
 	assert!(s.has_parts_to_tidy(&d, app) && !s.has_parts_to_tidy(&d, at("work/app/src")));
+	assert_eq!(s.disc_basket_button(&d, app), Some((Action::StageWhole(app), Msg::CtxAddWhole)));
 	let (added, _) = s.stage_remakes(&d, Some(app));
 	assert!(added <= 3 * GIB, "{added}");
 	assert!(
@@ -1470,4 +1477,200 @@ fn a_report_names_every_amount_and_calls_nothing_done_that_is_not() {
 
 	let refused = release_notice(&ReleaseReport::default(), &["cannot be read".to_owned()]);
 	assert!(refused.contains("cannot be read") && !refused.contains(&size(0)), "{refused}");
+}
+
+#[test]
+fn disk_offers_the_selected_file_or_folder_without_a_suggestion() {
+	let (d, mut s) = opened("C:/workspace", |t| {
+		put(t, "photos/mountains.raw", 8 * GIB, LONG_AGO);
+		put(t, "archive.iso", 12 * GIB, LONG_AGO);
+		put(t, ".git/objects/pack", GIB, LONG_AGO);
+	});
+	s.active_tab = WorkspaceTab::Disk;
+	s.live_vol_total_override = Some(22 * GIB);
+	s.live_free_bytes_override = Some(GIB);
+	assert!(s.needs_room(&d));
+	assert_eq!(s.disc_basket_button(&d, Id(0)), None);
+	assert_eq!(s.disc_basket_button(&d, d.t.resolve_subpath(".git/objects/pack").unwrap()), None);
+	for path in ["photos", "archive.iso"] {
+		let n = d.t.resolve_subpath(path).unwrap();
+		assert_eq!(s.suggestions_for(&d, n), [] as [usize; 0]);
+		assert_eq!(s.disc_basket_button(&d, n), Some((Action::ToggleCheck(n), Msg::ListPutInBtn)));
+		s.disc.pick(n);
+		if let Ok(mut fonts) = Fonts::system() {
+			let mut pixels = vec![0; 1080 * 620];
+			let mut c = Canvas::new(&mut pixels, 1080, 1., &mut fonts).unwrap();
+			s.draw(&mut c, 1080., 620., 1.);
+			assert_hits_valid(&s, 1080., 620., 1., path);
+			assert!(s.hits.iter().any(|(_, a)| *a == Action::DiscPick(n)));
+			assert!(s.hits.iter().any(|(_, a)| *a == Action::ToggleCheck(n)));
+			assert!(s.hits.iter().any(|(_, a)| *a == Action::List(Listing::Files)));
+		}
+		s.stage_whole(&d, n);
+		assert_eq!(s.disc_basket_button(&d, n), Some((Action::ToggleCheck(n), Msg::ListTakeOutBtn)));
+	}
+	assert_eq!(s.staged_total_bytes, 20 * GIB);
+	assert_eq!(s.basket.items().len(), 2);
+}
+
+#[test]
+fn filters_combine_extension_name_allocated_size_and_local_calendar_dates() {
+	use chrono::TimeZone;
+	let day = chrono::Local.with_ymd_and_hms(2026, 3, 10, 0, 0, 0).earliest().unwrap().timestamp();
+	let (d, mut s) = opened("C:/workspace", |t| {
+		put(t, "Run 1.ZIP", GIB, day);
+		put(t, "run 2.7z", 2 * GIB, day + 1);
+		put(t, "run 3.mp4", GIB, day);
+		put(t, "run 4.zip", GIB, day - 1);
+		put(t, "run 5.zip", GIB - 1, day);
+		put(t, "run 6.zip", GIB, 0);
+		put(t, "run 7.zip/child", GIB, day);
+		put(t, "other.zip", GIB, day);
+	});
+	let search = |q| d.search(q, 1, true, &Meter::default());
+	let rows = search("run ext:zip,7Z min:1GiB max:2GiB since:2026-03-10 before:2026-03-11").unwrap();
+	assert_eq!(rows.iter().map(|&n| d.name(n)).collect::<Vec<_>>(), ["run 2.7z", "Run 1.ZIP"]);
+	assert_eq!(search("before:2026-03-10").unwrap().len(), 1);
+	assert_eq!(search("Run 1").unwrap().len(), 1);
+	for q in [
+		"min:2GiB max:1GB",
+		"min:18446744073709551615TiB",
+		"before:2025-02-29",
+		"ext:",
+		"since:2026-03-10 before:2026-03-10",
+	] {
+		assert!(search(q).is_err(), "{q}");
+	}
+	s.filter_preset("min:1GiB");
+	s.filter_preset("ext:zip");
+	s.filter_preset("min:100MiB");
+	assert_eq!(s.input.value(), "ext:zip min:100MiB");
+}
+
+#[test]
+fn ranges_and_toggles_use_visible_order_and_never_count_children_twice() {
+	let (d, mut s) = opened("C:/workspace", |t| {
+		put(t, "work/recording.mp4", 8 * GIB, LONG_AGO);
+		put(t, "work/notes.txt", GIB, LONG_AGO);
+		put(t, "copy.zip", 4 * GIB, LONG_AGO);
+		put(t, ".git/log", 2 * GIB, LONG_AGO);
+		put(t, "ext4.vhdx", GIB, LONG_AGO);
+	});
+	let at = |p: &str| d.t.resolve_subpath(p).unwrap();
+	let folder = at("work");
+	let file = at("work/recording.mp4");
+	let zip = at("copy.zip");
+	s.toggle(folder);
+	s.select_row(folder, false, false);
+	s.select_row(zip, false, true);
+	assert_eq!(s.selection.many.len(), 4);
+	s.select_row(file, true, false);
+	assert!(!s.selection.many.contains(&file));
+	s.select_row(file, true, false);
+	s.select_row(at(".git"), true, false);
+	s.select_row(at("ext4.vhdx"), true, false);
+	s.batch(true);
+	assert_eq!(s.basket.items().len(), 2);
+	assert_eq!(s.staged_total_bytes, 13 * GIB);
+	assert_eq!(s.estimate.gains(false), (0, 13 * GIB));
+	s.batch(true);
+	assert_eq!(s.basket.items().len(), 2);
+	s.batch(false);
+	assert_eq!(s.staged_total_bytes, 0);
+	s.toggle(folder);
+	assert_eq!(s.selection.many.len(), 0);
+}
+
+#[test]
+fn release_estimates_separate_guest_bytes_and_ignore_blocked_items() {
+	let (mut s, _, _, _, _, slack, _, guest) = build_sample_state();
+	let d = s.data.clone().unwrap();
+	let file = d.t.resolve_subpath("Cargo.toml").unwrap();
+	let mut estimate = recovery::Estimate::default();
+	estimate.add(
+		&PlannedAction::MoveToArchive {
+			destination_root: "R:/archive".into(),
+		},
+		10,
+		false,
+	);
+	estimate.add(&PlannedAction::MoveToTrash, 50, false);
+	estimate.add(&PlannedAction::RemoveOldBuilds, 3, false);
+	estimate.add(&PlannedAction::MoveToTrash, 60, true);
+	estimate.add(&PlannedAction::CompactVhdxSlack, 8, true);
+	assert_eq!(estimate.gains(false), (18, 53));
+	assert_eq!(estimate.gains(true), (71, 0));
+	for node in [file, guest, slack] {
+		s.stage_whole(&d, node);
+	}
+	let mut plan = s.ensure_validated_plan().unwrap();
+	assert_eq!(plan.items.len(), 3);
+	for item in &mut plan.items {
+		item.issues.clear();
+	}
+	let approved = recovery::Estimate::executable(&plan);
+	assert_eq!(approved.gains(false), (5_000_000_000, 4096));
+	plan.items
+		.iter_mut()
+		.find(|i| i.node == file)
+		.unwrap()
+		.issues
+		.push(unstorage_core::plan::PlanIssue {
+			kind: unstorage_core::plan::PlanIssueKind::MissingOnDisk,
+			severity: unstorage_core::plan::PlanIssueSeverity::Blocker,
+			message: String::new(),
+		});
+	assert_eq!(recovery::Estimate::executable(&plan).gains(false), (5_000_000_000, 0));
+}
+
+#[test]
+fn combined_view_tracks_the_tree_and_preserves_row_actions() {
+	let (d, mut s) = opened("C:/workspace", |t| {
+		put(t, "Travel/landscape.mp4", 8 * GIB, LONG_AGO);
+		put(t, "Travel/images.zip", 2 * GIB, LONG_AGO);
+		put(t, "archive.7z", 5 * GIB, LONG_AGO);
+		put(t, "music.wav", GIB, LONG_AGO);
+	});
+	let Ok(mut fonts) = Fonts::system() else { return };
+	s.active_tab = WorkspaceTab::Explorer;
+	let folder = d.t.resolve_subpath("Travel").unwrap();
+	let movie = d.t.resolve_subpath("Travel/landscape.mp4").unwrap();
+	let zip = d.t.resolve_subpath("Travel/images.zip").unwrap();
+	s.show_in_folders(movie);
+	s.select_row(zip, true, false);
+	s.batch(true);
+	for (w, h) in [(1080, 620), (1420, 854)] {
+		for step in 0..4 {
+			match step {
+				1 => s.editing = Some(Action::Find),
+				2 => {
+					s.editing = None;
+					s.active_tab = WorkspaceTab::Basket;
+				}
+				3 => {
+					s.active_tab = WorkspaceTab::Explorer;
+					s.select_row(movie, false, false);
+				}
+				_ => {}
+			}
+			let mut pixels = vec![0; w * h];
+			let mut c = Canvas::new(&mut pixels, w, 1., &mut fonts).unwrap();
+			s.draw(&mut c, w as f32, h as f32, 1.);
+			assert_hits_valid(&s, w as f32, h as f32, 1., "combined");
+			if step == 0 {
+				assert_eq!(s.tree_disc.root(), folder);
+				assert_eq!(s.disc.root(), Id(0));
+				assert!(s.hits.iter().any(|(_, a)| *a == Action::ToggleSplit));
+			}
+			if step == 1 {
+				assert!(s.hits.iter().any(|(_, a)| matches!(a, Action::FilterPreset(_))));
+			}
+			if step == 3 {
+				s.split = false;
+				s.draw(&mut c, w as f32, h as f32, 1.);
+				assert_hits_valid(&s, w as f32, h as f32, 1., "tree alone");
+				s.split = true;
+			}
+		}
+	}
 }

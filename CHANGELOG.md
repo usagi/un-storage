@@ -2,6 +2,13 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.0.1] - 2026-12-28
+
+- **Disk** now lets you put a selected file or folder in the Basket directly, even when there is no automatic suggestion. Use the button, Space or the context menu. Copy Path now follows the selection on the disc.
+- **Disc + tree** shows the folder tree beside the disc. Select rows with Ctrl or Shift to add or remove several items at once. Parent folders and their contents count only once.
+- **Search** can combine a name with file extensions, allocated size and modification dates across the full scan.
+- **Free space** now distinguishes immediate gains from space that may become available when seven-day custody ends. Files removed inside WSL are counted separately from host space. When space runs low, Largest Files is available even if there are no cleanup suggestions.
+
 ## [1.0.0] - 2026-12-27
 
 One list for everything that can be tidied up, faster cleanups, and nothing goes that you did not see and agree to.

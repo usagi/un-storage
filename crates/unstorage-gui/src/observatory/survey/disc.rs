@@ -659,6 +659,41 @@ impl State {
 		}
 	}
 
+	pub(super) fn draw_tree_disc(&mut self, c: &mut Canvas<'_>, r: Bounds, d: &Arc<Data>, p: Palette) {
+		let mut disc = std::mem::take(&mut self.tree_disc);
+		let picked = self.selected.unwrap_or(Id(0));
+		let parent = d.t.parent[picked.0 as usize];
+		let root = if self.expanded.contains(&picked) || !parent.is_some() {
+			picked
+		} else {
+			parent
+		};
+		disc.open(root);
+		if picked != root {
+			disc.pick(picked);
+		}
+		let (total, free) = self.effective_volume_info(d);
+		disc.refresh_model(d, total.saturating_sub(free), free);
+		if picked == root || disc.picked() != Some(picked) {
+			disc.mark = None;
+			disc.picked = None;
+		}
+		let radius = ((r.w - 16.).min(r.h - 74.)) * 0.5;
+		disc.place = Place {
+			cx: r.x + r.w / 2.,
+			cy: r.y + r.h / 2. + 12.,
+			radius,
+		};
+		let path = fit_path_middle(c, &d.path(root), 12., r.w - 12.);
+		if let Some(Action::DiscPick(id) | Action::Row(id)) = self.hover {
+			let detail = format!("{}   {}", size(d.t.allocated_bytes[id.0 as usize]), d.name(id));
+			text(c, r.x + 4., r.bottom() - 22., r.w - 8., 12., p.ink, detail, 0.5);
+		}
+		text(c, r.x + 6., r.y + 6., r.w - 12., 12., p.ink, path, 0.5);
+		self.paint_disc(c, d, &mut disc, &Paint::for_theme(self.effective_theme(), p), p);
+		self.tree_disc = disc;
+	}
+
 	pub(super) fn draw_disc_tab(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, p: Palette) {
 		let Some(d) = self.data.clone() else {
 			return;
@@ -698,7 +733,16 @@ impl State {
 			draw_button(self, c, area(x, 66., 74., 34.), Action::DiscUp, i18n::msg(Msg::NavBack), false, p);
 			x += 90.;
 		}
-		let right = self.draw_disc_switch(c, w, d, disc, p);
+		let right = self.draw_disc_switch(c, w, d, disc, p) - 142.;
+		draw_button(
+			self,
+			c,
+			area(right, 66., 134., 34.),
+			Action::List(Listing::Folders),
+			i18n::msg(Msg::Split),
+			false,
+			p,
+		);
 		let title_w = right - x - 16.;
 		let (title, sub) = if disc.model.spots.is_some() {
 			self.growth_heading(d, disc)
@@ -817,7 +861,7 @@ impl State {
 		let Place { cx, cy, radius } = disc.place;
 		let side = (radius * 2. * scale).ceil() as usize + 4;
 		let hover = match self.hover {
-			Some(Action::DiscPick(n) | Action::DiscOpen(n)) => disc.model.shown_as(d, n),
+			Some(Action::DiscPick(n) | Action::DiscOpen(n) | Action::Row(n)) => disc.model.shown_as(d, n),
 			_ => None,
 		};
 		let key = (side, self.effective_theme(), disc.generation, disc.mark, hover);
@@ -838,6 +882,24 @@ impl State {
 			(cy * scale - half).round() as isize,
 		);
 
+		if self.active_tab == WorkspaceTab::Explorer {
+			let label = if disc.root() == Id(0) {
+				size(disc.model.total)
+			} else {
+				i18n::msg(Msg::NavBack).to_owned()
+			};
+			text(
+				c,
+				cx - radius * HOLE + 4.,
+				cy - 10.,
+				radius * HOLE * 2. - 8.,
+				12.,
+				p.ink,
+				label,
+				0.5,
+			);
+			return;
+		}
 		let hole = radius * HOLE * 2. - 26.;
 		let line = |c: &mut Canvas<'_>, dy: f32, pt: f32, ink: u32, s: &str| text(c, cx - hole / 2., cy + dy, hole, pt, ink, s, 0.5);
 		let gold = if self.effective_theme() == 2 { p.accent } else { 0x00ff_e0a0 };
@@ -903,7 +965,18 @@ impl State {
 				label,
 				0.,
 			);
-			let track = area(row.x + name_w + 10., row.y + 14., (r.w - name_w - 124.).max(40.), 8.);
+			let mut track = area(row.x + name_w + 10., row.y + 14., (r.w - name_w - 124.).max(40.), 8.);
+			if let Part::Node(n) = part
+				&& self.is_target_or_branch_checked(n)
+			{
+				let badge = if self.is_node_staged(n) {
+					i18n::msg(Msg::BadgeChecked).to_owned()
+				} else {
+					format!("● −{}", size(self.basket_branch_bytes_for(n)))
+				};
+				track.w -= 94.;
+				text(c, track.right() + 4., row.y + 7., 90., 12., p.mint, badge, 1.);
+			}
 			c.rect(track, 4., p.bg, 0.);
 			let filled = |v: u64| area(track.x, track.y, (track.w * (v as f32 / widest as f32)).max(3.), track.h);
 			let base = match part {
@@ -1026,6 +1099,23 @@ impl State {
 		}
 	}
 
+	/// The explicit folder button selects the folder itself. Space retains the list's narrower scope.
+	pub(super) fn disc_basket_button(&self, d: &Data, n: Id) -> Option<(Action, Msg)> {
+		if !self.may_check(d, n) || Self::is_recycle_bin_node(d, n) {
+			return None;
+		}
+		if self.is_target_or_branch_checked(n) {
+			return Some((Action::ToggleCheck(n), Msg::ListTakeOutBtn));
+		}
+		if self.has_parts_to_tidy(d, n) {
+			if foreign_in_build(&d.t, n).is_empty() && d.removable(n) == d.t.allocated_bytes[n.0 as usize] {
+				return Some((Action::StageWhole(n), Msg::CtxAddWhole));
+			}
+			return Some((Action::ToggleCheck(n), Msg::ListPutPartsBtn));
+		}
+		Some((Action::ToggleCheck(n), Msg::ListPutInBtn))
+	}
+
 	/// What is selected, what can be done about it, and one gold next step.
 	/// `offer` is the suggestion that can be chosen without leaving the view.
 	fn draw_disc_card(&mut self, c: &mut Canvas<'_>, card: Bounds, d: &Data, n: Id, offer: Option<usize>, p: Palette) {
@@ -1038,8 +1128,16 @@ impl State {
 		text(c, x, card.y + 14., tw - 130., 15.5, p.ink, d.name(n), 0.);
 		let amount = if growing { signed(d.delta(n)) } else { size(bytes) };
 		text(c, card.right() - 150., card.y + 14., 130., 15.5, p.ink, amount, 1.);
-		let path = fit_path_middle(c, &d.path(n), 11.5, tw);
-		text(c, x, card.y + 38., tw, 11.5, p.dim, path, 0.);
+		let mut details = tw;
+		if self.job.is_none()
+			&& let Some((action, label)) = self.disc_basket_button(d, n)
+		{
+			let r = area(card.right() - 216., card.y + 40., 196., 38.);
+			draw_button(self, c, r, action, i18n::msg(label), false, p);
+			details -= 208.;
+		}
+		let path = fit_path_middle(c, &d.path(n), 11.5, details);
+		text(c, x, card.y + 38., details, 11.5, p.dim, path, 0.);
 		let story = if self.is_node_cleaned(n) {
 			i18n::msg(Msg::ItemCleanedBadge).to_owned()
 		} else if growing {
@@ -1060,7 +1158,7 @@ impl State {
 			c,
 			x,
 			card.y + 62.,
-			tw,
+			details,
 			12.5,
 			if tidy > 0 && !growing { p.mint } else { p.dim },
 			story,
