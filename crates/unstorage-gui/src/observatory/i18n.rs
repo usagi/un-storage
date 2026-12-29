@@ -67,7 +67,7 @@ messages! {
 	EditLoadBtn => ("edit.load_btn", "Open", "開く"),
 	EditLoadHint => ("edit.load_hint", "Absolute path to .unsnap file or folder", "記録ファイル (.unsnap) またはフォルダーの絶対パス"),
 	EditArchiveBtn => ("edit.arch_btn", "Set", "設定"),
-	EditArchiveHint => ("edit.arch_hint", "Destination folder on another physical drive   e.g.  D:\\UNStorage-Archive", "別ドライブの移動先フォルダー絶対パス   例   D:\\UNStorage-Archive"),
+	EditArchiveHint => ("edit.arch_hint", "Destination for all Basket moves on another drive (absolute path)", "バスケットの全退避項目に適用する別ドライブのフォルダー（絶対パス）"),
 	EditCancel => ("edit.cancel", "Cancel", "取消"),
 
 	// S0: Drive & WSL2 VHDX Launcher

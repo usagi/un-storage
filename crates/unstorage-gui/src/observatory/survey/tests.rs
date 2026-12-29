@@ -1868,3 +1868,62 @@ fn targets_and_remaining_items_use_the_current_volume() {
 	assert_eq!(s.free_goal, None);
 	assert!(s.last_exec_errors.is_empty() && s.listing == Listing::Folders);
 }
+
+#[test]
+fn archive_first_destination_keeps_the_requested_item() {
+	let (mut s, ..) = build_sample_state();
+	s.archive_dest = None;
+	let file = s.data.as_ref().unwrap().t.resolve_subpath("Cargo.toml").unwrap();
+	s.stage_archive(file);
+	assert!(s.editing.is_some() && s.basket.items().is_empty());
+	s.accept_archive_dest("D:/Archive".into());
+	assert_eq!(s.basket.items().len(), 1);
+	assert_eq!(s.basket.items()[0].node, file);
+}
+
+#[test]
+fn archive_destination_change_updates_both_rows_and_execution() {
+	let (mut s, _, _, _, _, _, _, guest) = build_sample_state();
+	let d = s.data.clone().unwrap();
+	let file = d.t.resolve_subpath("Cargo.toml").unwrap();
+	s.archive_dest = Some("D:/Archive".into());
+	s.stage_archive(file);
+	s.stage_archive(guest);
+	assert_eq!(s.basket.items().len(), 2);
+	let _ = s.ensure_validated_plan();
+	s.editing = Some(Action::EditArchiveDest);
+	s.accept_archive_dest("E:/Archive".into());
+	let expected = PlannedAction::MoveToArchive {
+		destination_root: "E:/Archive".into(),
+	};
+	assert_eq!(s.staged_action_for(file), Some(&expected));
+	assert!(s.ensure_validated_plan().unwrap().items.iter().all(|i| i.action == expected));
+}
+
+#[test]
+fn archive_changes_keep_unrelated_items_and_cancel_drops_the_request() {
+	let (d, mut s) = opened("C:/workspace", |t| {
+		put(t, "photos/a.jpg", 30000, LONG_AGO);
+		put(t, "letters/note.pdf", 100, LONG_AGO);
+	});
+	let photo = d.t.resolve_subpath("photos/a.jpg").unwrap();
+	let note = d.t.resolve_subpath("letters/note.pdf").unwrap();
+	s.stage_whole(&d, note);
+	s.archive_dest = None;
+	s.stage_archive(photo);
+	s.editing = None;
+	s.editing = Some(Action::EditArchiveDest);
+	s.accept_archive_dest("D:/Archive".into());
+	assert_eq!(s.basket.items().len(), 1);
+	assert_eq!(s.staged_action_for(note), Some(&PlannedAction::MoveToTrash));
+	s.stage_archive(photo);
+	s.editing = Some(Action::EditArchiveDest);
+	s.accept_archive_dest("E:/Archive".into());
+	assert_eq!(s.staged_action_for(note), Some(&PlannedAction::MoveToTrash));
+	assert_eq!(
+		s.staged_action_for(photo),
+		Some(&PlannedAction::MoveToArchive {
+			destination_root: "E:/Archive".into()
+		})
+	);
+}

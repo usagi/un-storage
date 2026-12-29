@@ -1954,6 +1954,114 @@ impl State {
 		}
 	}
 
+	fn stage_archive_insight(&mut self, ins_idx: usize) {
+		let Some(dest) = self.archive_dest.clone() else {
+			self.editing = Some(Action::StageArchiveInsight(ins_idx));
+			self.set_input_text("");
+			return;
+		};
+		let Some(d) = self.data.clone() else {
+			return;
+		};
+		let Some(ins) = d.insights.get(ins_idx).cloned() else {
+			return;
+		};
+		let targets = Self::insight_effective_targets(&d, &ins);
+		let dest_str = dest.to_string_lossy().into_owned();
+		let mut added = 0_u64;
+		for n in targets {
+			let caps = self.capabilities(&d, n);
+			if !caps.can_stage_archive {
+				continue;
+			}
+			let bytes = d.t.allocated_bytes[n.0 as usize];
+			self.unstage_overlapping(&d, n);
+			if self
+				.basket
+				.stage(
+					&d.t,
+					StagedCandidate {
+						node: n,
+						action: PlannedAction::MoveToArchive {
+							destination_root: dest_str.clone(),
+						},
+						reclaimable_bytes: bytes,
+						reason: ins.factual_title.clone(),
+						proposed_by_mcp: false,
+					},
+				)
+				.is_ok()
+			{
+				added = added.saturating_add(bytes);
+			}
+		}
+		self.refresh_basket_visuals();
+		if added > 0 {
+			self.notice = i18n::fmt(Msg::NoticeCheckedArchFmt, &[("dest", &dest_str), ("size", &size(added))]);
+		}
+	}
+
+	fn stage_archive(&mut self, id: Id) {
+		if let Some(d) = &self.data
+			&& Self::is_vhdx_slack_node(d, id)
+		{
+			self.modal = ModalKind::ConfirmCompactVhdx(id);
+			return;
+		}
+		let Some(dest) = self.archive_dest.clone() else {
+			self.editing = Some(Action::StageArchive(id));
+			self.set_input_text("");
+			return;
+		};
+		if let Some(d) = self.data.clone() {
+			if !self.capabilities(&d, id).can_stage_archive {
+				return;
+			}
+			let idx = id.0 as usize;
+			let bytes = d.t.allocated_bytes[idx];
+			let dest_str = dest.to_string_lossy().into_owned();
+			let reason = Self::describe_node_reason(&d, id);
+			self.unstage_overlapping(&d, id);
+			match self.basket.stage(
+				&d.t,
+				StagedCandidate {
+					node: id,
+					action: PlannedAction::MoveToArchive {
+						destination_root: dest_str.clone(),
+					},
+					reclaimable_bytes: bytes,
+					reason,
+					proposed_by_mcp: false,
+				},
+			) {
+				Ok(()) => {
+					self.refresh_basket_visuals();
+					self.notice = i18n::fmt(Msg::NoticeCheckedArchFmt, &[("dest", &dest_str), ("size", &size(bytes))]);
+				}
+				Err(e) => self.notice = e.to_owned(),
+			}
+		}
+	}
+
+	fn accept_archive_dest(&mut self, p: PathBuf) {
+		let request = self.editing.take();
+		self.input.blur();
+		self.notice = i18n::fmt(Msg::NoticeArchiveSetFmt, &[("path", &p.display().to_string())]);
+		self.basket.set_archive_destination(&p.to_string_lossy());
+		self.archive_dest = Some(p);
+		self.refresh_basket_visuals();
+		match request {
+			Some(Action::StageArchive(node)) => self.stage_archive(node),
+			Some(Action::StageArchiveInsight(i)) => self.stage_archive_insight(i),
+			_ => {}
+		}
+
+		if self.data.is_some() && self.active_tab != WorkspaceTab::Settings {
+			self.active_tab = WorkspaceTab::Basket;
+			self.basket_offset = 0;
+		}
+	}
+
 	fn submit(&mut self, bus: &EventLoopProxy<Answer>) {
 		let Some(action) = self.editing else {
 			return;
@@ -1992,17 +2100,12 @@ impl State {
 			self.notice = i18n::msg(Msg::NoticeNeedAbsPath).into();
 			return;
 		}
-		if action == Action::EditArchiveDest {
-			self.editing = None;
-			self.input.blur();
-			self.notice = i18n::fmt(Msg::NoticeArchiveSetFmt, &[("path", &p.display().to_string())]);
-			self.archive_dest = Some(p);
-			self.cached_plan = None;
+		if matches!(
+			action,
+			Action::EditArchiveDest | Action::StageArchive(_) | Action::StageArchiveInsight(_)
+		) {
+			self.accept_archive_dest(p);
 			self.persist_settings();
-			if self.data.is_some() && self.active_tab != WorkspaceTab::Settings {
-				self.active_tab = WorkspaceTab::Basket;
-				self.basket_offset = 0;
-			}
 			return;
 		}
 		let label = p.display().to_string();
@@ -2653,52 +2756,7 @@ impl State {
 					self.notice = i18n::fmt(Msg::NoticeCheckedFmt, &[("size", &size(self.staged_total_bytes))]);
 				}
 			}
-			StageArchiveInsight(ins_idx) => {
-				let Some(dest) = self.archive_dest.clone() else {
-					self.editing = Some(EditArchiveDest);
-					self.set_input_text("");
-					return;
-				};
-				let Some(d) = self.data.clone() else {
-					return;
-				};
-				let Some(ins) = d.insights.get(ins_idx).cloned() else {
-					return;
-				};
-				let targets = Self::insight_effective_targets(&d, &ins);
-				let dest_str = dest.to_string_lossy().into_owned();
-				let mut added = 0_u64;
-				for n in targets {
-					let caps = self.capabilities(&d, n);
-					if !caps.can_stage_archive {
-						continue;
-					}
-					let bytes = d.t.allocated_bytes[n.0 as usize];
-					self.unstage_overlapping(&d, n);
-					if self
-						.basket
-						.stage(
-							&d.t,
-							StagedCandidate {
-								node: n,
-								action: PlannedAction::MoveToArchive {
-									destination_root: dest_str.clone(),
-								},
-								reclaimable_bytes: bytes,
-								reason: ins.factual_title.clone(),
-								proposed_by_mcp: false,
-							},
-						)
-						.is_ok()
-					{
-						added = added.saturating_add(bytes);
-					}
-				}
-				self.refresh_basket_visuals();
-				if added > 0 {
-					self.notice = i18n::fmt(Msg::NoticeCheckedArchFmt, &[("dest", &dest_str), ("size", &size(added))]);
-				}
-			}
+			StageArchiveInsight(i) => self.stage_archive_insight(i),
 			LaunchVolume(idx) => {
 				let inv = self.ensure_launcher().clone();
 				let ordered = data::ordered_launcher_volumes(&inv.storage);
@@ -2940,47 +2998,7 @@ impl State {
 					self.stage_whole(&d, id);
 				}
 			}
-			StageArchive(id) => {
-				if let Some(d) = &self.data
-					&& Self::is_vhdx_slack_node(d, id)
-				{
-					self.modal = ModalKind::ConfirmCompactVhdx(id);
-					return;
-				}
-				let Some(dest) = self.archive_dest.clone() else {
-					self.editing = Some(EditArchiveDest);
-					self.set_input_text("");
-					return;
-				};
-				if let Some(d) = self.data.clone() {
-					if !self.capabilities(&d, id).can_stage_archive {
-						return;
-					}
-					let idx = id.0 as usize;
-					let bytes = d.t.allocated_bytes[idx];
-					let dest_str = dest.to_string_lossy().into_owned();
-					let reason = Self::describe_node_reason(&d, id);
-					self.unstage_overlapping(&d, id);
-					match self.basket.stage(
-						&d.t,
-						StagedCandidate {
-							node: id,
-							action: PlannedAction::MoveToArchive {
-								destination_root: dest_str.clone(),
-							},
-							reclaimable_bytes: bytes,
-							reason,
-							proposed_by_mcp: false,
-						},
-					) {
-						Ok(()) => {
-							self.refresh_basket_visuals();
-							self.notice = i18n::fmt(Msg::NoticeCheckedArchFmt, &[("dest", &dest_str), ("size", &size(bytes))]);
-						}
-						Err(e) => self.notice = e.to_owned(),
-					}
-				}
-			}
+			StageArchive(id) => self.stage_archive(id),
 			Unstage(id) => {
 				if let Some(d) = self.data.clone() {
 					self.last_exec_errors.remove(&id);

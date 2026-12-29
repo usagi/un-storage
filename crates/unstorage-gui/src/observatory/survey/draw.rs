@@ -685,7 +685,9 @@ impl State {
 				Save => (i18n::msg(Msg::EditSaveBtn), i18n::msg(Msg::EditSaveHint)),
 				Compare => (i18n::msg(Msg::EditDiffBtn), i18n::msg(Msg::EditDiffHint)),
 				Action::EditGoal => (i18n::msg(Msg::GoalApply), i18n::msg(Msg::GoalHint)),
-				EditArchiveDest => (i18n::msg(Msg::EditArchiveBtn), i18n::msg(Msg::EditArchiveHint)),
+				EditArchiveDest | Action::StageArchive(_) | Action::StageArchiveInsight(_) => {
+					(i18n::msg(Msg::EditArchiveBtn), i18n::msg(Msg::EditArchiveHint))
+				}
 				_ => (i18n::msg(Msg::EditLoadBtn), i18n::msg(Msg::EditLoadHint)),
 			};
 			let box_r = area(148., 8., w - 328., 34.);
@@ -1043,7 +1045,10 @@ impl State {
 		// After the tabs, because each of them starts by discarding what can be clicked below the top bar.
 		self.draw_refresh_status(c, w, status_y, p);
 
-		if self.editing == Some(Action::EditGoal) {
+		if matches!(
+			self.editing,
+			Some(Action::EditGoal | EditArchiveDest | Action::StageArchive(_) | Action::StageArchiveInsight(_))
+		) {
 			self.hits.retain(|(_, a)| matches!(a, Submit | Close));
 			self.track = None;
 		}

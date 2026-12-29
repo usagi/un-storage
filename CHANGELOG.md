@@ -2,6 +2,10 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.1.1] - 2026-12-29
+
+- Changing the move destination updates every pending move in the Basket and recalculates the execution plan. Setting a destination for the first time now adds the item you selected.
+
 ## [1.1.0] - 2026-12-29
 
 - **Explore a folder.** See its largest files across subfolders, group by type or extension, and compare counts, allocated space and changes. Search within the current scope and add selected files to the Basket.

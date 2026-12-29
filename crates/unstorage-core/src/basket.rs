@@ -218,6 +218,15 @@ impl CleanupBasket {
 		}
 	}
 
+	/// Retarget all confirmed moves together. Unaccepted proposals keep their original parameters.
+	pub fn set_archive_destination(&mut self, destination: &str) {
+		for item in &mut self.adopted {
+			if let PlannedAction::MoveToArchive { destination_root } = &mut item.action {
+				destination.clone_into(destination_root);
+			}
+		}
+	}
+
 	/// User-adopted items scheduled for confirmation & execution.
 	#[must_use]
 	pub fn items(&self) -> &[StagedCandidate] {
