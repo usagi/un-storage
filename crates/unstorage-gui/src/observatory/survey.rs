@@ -137,6 +137,7 @@ pub(super) struct ExecutionReportData {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
+	Purpose(u8),
 	Files(library::Cmd),
 	Back,
 	Open(Id),
@@ -415,6 +416,7 @@ pub(super) struct State {
 	records: Vec<Record>,
 	launcher: Option<LauncherInventory>,
 	launcher_scroll: usize,
+	purpose: Option<u8>,
 	steam_games: Option<Vec<SteamGameAdvice>>,
 	basket: CleanupBasket,
 	basket_exact: HashMap<Id, PlannedAction>,
@@ -519,6 +521,7 @@ impl Default for State {
 			records: Vec::new(),
 			launcher: None,
 			launcher_scroll: 0,
+			purpose: None,
 			steam_games: None,
 			basket: CleanupBasket::new(),
 			basket_exact: HashMap::new(),
@@ -982,6 +985,7 @@ impl State {
 				p = d.t.parent.get(p.0 as usize).copied().unwrap_or(Id::NONE);
 			}
 		}
+		self.remember_copies();
 	}
 
 	pub(super) fn staged_action_for(&self, mut id: Id) -> Option<&PlannedAction> {
@@ -1212,6 +1216,7 @@ impl State {
 	}
 
 	fn stage_single_for_delete(&mut self, d: &Data, id: Id) -> Result<u64, String> {
+		self.check_copy(id)?;
 		if Self::is_vhdx_slack_node(d, id) {
 			let idx = id.0 as usize;
 			let bytes = d.t.allocated_bytes[idx];
@@ -1831,6 +1836,7 @@ impl State {
 		self.files.reset();
 		if !self.data.as_ref().is_some_and(|old| same_root(&old.t.root_path, &data.t.root_path)) {
 			self.free_goal = None;
+			self.files.checks = library::Checks::default();
 		}
 		self.summary = breakdown::Summary::default();
 		self.search_scope = breakdown::Scope::default();
@@ -2096,6 +2102,14 @@ impl State {
 			return;
 		};
 		let v = self.input.value().trim().trim_matches('"').to_owned();
+		if action == Action::Files(library::Cmd::Reference) {
+			self.submit_reference(PathBuf::from(v), bus);
+			return;
+		}
+		if action == Action::Files(library::Cmd::Named) {
+			self.submit_rule(&v, bus);
+			return;
+		}
 		if action == Action::EditGoal {
 			let Some(d) = &self.data else {
 				return;
@@ -2612,6 +2626,41 @@ impl State {
 			self.context_menu = None;
 		}
 		match a {
+			Action::Purpose(goal) => {
+				if self.data.is_none() {
+					self.purpose = if self.purpose == Some(goal) { None } else { Some(goal) };
+				} else {
+					self.modal = ModalKind::None;
+					match goal {
+						0 => self.act(Action::ShowInsights, bus),
+						1 => {
+							self.act(Action::ShowDisk, bus);
+							if self.records.is_empty() && self.data.as_ref().is_none_or(|d| d.earlier.is_none()) {
+								self.notice = if i18n::is_ja() {
+									"比較する前回の記録がありません"
+								} else {
+									"No earlier scan to compare"
+								}
+								.into();
+							} else {
+								self.act(Action::DiscGrowth(true), bus);
+							}
+						}
+						2..=4 => {
+							let mode = if goal == 4 {
+								library::Mode::Environments
+							} else {
+								library::Mode::Folder
+							};
+							if goal == 3 {
+								self.files.compare_on_open = true;
+							}
+							self.file_action(library::Cmd::Open(Id(0), mode), bus);
+						}
+						_ => {}
+					}
+				}
+			}
 			Action::Files(cmd) => self.file_action(cmd, bus),
 			Back if self.browsing() => self.file_action(library::Cmd::Prev, bus),
 			Up if self.browsing() => self.file_action(library::Cmd::Up, bus),
@@ -3307,7 +3356,9 @@ impl State {
 		};
 		self.last_exec_errors.clear();
 		let label = i18n::msg(Msg::ExecModalTitle).to_owned();
+		let checks = self.files.checks.clone();
 		self.start_exec(bus, label, move |m| {
+			checks.verify(&d, &basket_snapshot, m)?;
 			let plan = preflight_live_basket(&d.t, &basket_snapshot);
 			let sample_paths: Vec<String> = plan
 				.items

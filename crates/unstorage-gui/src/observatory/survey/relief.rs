@@ -21,6 +21,9 @@ pub(super) struct Relief {
 }
 
 impl Relief {
+	pub(super) fn invalidate(&mut self) {
+		self.key = None;
+	}
 	pub(super) const fn show_from_top(&mut self) {
 		self.first = 0;
 	}
@@ -59,7 +62,8 @@ impl State {
 		let key = (Arc::as_ptr(d) as usize, self.cleaned_nodes.len(), self.last_exec_errors.len());
 		if self.relief.key != Some(key) {
 			// Whatever could not be removed a moment ago is in use; offering it again would lead nowhere.
-			let skip = |n| self.is_node_cleaned(n) || self.last_exec_errors.contains_key(&n);
+			self.files.load();
+			let skip = |n| self.is_node_cleaned(n) || self.last_exec_errors.contains_key(&n) || self.files.excluded_path(&d.path(n));
 			self.relief.plan = plan_relief(&d.t, &d.insights, skip);
 			self.relief.key = Some(key);
 		}

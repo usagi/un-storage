@@ -1,4 +1,4 @@
-//! Preview, execution, and session history for local moves.
+//! Preview, execution, and persistent history for local moves.
 use super::*;
 pub(super) fn sortable_kind(d: &Data, n: Id) -> Option<&'static str> {
 	let name = d.name(n);
@@ -12,9 +12,6 @@ pub(super) fn sortable_kind(d: &Data, n: Id) -> Option<&'static str> {
 		return None;
 	}
 	category(d, n)
-}
-pub(super) fn plan(d: &Data, n: Id) -> Option<Transfer> {
-	plan_to(d, n, sortable_kind(d, n)?, FileMark::scanned(&d.t, n).ok()?)
 }
 pub(super) fn plan_to(d: &Data, n: Id, group: &str, mark: FileMark) -> Option<Transfer> {
 	let name = d.name(n);
@@ -72,36 +69,28 @@ pub(super) fn updated_history(previous: &[Transfer], mut completed: Vec<Transfer
 	result
 }
 
-// Each organizer move adds exactly one directory level. Index requested names
-// once instead of walking all siblings again for every history entry.
+// Resolve each destination folder once. A saved record must still match the live file.
 pub(super) fn undo_rows(d: &Data, t: &mut Table, history: &[Transfer], m: &Meter) -> Result<(), String> {
-	let root = t.view.root;
-	let scope = PathBuf::from(d.path(root));
-	let key = |s: &str| if cfg!(windows) { s.to_ascii_lowercase() } else { s.to_owned() };
-	let mut pending = HashMap::<String, HashMap<&str, usize>>::new();
+	let scope = PathBuf::from(d.path(t.view.root));
+	let mut pending = HashMap::<&Path, HashMap<&str, usize>>::new();
 	let mut found = vec![None; history.len()];
 	for (i, item) in history.iter().enumerate() {
 		m.check()?;
 		if item.to.parent() == Some(scope.as_path())
 			&& let Some(dir) = item.from.parent()
-			&& dir.parent() == Some(scope.as_path())
-			&& let Some(folder) = dir.file_name().and_then(|s| s.to_str())
 			&& let Some(name) = item.from.file_name().and_then(|s| s.to_str())
 		{
-			pending.entry(key(folder)).or_default().insert(name, i);
+			pending.entry(dir).or_default().insert(name, i);
 		}
 	}
-	for folder in d.t.children_of(root) {
+	for (dir, mut names) in pending {
 		m.check()?;
-		if pending.is_empty() {
-			break;
-		}
-		if !d.dir(folder) {
-			continue;
-		}
-		let Some(mut names) = pending.remove(&key(d.name(folder))) else {
+		let Some(folder) = d.t.resolve_subpath(&dir.to_string_lossy()) else {
 			continue;
 		};
+		if !d.dir(folder) || !same_root(&d.path(folder), &dir.to_string_lossy()) {
+			continue;
+		}
 		for n in d.t.children_of(folder) {
 			m.check()?;
 			if names.is_empty() {
@@ -116,7 +105,10 @@ pub(super) fn undo_rows(d: &Data, t: &mut Table, history: &[Transfer], m: &Meter
 		}
 	}
 	for (id, item) in found.into_iter().zip(history) {
-		if let Some(n) = id {
+		if let Some(n) = id
+			&& item.mark.check(&item.from).is_ok()
+			&& item.to.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+		{
 			t.rows.push(n);
 			t.moves.insert(n, item.clone());
 		}
@@ -149,8 +141,10 @@ pub(super) fn transfer(item: &Transfer) -> Result<Transfer, String> {
 			Err(e) => return Err(e.to_string()),
 		}
 	} else if source.parent() != Some(dir) {
-		return Err("Invalid move scope".into());
+		check_project(source)?;
+		plain_folder(dir)?;
 	}
+	check_project(dir)?;
 	item.mark.move_to(&item.from, &item.to)?;
 	Ok(Transfer {
 		from: item.to.clone(),
@@ -182,8 +176,30 @@ impl State {
 		let root = self.files.root();
 		let exclude = self.exclude_dot_dirs;
 		let scope = PathBuf::from(d.path(root));
-		let previous = self.files.undo.get(&scope).cloned();
+
 		self.start_exec(bus, tr("ファイルを移動", "Moving files").into(), move |m| {
+			let journal = journal::Journal::open(&scope)?;
+			let previous = journal::read(&scope)?;
+			let refresh_root = if list.iter().all(|item| {
+				let path = if undo { &item.from } else { &item.to };
+				path.starts_with(&scope)
+			}) {
+				root
+			} else {
+				Id(0)
+			};
+
+			if !undo {
+				let pending = list
+					.iter()
+					.map(|item| Transfer {
+						from: item.to.clone(),
+						to: item.from.clone(),
+						mark: item.mark.clone(),
+					})
+					.collect();
+				journal.save(&updated_history(&previous, pending, false))?;
+			}
 			let mut first = String::new();
 			let mut completed = vec![];
 			m.phase(3, list.len());
@@ -205,20 +221,28 @@ impl State {
 			}
 			let count = completed.len();
 			let mut message = format!("{} {count} / {}  {first}", tr("移動済み", "Moved"), list.len());
+			let history = updated_history(&previous, completed, undo);
+			if let Err(e) = journal.save(&history) {
+				use std::fmt::Write as _;
+				let _ = write!(message, "  {} {e}", tr("履歴の更新に失敗", "History update failed"));
+			}
+			drop(journal);
 			let mut result = ResultView {
 				table: None,
 				fresh: None,
 				direction: 0,
-				moves: Some((
-					scope,
-					updated_history(previous.as_deref().map_or(&[], Vec::as_slice), completed, undo),
-				)),
+
 				message: String::new(),
 			};
 			// Always reconcile completed moves, even when the user stopped the rest.
 			let meter = Meter::default();
-			match refresh(&d, root, &meter, exclude) {
+			match refresh(&d, refresh_root, &meter, exclude) {
 				Ok((new, n)) => {
+					let n = if refresh_root == root {
+						n
+					} else {
+						new.t.resolve_subpath(&scope.to_string_lossy()).unwrap_or(n)
+					};
 					result.table = Some(build(
 						&new,
 						View {

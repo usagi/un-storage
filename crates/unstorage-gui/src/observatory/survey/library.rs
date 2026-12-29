@@ -1,12 +1,17 @@
 //! File views operate on node IDs. Only visible rows need formatted paths and dates.
 mod advice;
 mod duplicates;
+mod environments;
+pub(super) use duplicates::Checks;
+mod journal;
 mod organize;
 mod periods;
 mod photos;
+mod rules;
+use rules::Recipe;
 mod presentation;
 use super::*;
-use organize::{check_folder, plan, undo_rows};
+use organize::{check_folder, undo_rows};
 use periods::Basis;
 pub(super) use photos::Photos;
 
@@ -24,6 +29,7 @@ pub(super) enum Mode {
 	Folder,
 	All,
 	Duplicates,
+	Environments,
 	Arrange,
 	Period(Basis),
 	Undo,
@@ -34,6 +40,11 @@ pub(super) struct View {
 	pub root: Id,
 	pub mode: Mode,
 	pub query: String,
+	rule: rules::Rule,
+	reference: Option<PathBuf>,
+	idle: bool,
+	shared: bool,
+	by_owner: bool,
 	sort: Vec<(usize, bool)>,
 	offset: usize,
 	selected: Option<Id>,
@@ -62,6 +73,17 @@ pub(super) enum Cmd {
 	Forget(usize),
 	Preview,
 	Compare,
+	Keep(u8),
+	Ignore(Id),
+	Idle,
+	Shared,
+	Projects,
+	Policies,
+	Recipe(Recipe),
+	Named,
+	RecallRule(usize),
+	ForgetRule(usize),
+	Reference,
 	Apply,
 	Undo,
 	Exclude(Id),
@@ -80,15 +102,20 @@ struct Transfer {
 pub(super) struct Table {
 	view: View,
 	pub rows: Vec<Id>,
+	has_history: bool,
+	environments: HashMap<Id, environments::Entry>,
 	advice: advice::Advice,
 	periods: periods::Periods,
 	gallery: photos::Gallery,
 	copies: HashMap<Id, usize>,
+	checked: Vec<Arc<duplicates::Group>>,
 	moves: HashMap<Id, Transfer>,
+	conflicts: HashMap<Id, Option<bool>>,
 	skipped: usize,
 }
 pub(super) struct Files {
 	current: Table,
+	pub(super) checks: duplicates::Checks,
 	loading: bool,
 	token: Arc<()>,
 	back: Vec<View>,
@@ -96,9 +123,12 @@ pub(super) struct Files {
 	widths: [f32; 7],
 	visible: [bool; 7],
 	pub panel: Option<Cmd>,
+	pub(super) compare_on_open: bool,
 	saved: Vec<String>,
+	recipes: Vec<String>,
+	ignored: HashSet<PathBuf>,
 	history: Vec<String>,
-	undo: HashMap<PathBuf, Arc<Vec<Transfer>>>,
+
 	excluded: HashSet<Id>,
 
 	loaded: bool,
@@ -108,6 +138,7 @@ impl Default for Files {
 	fn default() -> Self {
 		Self {
 			current: Table::default(),
+			checks: duplicates::Checks::default(),
 			loading: false,
 			token: Arc::new(()),
 			back: vec![],
@@ -115,9 +146,12 @@ impl Default for Files {
 			widths: [225., 108., 96., 150., 82., 200., 96.],
 			visible: [true; 7],
 			panel: None,
+			compare_on_open: false,
 			saved: vec![],
+			recipes: vec![],
+			ignored: HashSet::new(),
 			history: vec![],
-			undo: HashMap::new(),
+
 			excluded: HashSet::new(),
 			loaded: false,
 		}
@@ -150,7 +184,7 @@ impl Files {
 		self.panel = None;
 		self.excluded.clear();
 	}
-	fn load(&mut self) {
+	pub(super) fn load(&mut self) {
 		if self.loaded {
 			return;
 		}
@@ -158,6 +192,15 @@ impl Files {
 		let Some(path) = super::super::persistence::app_config_dir().map(|p| p.join("file-view.json")) else {
 			return;
 		};
+		self.ignored = fs::read(path.with_file_name("excluded-projects.json"))
+			.ok()
+			.and_then(|b| serde_json::from_slice(&b).ok())
+			.unwrap_or_default();
+		if let Ok(bytes) = fs::read(path.with_file_name("organizer-rules.json"))
+			&& let Ok(rules) = serde_json::from_slice::<Vec<String>>(&bytes)
+		{
+			self.recipes = rules.into_iter().filter(|r| r.len() <= 4096).take(4).collect();
+		}
 		if let Ok(bytes) = fs::read(path)
 			&& let Ok((saved, widths, visible)) = serde_json::from_slice::<(Vec<String>, [f32; 7], [bool; 7])>(&bytes)
 		{
@@ -171,6 +214,16 @@ impl Files {
 		let base =
 			super::super::persistence::app_config_dir().ok_or_else(|| tr("設定を保存できません", "Settings unavailable").to_string())?;
 		fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+		fs::write(
+			base.join("excluded-projects.json"),
+			serde_json::to_vec(&self.ignored).map_err(|e| e.to_string())?,
+		)
+		.map_err(|e| e.to_string())?;
+		fs::write(
+			base.join("organizer-rules.json"),
+			serde_json::to_vec(&self.recipes).map_err(|e| e.to_string())?,
+		)
+		.map_err(|e| e.to_string())?;
 		fs::write(
 			base.join("file-view.json"),
 			serde_json::to_vec(&(&self.saved, self.widths, self.visible)).map_err(|e| e.to_string())?,
@@ -268,6 +321,11 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 	let mut t = Table { view, ..Table::default() };
 	let root = t.view.root;
 	let mode = t.view.mode;
+	t.has_history = journal::exists(Path::new(&d.path(root)));
+	if mode == Mode::Environments {
+		environments::collect(d, &mut t, m)?;
+		return Ok(t);
+	}
 	if mode == Mode::Undo {
 		undo_rows(d, &mut t, undo, m)?;
 		return Ok(t);
@@ -277,6 +335,16 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 		plain_folder(&dir)?;
 		organize::check_project(&dir)?;
 		check_folder(d, root)?;
+		let destination = Path::new(&t.view.rule.name);
+		if mode == Mode::Arrange && destination.is_absolute() {
+			plain_folder(destination)?;
+			organize::check_project(destination)?;
+			let folder =
+				d.t.resolve_subpath(&t.view.rule.name)
+					.filter(|&id| id != root && d.dir(id) && same_root(&d.path(id), &t.view.rule.name))
+					.ok_or_else(|| tr("走査内の別フォルダーを指定してください", "Choose another folder in this scan").to_owned())?;
+			check_folder(d, folder)?;
+		}
 	}
 	let filters = filters::Filters::parse(&t.view.query)?;
 	let it: Box<dyn Iterator<Item = Id> + '_> = if matches!(mode, Mode::Folder | Mode::Arrange | Mode::Period(_)) {
@@ -295,6 +363,7 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 	} else {
 		d.matching_symbols(count, m, matches_name)?
 	};
+	let mut used = HashSet::new();
 	for (i, n) in it.enumerate() {
 		if i % 8192 == 0 {
 			m.check()?;
@@ -312,10 +381,13 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 			continue;
 		}
 		if mode == Mode::Arrange {
-			let Some(item) = plan(d, n) else {
+			let Some(item) = rules::plan_rule(d, n, &t.view.rule, &mut used) else {
 				t.skipped += 1;
 				continue;
 			};
+			if t.view.rule.recipe == Recipe::Numbered && item.from.file_name() != item.to.file_name() {
+				t.conflicts.insert(n, duplicates::compare_existing(d, n, &item, m));
+			}
 			t.moves.insert(n, item);
 		}
 		t.rows.push(n);
@@ -343,6 +415,11 @@ impl Default for View {
 			root: Id(0),
 			mode: Mode::Folder,
 			query: String::new(),
+			rule: rules::Rule::default(),
+			reference: None,
+			idle: false,
+			shared: false,
+			by_owner: false,
 			sort: vec![(0, false)],
 			offset: 0,
 			selected: None,
@@ -362,6 +439,8 @@ fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<Are
 	tree.volume_total_bytes = branch.volume_total_bytes;
 	tree.volume_free_bytes = branch.volume_free_bytes;
 	let mut map = vec![Id::NONE; old.len()];
+	// Reuse classification for repeated names. Bound the temporary index on large, mostly unique trees.
+	let mut symbols = vec![None; old.segments.len().min(262_144)];
 
 	for i in 0..old.len() {
 		if i % 16384 == 0 {
@@ -374,9 +453,19 @@ fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<Are
 			continue;
 		}
 		let at_root = n == root;
-		let id = tree.add_node(
+		let mut classify = || {
+			let name = old.node_name(n);
+			(tree.segments.intern(name), unstorage_core::NameKind::of(name))
+		};
+		let (symbol, kind) = if let Some(slot) = symbols.get_mut(old.name[i].0 as usize) {
+			*slot.get_or_insert_with(classify)
+		} else {
+			classify()
+		};
+		let id = tree.add_symbol(
 			par,
-			old.node_name(n),
+			symbol,
+			kind,
 			if at_root { 0 } else { old.logical_bytes[i] },
 			if at_root { 0 } else { old_bytes[i] },
 			if at_root {
@@ -396,6 +485,7 @@ fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<Are
 		tree.evidence[j] = old.evidence[i];
 		map[i] = id;
 	}
+	drop(symbols);
 	let base = map[root.0 as usize];
 	map.clear();
 	map.push(base);
@@ -445,7 +535,7 @@ pub(super) struct ResultView {
 	table: Option<Table>,
 	fresh: Option<Arc<Data>>,
 	direction: i8,
-	moves: Option<(PathBuf, Vec<Transfer>)>,
+
 	message: String,
 }
 impl ResultView {
@@ -454,7 +544,7 @@ impl ResultView {
 			table: Some(table),
 			fresh: None,
 			direction,
-			moves: None,
+
 			message: String::new(),
 		}
 	}
@@ -511,14 +601,7 @@ impl State {
 				}
 			}
 		}
-		if let Some((scope, moves)) = r.moves {
-			if moves.is_empty() {
-				self.files.undo.remove(&scope);
-			} else {
-				self.files.undo.insert(scope, Arc::new(moves));
-			}
-		}
-		self.files.panel = None;
+		self.files.panel = std::mem::take(&mut self.files.compare_on_open).then_some(Cmd::Compare);
 		self.notice = r.message;
 		if let Some(mut t) = r.table {
 			self.active_tab = WorkspaceTab::Explorer;
@@ -539,7 +622,11 @@ impl State {
 				self.files.history.truncate(12);
 			}
 			self.files.token = Arc::new(());
+			if t.view.mode == Mode::Duplicates && self.basket.items().is_empty() {
+				self.files.checks = Checks::default();
+			}
 			self.files.current = t;
+			self.remember_copies();
 			if let Some(id) = self.selected {
 				self.files.focus_photo(id);
 			}
@@ -549,16 +636,13 @@ impl State {
 		let Some(d) = self.growth_data().or_else(|| self.data.clone()) else {
 			return;
 		};
-		let undo = if v.mode == Mode::Undo {
-			self.files.undo.get(Path::new(&d.path(v.root))).cloned()
-		} else {
-			None
-		};
 		self.start(bus, d.path(v.root), move |m| {
-			Ok(Output::Files(Box::new(ResultView::new(
-				build(&d, v, undo.as_deref().map_or(&[], Vec::as_slice), m)?,
-				direction,
-			))))
+			let undo = if v.mode == Mode::Undo {
+				journal::read(Path::new(&d.path(v.root)))?
+			} else {
+				vec![]
+			};
+			Ok(Output::Files(Box::new(ResultView::new(build(&d, v, &undo, m)?, direction))))
 		});
 	}
 	pub(super) fn file_search(&mut self, bus: &EventLoopProxy<Answer>, root: Id, query: String) {
@@ -584,6 +668,19 @@ impl State {
 		let root = view.root;
 		let mut direction = 0;
 		match cmd {
+			Cmd::Idle | Cmd::Shared | Cmd::Projects => {
+				match cmd {
+					Cmd::Idle => view.idle = !view.idle,
+					Cmd::Shared => view.shared = !view.shared,
+					_ => view.by_owner = !view.by_owner,
+				}
+				view.offset = 0;
+				view.selected = None;
+			}
+			Cmd::Ignore(n) => {
+				self.toggle_ignore(&d, n);
+				return;
+			}
 			Cmd::Dismiss => {
 				self.files.current.advice.dismissed = true;
 				return;
@@ -696,7 +793,48 @@ impl State {
 				});
 				return;
 			}
-			Cmd::Columns | Cmd::History | Cmd::Compare | Cmd::Preview => {
+			Cmd::Reference => {
+				self.files.panel = None;
+				self.editing = Some(Action::Files(Cmd::Reference));
+				self.set_input_text("");
+				return;
+			}
+			Cmd::ForgetRule(i) => {
+				if i < self.files.recipes.len() {
+					self.files.recipes.remove(i);
+					if let Err(e) = self.files.save() {
+						self.notice = e;
+					}
+				}
+				return;
+			}
+			Cmd::Named | Cmd::RecallRule(_) => {
+				let initial = if let Cmd::RecallRule(i) = cmd {
+					self.files.recipes.get(i).cloned().unwrap_or_default()
+				} else {
+					String::new()
+				};
+				self.files.panel = None;
+				self.editing = Some(Action::Files(Cmd::Named));
+				self.set_input_text(&initial);
+				return;
+			}
+			Cmd::Recipe(recipe) => {
+				view = View {
+					root,
+					mode: Mode::Arrange,
+					rule: rules::Rule {
+						recipe,
+						..rules::Rule::default()
+					},
+					..View::default()
+				};
+			}
+			Cmd::Keep(policy) => {
+				self.select_copies(&d, policy);
+				return;
+			}
+			Cmd::Policies | Cmd::Columns | Cmd::History | Cmd::Compare | Cmd::Preview => {
 				self.files.panel = if self.files.panel == Some(cmd) { None } else { Some(cmd) };
 				return;
 			}

@@ -302,11 +302,16 @@ impl State {
 
 	/// Puts what apps create again into the Basket, below `inside` or everywhere. Returns the bytes and how many were left out.
 	pub(super) fn stage_remakes(&mut self, d: &Data, inside: Option<Id>) -> (u64, usize) {
+		self.files.load();
 		let (mut added, mut left) = (0_u64, 0_usize);
 		for ins in d.insights.iter().filter(|i| section_of(d, i) == Section::Remake) {
 			let Some(node) = ins.node.filter(|&n| inside.is_none_or(|top| d.t.is_ancestor(top, n, false))) else {
 				continue;
 			};
+			if self.files.excluded_path(&d.path(node)) {
+				left += 1;
+				continue;
+			}
 			// What is in the Basket already was chosen on purpose, maybe with a narrower scope.
 			if self.is_target_or_branch_checked(node) || !self.can_check_node(d, node) {
 				continue;

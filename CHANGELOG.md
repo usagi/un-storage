@@ -2,6 +2,13 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.3.0] - 2026-12-29
+
+- Sort loose files by date or a saved rule, compare name conflicts and undo moves from the original folder after restarting.
+- Compare identical files across folders or drives and choose which copy to keep in each group. Recheck contents before acting on duplicate selections.
+- Explore disk usage by development environment, including Node.js, Python and .NET. Exclude mixed Rust build folders from cleanup suggestions when unexpected files are detected.
+- Reuse name classifications when merging partial scans.
+
 ## [1.2.1] - 2026-12-29
 
 - Recheck project markers before moving each file, including when a project appeared after the preview. Undo no longer tries to create the original folder or requires a parent above a drive root.

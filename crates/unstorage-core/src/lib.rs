@@ -21,7 +21,7 @@ pub mod temp;
 pub use basket::{
 	CleanupBasket, PlannedAction, RecoveryBreakdown, StagedCandidate, check_external_proposal, check_whole, proposable_nodes,
 };
-pub use cargo_output::{CargoOutput, CargoProfile, analyze_cargo_output, foreign_in_build};
+pub use cargo_output::{CargoOutput, CargoProfile, analyze_cargo_output, foreign_in_build, foreign_in_selection};
 pub use diff::{DiffEntry, DiffKind, DiffOptions, SnapshotDiff, diff_trees};
 pub use discovery::{
 	DiscoveryInsight, DiscoveryOptions, InsightKind, KeptProfileReason, RustTargetTrimPlan, TrustTier, analyze_rust_target_trim,

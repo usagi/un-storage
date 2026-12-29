@@ -189,8 +189,141 @@ fn visit_container(tree: &ArenaTree, dir: NodeId, prefix: &str, depth: u8, out: 
 	}
 }
 
+fn hashed_unit(name: &str) -> bool {
+	name.rsplit_once('-')
+		.is_some_and(|(stem, hash)| !stem.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn intermediate_file(kind: &str, name: &str) -> bool {
+	let extension = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+	match kind {
+		"deps" => {
+			artifact_stem(name).is_some_and(hashed_unit)
+				|| name
+					.strip_suffix(".rcgu.o")
+					.and_then(|s| s.split('.').next())
+					.is_some_and(hashed_unit)
+		}
+		"incremental" => {
+			matches!(
+				name,
+				"dep-graph.bin" | "query-cache.bin" | "work-products.bin" | "thin-lto-past-keys.bin"
+			) || matches!(extension, "o" | "obj" | "pre-lto" | "bc")
+				|| name.starts_with("s-") && extension == "lock"
+		}
+		".fingerprint" => {
+			name == "invoked.timestamp"
+				|| [
+					"lib-",
+					"test-lib-",
+					"bin-",
+					"test-bin-",
+					"example-",
+					"test-integration-test-",
+					"build-script-",
+					"run-build-script-",
+					"bench-",
+				]
+				.iter()
+				.any(|prefix| {
+					let base = name.strip_prefix("dep-").or_else(|| name.strip_prefix("output-")).unwrap_or(name);
+					base.strip_prefix(prefix).is_some_and(|suffix| {
+						!suffix.is_empty()
+							&& suffix
+								.strip_suffix(".json")
+								.unwrap_or(suffix)
+								.bytes()
+								.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+					})
+				})
+		}
+		"build" => {
+			matches!(
+				name,
+				"output" | "stderr" | "root-output" | "invoked.timestamp" | "build-script-build" | "build-script-build.exe"
+			) || matches!(extension, "o" | "obj" | "a" | "lib" | "rmeta" | "rlib")
+				|| artifact_stem(name).is_some_and(|s| s.starts_with("build_script_") && hashed_unit(s))
+		}
+		_ => false,
+	}
+}
+
+fn inspect_intermediates(tree: &ArenaTree, part: NodeId, foreign: &mut Vec<NodeId>) {
+	let kind = tree.node_name(part);
+	let mut open = vec![part];
+	while let Some(dir) = open.pop() {
+		for n in tree.children_of(dir) {
+			let name = tree.node_name(n);
+			if is_unreadable_or_link(tree, n) {
+				foreign.push(n);
+			} else if is_dir(tree, n) {
+				let recognized = match kind {
+					"build" => {
+						if dir == part {
+							hashed_unit(name)
+						} else {
+							name == "out"
+						}
+					}
+					".fingerprint" => dir == part && hashed_unit(name),
+					"incremental" => {
+						if dir == part {
+							name.rsplit_once('-')
+								.is_some_and(|(_, hash)| hash.len() >= 6 && hash.bytes().all(|b| b.is_ascii_alphanumeric()))
+						} else {
+							name.starts_with("s-")
+						}
+					}
+					_ => false,
+				};
+				if recognized {
+					open.push(n);
+				} else {
+					foreign.push(n);
+				}
+			} else if !intermediate_file(kind, name) {
+				foreign.push(n);
+			}
+		}
+	}
+}
+
+/// Check the entire selection, including Cargo output nested below a selected project.
+#[must_use]
+pub fn foreign_in_selection(tree: &ArenaTree, node: NodeId) -> Vec<NodeId> {
+	let mut found = foreign_in_build(tree, node);
+	if !is_dir(tree, node) {
+		return found;
+	}
+	let mut todo = vec![node];
+	while let Some(n) = todo.pop() {
+		if n != node
+			&& (matches!(
+				tree.evidence[n.0 as usize],
+				ClassificationEvidence::RustCargoTarget | ClassificationEvidence::CachedirTagBuildOutput
+			) || is_profile(tree, n))
+		{
+			found.extend(analyze_cargo_output(tree, n).foreign_nodes());
+		} else {
+			todo.extend(tree.children_of(n).filter(|&child| is_dir(tree, child)));
+		}
+	}
+	found.sort_unstable_by_key(|n| n.0);
+	found.dedup();
+	found
+}
+
 fn inspect_profile(tree: &ArenaTree, dir: NodeId, label: String) -> CargoProfile {
 	let (mut owned, mut foreign) = split_artifacts(tree, dir, &[".fingerprint", "build", "deps", EXAMPLES, "incremental"]);
+	// A well-known directory name does not establish ownership of its contents.
+	owned.retain(|&part| {
+		if !is_dir(tree, part) || tree.node_name(part) == EXAMPLES {
+			return true;
+		}
+		let before = foreign.len();
+		inspect_intermediates(tree, part, &mut foreign);
+		before == foreign.len()
+	});
 	// An empty file of somebody else counts as well, so this does not ask for the size of the folder.
 	let examples = tree
 		.children_of(dir)
@@ -398,7 +531,7 @@ mod tests {
 		let p = dir(t, parent, name);
 		t.add_node(p, ".cargo-lock", 0, 0, OLD, NodeFlags::default());
 		let deps = dir(t, p, "deps");
-		file(t, deps, "libx.rlib");
+		file(t, deps, "libx-0123456789abcdef.rlib");
 		for f in ["my-app.d", "my-app.exe", "my_app.pdb"] {
 			file(t, p, f);
 		}
@@ -414,6 +547,37 @@ mod tests {
 		target
 	}
 
+	#[test]
+	fn nested_user_files_keep_mixed_units_out_of_every_scope() {
+		let mut t = ArenaTree::with_capacity(64);
+		let target = project(&mut t);
+		let project = t.parent[target.0 as usize];
+		let debug = profile(&mut t, target, "debug");
+		let deps = t.children_of(debug).find(|&n| t.node_name(n) == "deps").unwrap();
+		let notes = file(&mut t, deps, "client.pdf");
+		let private_lib = file(&mut t, deps, "custom.rlib");
+		let inc = dir(&mut t, debug, "incremental");
+		let photo = file(&mut t, inc, "photo.jpg");
+		let build = dir(&mut t, debug, "build");
+		let krate = dir(&mut t, build, "demo-1234567890abcdef");
+		let out = dir(&mut t, krate, "out");
+		let backup = file(&mut t, out, "notes.zip");
+		let fingerprints = dir(&mut t, debug, ".fingerprint");
+		let report = file(&mut t, fingerprints, "report.json");
+		finish(&mut t);
+		let plan = analyze_rust_target_trim(&t, target, NOW, 7);
+		for n in [notes, photo, backup, report, private_lib] {
+			assert!(foreign_in_selection(&t, project).contains(&n));
+			for nodes in [
+				&plan.incremental_nodes,
+				&plan.intermediate_nodes,
+				&plan.full_clean_nodes,
+				&plan.dormant_profile_nodes,
+			] {
+				assert!(!covered(&t, nodes, n));
+			}
+		}
+	}
 	#[test]
 	fn an_empty_file_alone_in_examples_stays() {
 		let mut t = ArenaTree::with_capacity(32);

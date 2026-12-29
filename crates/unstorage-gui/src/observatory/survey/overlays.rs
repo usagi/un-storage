@@ -95,7 +95,32 @@ impl State {
 			);
 		}
 
-		let body_y = top + 76.;
+		let ja = i18n::is_ja();
+		let caption = match (self.data.is_some(), ja) {
+			(true, true) => "今の場所で",
+			(true, false) => "Current scan",
+			(false, true) => "目的 → 場所",
+			(false, false) => "Task → place",
+		};
+		text(c, 24., top + 84., 130., 14., p.accent, caption, 0.);
+		let step = (w - 171.) / 5.;
+		let labels = if ja {
+			["空きを増やす", "増えた所", "ファイル整理", "重複を探す", "環境別の内訳"]
+		} else {
+			["Free space", "What grew", "Organize files", "Duplicates", "By app"]
+		};
+		for (i, label) in labels.iter().enumerate() {
+			draw_button(
+				self,
+				c,
+				area(150. + i as f32 * step, top + 75., step - 6., 36.),
+				Action::Purpose(i as u8),
+				label,
+				self.purpose == Some(i as u8),
+				p,
+			);
+		}
+		let body_y = top + 124.;
 		let body_h = (bottom_limit - body_y - 4.).max(160.);
 		let left_w = ((w - 44.) * 0.60).clamp(440., w - 320.);
 		let right_x = 14. + left_w + 16.;

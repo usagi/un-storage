@@ -83,20 +83,26 @@ fn organize_compare_refresh_and_undo() {
 			fs::remove_dir_all(&self.0).unwrap();
 		}
 	}
-	let base = std::env::temp_dir().join(format!("storage-folders-{}", std::process::id()));
+	let test_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+		.ancestors()
+		.nth(2)
+		.unwrap()
+		.join("target/test-files");
+	fs::create_dir_all(&test_root).unwrap();
+	let base = test_root.join(format!("storage-folders-{}", std::process::id()));
 	fs::create_dir(&base).unwrap();
 	let _cleanup = Cleanup(base.clone());
 	let folder = base.join("Downloads");
 	fs::create_dir_all(folder.join("album")).unwrap();
 	fs::write(base.join("outside.pdf"), b"old").unwrap();
 	for (name, content) in [("a.JPG", "abc"), ("album/b.jpg", "abc"), ("c.jpg", "def"), ("skip.xyz", "xyz")] {
-		fs::write(folder.join(name), content).unwrap();
+		fs::write(folder.join(name), content.repeat(4096)).unwrap();
 	}
 	fs::hard_link(folder.join("c.jpg"), folder.join("alias.jpg")).unwrap();
 	let m = Meter::default();
 	let tree = data::open_any_target(&base, &m, FileTableUse::Never).unwrap();
 	let root = tree.resolve_subpath("Downloads").unwrap();
-	let d = Data::new(Arc::new(tree), None, &m).unwrap();
+	let d = Arc::new(Data::new(Arc::new(tree), None, &m).unwrap());
 	let view = |mode| View {
 		root,
 		mode,
@@ -105,16 +111,99 @@ fn organize_compare_refresh_and_undo() {
 	let dup = build(&d, view(Mode::Duplicates), &[], &m).unwrap();
 	assert_eq!(dup.rows.len(), 2);
 	assert_eq!(dup.copies[&dup.rows[0]], dup.copies[&dup.rows[1]]);
+	let mut state = State {
+		data: Some(d.clone()),
+		..State::default()
+	};
+	state.selection.many.extend(dup.rows.iter().copied());
+	state.files.current = dup;
+	state.batch(true);
+	assert_eq!(state.basket.items().len(), 1, "{}", state.notice);
+	let kept = state
+		.files
+		.current
+		.copies
+		.keys()
+		.copied()
+		.find(|&n| !state.is_node_staged(n))
+		.unwrap();
+	assert!(state.stage_single_for_delete(&d, kept).is_err());
+	state.files.checks.verify(&d, &state.basket, &m).unwrap();
+	let external = base.join("Archive");
+	fs::create_dir(&external).unwrap();
+	fs::write(external.join("saved.jpg"), b"abc".repeat(4096)).unwrap();
+	let mut reference = view(Mode::Duplicates);
+	reference.reference = Some(external.clone());
+	let matched = build(&d, reference, &[], &m).unwrap();
+	assert_eq!(matched.rows.len(), 2);
+	let mut across = State {
+		data: Some(d.clone()),
+		..State::default()
+	};
+	across.selection.many.extend(matched.rows.iter().copied());
+	across.files.current = matched;
+	across.batch(true);
+	assert_eq!(across.basket.items().len(), 2);
+	across.files.checks.verify(&d, &across.basket, &m).unwrap();
+	fs::write(external.join("saved.jpg"), b"changed").unwrap();
+	assert!(across.files.checks.verify(&d, &across.basket, &m).is_err());
+	let mut rule = view(Mode::Arrange);
+	rule.rule.recipe = Recipe::Named;
+	rule.rule.name = "Travel".into();
+	rule.query = "*.jpg".into();
+	let named = build(&d, rule, &[], &m).unwrap();
+	assert_eq!(named.moves.len(), 1);
+	assert!(named.moves.values().all(|v| v.to == folder.join("Travel/a.JPG")));
+	let mut date = view(Mode::Arrange);
+	date.rule.recipe = Recipe::Month;
+	let monthly = build(&d, date, &[], &m).unwrap();
+	assert_eq!(monthly.moves.len(), 1);
+	let mut sibling = view(Mode::Arrange);
+	sibling.rule.recipe = Recipe::Named;
+	sibling.rule.name = external.display().to_string();
+	assert!(build(&d, sibling.clone(), &[], &m).is_err());
+	let (with_archive, downloads) = refresh(&d, Id(0), &m, false).unwrap();
+	assert_eq!(downloads, Id(0));
+	sibling.root = with_archive.t.resolve_subpath("Downloads").unwrap();
+	let named = build(&with_archive, sibling, &[], &m).unwrap();
+	assert_eq!(named.moves.len(), 1);
+	let revert = transfer(&named.moves[&named.rows[0]]).unwrap();
+	let (rescanned, _) = refresh(&with_archive, Id(0), &m, false).unwrap();
+	let undo_view = View {
+		root: rescanned.t.resolve_subpath("Downloads").unwrap(),
+		..view(Mode::Undo)
+	};
+	let available = build(&rescanned, undo_view, std::slice::from_ref(&revert), &m).unwrap();
+	assert_eq!(available.rows.len(), 1);
+	transfer(&revert).unwrap();
 	let plan = build(&d, view(Mode::Arrange), &[], &m).unwrap();
 	assert_eq!(plan.rows.len(), 1);
 	let item = &plan.moves[&plan.rows[0]];
 	assert!(!item.to.exists());
+	fs::create_dir_all(item.to.parent().unwrap()).unwrap();
+	fs::write(&item.to, b"collision").unwrap();
+	let mut numbered = view(Mode::Arrange);
+	numbered.rule.recipe = Recipe::Numbered;
+	let numbered = build(&d, numbered, &[], &m).unwrap();
+	assert_eq!(numbered.moves[&plan.rows[0]].to, folder.join("Pictures/a (2).JPG"));
+	let (conflict_tree, location) = refresh(&d, root, &m, false).unwrap();
+	let mut comparison = View {
+		root: location,
+		..view(Mode::Arrange)
+	};
+	comparison.rule.recipe = Recipe::Numbered;
+	let compared = build(&conflict_tree, comparison, &[], &m).unwrap();
+	assert_eq!(compared.conflicts[&compared.rows[0]], Some(false));
+	assert!(transfer(item).is_err());
+	assert_eq!(fs::read(&item.to).unwrap(), b"collision");
+	fs::remove_file(&item.to).unwrap();
 	let marker = folder.join("Cargo.toml");
 	fs::write(&marker, b"[package]").unwrap();
 	assert!(transfer(item).is_err());
 	assert!(item.from.exists() && !item.to.exists());
 	fs::remove_file(marker).unwrap();
 	let reverse = transfer(item).unwrap();
+	assert!(state.files.checks.verify(&d, &state.basket, &m).is_err());
 	let history = organize::updated_history(std::slice::from_ref(&reverse), vec![reverse.clone()], false);
 	assert_eq!(history.len(), 1);
 	let kept = organize::updated_history(&history, vec![], true);
@@ -139,9 +228,7 @@ fn organize_compare_refresh_and_undo() {
 	)
 	.unwrap();
 	assert_eq!(undo.rows.len(), 1);
-	transfer(&reverse).unwrap();
-	assert_eq!(fs::read(&item.from).unwrap(), b"abc");
-	let duplicate_history = [reverse.clone(), reverse];
+	let duplicate_history = [reverse.clone(), reverse.clone()];
 	let undo_again = build(
 		&fresh,
 		View {
@@ -154,6 +241,19 @@ fn organize_compare_refresh_and_undo() {
 	.unwrap();
 	assert_eq!(undo_again.rows.len(), 1);
 	assert_eq!(undo_again.skipped, 1);
+	transfer(&reverse).unwrap();
+	assert_eq!(fs::read(&item.from).unwrap(), b"abc".repeat(4096));
+	let replay = build(
+		&fresh,
+		View {
+			root: at,
+			..view(Mode::Undo)
+		},
+		&duplicate_history,
+		&m,
+	)
+	.unwrap();
+	assert_eq!(replay.rows, Vec::<Id>::new());
 	fs::write(&item.from, b"edited").unwrap();
 	assert!(transfer(item).is_err());
 }
@@ -222,4 +322,53 @@ fn sample_match_is_not_a_duplicate_and_small_files_still_group() {
 	.unwrap();
 	let labels: Vec<_> = table.rows.iter().map(|&n| (d.name(n), table.copies[&n])).collect();
 	assert_eq!(labels, [("first.jpg", 1), ("second.jpg", 1), ("a.txt", 2), ("b.txt", 2)]);
+}
+
+#[test]
+#[ignore = "release-mode scoped refresh measurement"]
+fn refresh_small_branch_in_large_tree() {
+	let count = 6_000_000;
+	let m = Meter::default();
+	let mut t = ArenaTree::with_capacity(count + 8000);
+	t.root_path = "/srv/workspace".into();
+	let root = t.add_node(Id::NONE, "workspace", 0, 0, 1, Flags::IS_DIR);
+	let target = t.add_node(root, "Downloads", 0, 0, 1, Flags::IS_DIR);
+	let mut branch = ArenaTree::with_capacity(101);
+	let sub = branch.add_node(Id::NONE, "Downloads", 0, 0, 1, Flags::IS_DIR);
+	for i in 0..100 {
+		let filename = format!("file{i}.pdf");
+		t.add_node(target, &filename, 1, 1, 1, Flags::default());
+		branch.add_node(sub, &filename, 2, 2, 2, Flags::default());
+	}
+	let names: Vec<_> = (0..1000).map(|i| format!("file{i}.txt")).collect();
+	for i in 0..count / 1000 {
+		let dir = t.add_node(root, &format!("dir{i}"), 0, 0, 1, Flags::IS_DIR);
+		for name in &names {
+			t.add_node(dir, name, 1, 1, 1, Flags::default());
+		}
+	}
+	t.rollup_subtree_sizes();
+	branch.rollup_subtree_sizes();
+	let start = Instant::now();
+	let merged = merge(&t, target, &branch, &m).unwrap();
+	let elapsed = start.elapsed();
+	assert_eq!(merged.logical_bytes[0], t.logical_bytes[0] + 100);
+	let data = Data::new(Arc::new(merged), Some(&t), &m).unwrap();
+	let total = start.elapsed();
+	let table = build(
+		&data,
+		View {
+			mode: Mode::All,
+			query: "*.pdf".into(),
+			..View::default()
+		},
+		&[],
+		&m,
+	)
+	.unwrap();
+	assert_eq!(table.rows.len(), 100);
+	eprintln!(
+		"6M files, 100 changed: merge {elapsed:?}, including rebuild {total:?}, search {:?}",
+		start.elapsed().saturating_sub(total)
+	);
 }

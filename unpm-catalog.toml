@@ -3,7 +3,7 @@ id = "un-storage"
 name = "U.N. Storage"
 homepage = "https://github.com/usagi/un-storage"
 summary = { ja = "ディスクの内訳を見て、ファイルを仕分け、重複を比較する", en = "Explore disk usage, organize files and compare duplicates" }
-description = { ja = "U.N. Storage は、ディスクの内訳や前回から増えた場所を表示します。ダウンロードなどのファイルを種類や時期で仕分けたり、同じ内容の写真を並べて比較したりできます。仕分けを戻せるのは同じフォルダーで今回の起動中のみです。バスケットで預かりを選んだ物は7日間保管します。WSL2 の仮想ディスク表示、CLI、読み取り専用の MCP サーバーも備えています。", en = "U.N. Storage shows disk usage and what grew since the previous scan. Sort files in folders such as Downloads by type or date and compare identical photos side by side. Undo sorting in the same folder during the current session. Items placed in custody through the Basket are held for seven days. Includes a WSL2 virtual disk view, CLI and read-only MCP server." }
+description = { ja = "U.N. Storage は、ディスクの内訳や前回から増えた場所を表示します。ダウンロードなどのファイルを種類や時期で仕分けたり、同じ内容の写真を並べて比較したりできます。再起動後も元の場所から仕分けを取り消せます。バスケットで預かりを選んだ物は7日間保管します。WSL2 の仮想ディスク表示、CLI、読み取り専用の MCP サーバーも備えています。", en = "U.N. Storage shows disk usage and what grew since the previous scan. Sort files in folders such as Downloads by type or date and compare identical photos side by side. Undo sorting from the original folder even after restarting. Items placed in custody through the Basket are held for seven days. Includes a WSL2 virtual disk view, CLI and read-only MCP server." }
 
 [platform.windows-x86_64]
 package-schema = 2

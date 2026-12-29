@@ -118,7 +118,7 @@ impl State {
 					p.dim,
 					tr(
 						"検索後に「保存」で条件を登録。履歴はこの起動中のみ。",
-						"Save a search to reuse it. Recent searches last until you exit.",
+						"Save a search to reuse it. Recent searches last even after restart.",
 					),
 					0.,
 				);
@@ -163,36 +163,92 @@ impl State {
 					);
 				}
 			}
-			Cmd::Compare | Cmd::Preview => {
-				let preview = cmd == Cmd::Preview;
+			Cmd::Policies if self.files.current.view.reference.is_some() => {
+				text(
+					c,
+					left,
+					y + 18.,
+					r.w - 190.,
+					16.,
+					p.ink,
+					tr("比較先はそのまま残します", "The reference folder remains untouched"),
+					0.,
+				);
+				self.tool(
+					c,
+					area(left, y + 96., 330., 38.),
+					Cmd::Keep(0),
+					tr("こちらの一致分をすべて選択", "Select all matches on this side"),
+					false,
+					p,
+				);
+			}
+			Cmd::Policies => {
+				text(
+					c,
+					left,
+					y + 8.,
+					r.w - 190.,
+					18.,
+					p.ink,
+					tr("各組に残すファイルを選択", "Keep one file in each group"),
+					0.,
+				);
+				text(
+					c,
+					left,
+					y + 50.,
+					r.w - 100.,
+					14.,
+					p.dim,
+					tr(
+						"残りを選択します。移動・削除はしません。",
+						"Select the other copies for review. Nothing is moved or deleted.",
+					),
+					0.,
+				);
+				for (i, label) in [
+					tr("新しい方", "Newest"),
+					tr("古い方", "Oldest"),
+					tr("コピーらしくない名前", "Prefer original-looking names"),
+					tr("選択したファイルのある場所", "Prefer selected file’s folder"),
+				]
+				.iter()
+				.enumerate()
+				{
+					if i != 3 || self.selected.is_some() {
+						self.tool(
+							c,
+							area(left, y + 94. + i as f32 * 48., 340., 38.),
+							Cmd::Keep(i as u8),
+							label,
+							false,
+							p,
+						);
+					}
+				}
+			}
+			Cmd::Preview => self.draw_recipes(c, r, p),
+			Cmd::Compare => {
 				let root = self.files.root();
-				let (heading, hint, detail, go) = if preview {
-					(
-						tr("このフォルダーを仕分ける", "Sort this folder into subfolders"),
-						tr(
-							"直下の書類・写真・動画・音楽・圧縮ファイルだけを種類ごとにまとめます。",
-							"Group loose documents, pictures, videos, music and archives by type.",
-						),
-						tr(
-							"既存のフォルダーの中は変更しません。同名の物は残します。次の画面で選び直せます。",
-							"Nested files and name conflicts stay put. Review each move before applying.",
-						),
-						tr("仕分け案を見る", "Preview moves"),
-					)
-				} else {
-					(
-						tr("中身の同じファイルを探す", "Find files with matching contents"),
-						tr(
-							"この場所の下でサイズが同じ物を読み、内容を SHA-256 で照合します。",
-							"Read same-size files in this folder and its subfolders, then compare SHA-256 digests.",
-						),
-						tr(
-							"空ファイル・リンク・保護対象・クラウドの未取得ファイルを除きます。自動削除はしません。",
-							"Skip empty, linked, protected and online-only files. Nothing is automatically deleted.",
-						),
-						tr("内容を照合する", "Compare contents"),
-					)
-				};
+				let heading = tr("中身の同じファイルを探す", "Find identical files");
+				let hint = tr(
+					"同サイズのファイルを配下まで読み、SHA-256 で照合します。",
+					"Read same-size files recursively and compare SHA-256 digests.",
+				);
+				let detail = tr(
+					"別の場所と比較すると、その場所を残し、ここで一致した物だけを表示します。",
+					"Compare another folder to keep it intact and list matching files here.",
+				);
+				let go = tr("この中で照合する", "Compare within folder");
+				self.tool(
+					c,
+					area(left + 250., y + 224., 300., 40.),
+					Cmd::Reference,
+					tr("別フォルダー・ドライブと比較", "Compare another folder or drive"),
+					false,
+					p,
+				);
 				let x = left + 24.;
 				let width = r.w - 100.;
 				text(c, x, y + 39., width, 21., p.ink, heading, 0.);
@@ -203,7 +259,7 @@ impl State {
 					self,
 					c,
 					area(x, y + 224., 208., 40.),
-					Action::Files(Cmd::Open(root, if preview { Mode::Arrange } else { Mode::Duplicates })),
+					Action::Files(Cmd::Open(root, Mode::Duplicates)),
 					go,
 					true,
 					p,
@@ -225,6 +281,7 @@ impl State {
 		let mode = self.files.current.view.mode;
 		let preview = self.files.preview();
 		let duplicates = mode == Mode::Duplicates;
+		let environments = mode == Mode::Environments;
 		let mut x = 22.;
 		for (cmd, label) in [(Cmd::Prev, "←"), (Cmd::Next, "→"), (Cmd::Up, "↑")] {
 			draw_quiet_button(self, c, area(x, 62., 36., 28.), Action::Files(cmd), label, false, p);
@@ -285,7 +342,7 @@ impl State {
 			(Cmd::Open(root, Mode::Folder), tr("直下", "Folder"), 96., mode == Mode::Folder),
 			(Cmd::Open(root, Mode::All), tr("全ファイル", "All files"), 126., mode == Mode::All),
 			(Cmd::Compare, tr("重複を探す", "Duplicates"), 134., duplicates),
-			(Cmd::Preview, tr("種類で仕分け", "Organize"), 142., mode == Mode::Arrange),
+			(Cmd::Preview, tr("仕分け", "Organize"), 108., mode == Mode::Arrange),
 			(
 				Cmd::Open(
 					root,
@@ -305,13 +362,60 @@ impl State {
 			if matches!(cmd, Cmd::Open(_, Mode::Period(_))) && !matches!(mode, Mode::Folder | Mode::Period(_)) {
 				continue;
 			}
-			if cmd == Cmd::Undo && (self.files.undo.is_empty() || !self.files.undo.contains_key(Path::new(&d.path(root)))) {
+			if environments && matches!(cmd, Cmd::Preview | Cmd::Undo | Cmd::Compare) {
+				continue;
+			}
+			if cmd == Cmd::Columns && environments {
+				continue;
+			}
+			if cmd == Cmd::Undo && !self.files.current.has_history {
 				continue;
 			}
 			self.tool(c, area(x, 98., width, 30.), cmd, label, active, p);
 			x += width + 6.;
 		}
-		if !self.files.current.view.query.is_empty() {
+		if matches!(mode, Mode::Folder | Mode::Environments) && x + 114. < w - 142. {
+			self.tool(
+				c,
+				area(x, 98., 108., 30.),
+				Cmd::Open(root, Mode::Environments),
+				tr("環境別", "By app"),
+				environments,
+				p,
+			);
+			x += 114.;
+		}
+		if environments {
+			self.tool(
+				c,
+				area(x, 98., 182., 30.),
+				Cmd::Idle,
+				tr("半年以上未更新", "Idle for 180 days"),
+				self.files.current.view.idle,
+				p,
+			);
+			self.tool(
+				c,
+				area(x + 188., 98., 154., 30.),
+				Cmd::Shared,
+				tr("共有ストア", "Shared stores"),
+				self.files.current.view.shared,
+				p,
+			);
+			self.tool(
+				c,
+				area(x + 348., 98., 154., 30.),
+				Cmd::Projects,
+				tr("場所でまとめる", "Group by location"),
+				self.files.current.view.by_owner,
+				p,
+			);
+		}
+		if duplicates {
+			self.tool(c, area(x, 98., 140., 30.), Cmd::Policies, tr("残す条件", "Choose copies"), false, p);
+			x += 146.;
+		}
+		if !self.files.current.view.query.is_empty() && !preview {
 			self.tool(c, area(x, 98., 82., 30.), Cmd::SaveQuery, tr("保存", "Save"), false, p);
 			x += 90.;
 			text(
@@ -360,7 +464,7 @@ impl State {
 			}
 			let width = self.files.widths[col] * usable / sum;
 			columns.push((col, at, width));
-			if !preview && !duplicates {
+			if !preview && !duplicates && !environments {
 				let key = self
 					.files
 					.current
@@ -385,7 +489,17 @@ impl State {
 			}
 			at += width;
 		}
-		if let Mode::Period(basis) = mode {
+		if environments {
+			for (offset, width, label, alignment) in [
+				(0., 164., tr("環境", "Environment"), 0.),
+				(166., 104., tr("占有量", "On disk"), 1.),
+				(292., 164., tr("取り扱い", "Handling"), 0.),
+				(460., 158., tr("最新の更新", "Last change"), 0.),
+				(625., usable - 627., tr("場所", "Location"), 0.),
+			] {
+				text(c, left + offset, 137., width, 13., p.accent, label, alignment);
+			}
+		} else if let Mode::Period(basis) = mode {
 			self.draw_period(c, w, p, basis);
 		} else if preview || duplicates {
 			let hint = if duplicates {
@@ -424,7 +538,42 @@ impl State {
 			if self.is_node_staged(n) {
 				c.rect(area(left - 4., y + 4., 3., ROW - 9.), 1., p.mint, 0.);
 			}
-			if let Some(item) = self.files.current.moves.get(&n) {
+			if let Some(entry) = self.files.current.environments.get(&n) {
+				let ignored = self.files.excluded_path(&d.path(n));
+				text(c, left, y + 4., 164., 13., p.ink, entry.label, 0.);
+				text(
+					c,
+					left + 166.,
+					y + 4.,
+					104.,
+					13.,
+					p.mint,
+					size(d.t.allocated_bytes[n.0 as usize]),
+					1.,
+				);
+				text(
+					c,
+					left + 292.,
+					y + 4.,
+					164.,
+					13.,
+					p.accent,
+					if ignored { tr("除外中", "Excluded") } else { entry.cost.label() },
+					0.,
+				);
+				let location = draw::fit_path_middle(c, &d.path(n), 13., usable - 630.);
+				text(
+					c,
+					left + 460.,
+					y + 4.,
+					158.,
+					13.,
+					p.dim,
+					periods::modified(entry.latest).map_or_else(|| "—".to_owned(), |v| v.to_string()),
+					0.,
+				);
+				text(c, left + 625., y + 4., usable - 627., 13., p.ink, location, 0.);
+			} else if let Some(item) = self.files.current.moves.get(&n) {
 				let off = self.files.excluded.contains(&n);
 				text(
 					c,
@@ -440,7 +589,7 @@ impl State {
 					c,
 					left + 34.,
 					y + 4.,
-					if matches!(mode, Mode::Period(_)) {
+					if matches!(mode, Mode::Period(_)) || self.files.current.conflicts.contains_key(&n) {
 						usable * 0.38 - 164.
 					} else {
 						usable * 0.38
@@ -461,6 +610,14 @@ impl State {
 						format!("{}  {date}", basis.label()),
 						0.,
 					);
+				}
+				if let Some(matched) = self.files.current.conflicts.get(&n) {
+					let label = match matched {
+						Some(true) => tr("同名・内容一致", "Same contents"),
+						Some(false) => tr("同名・内容違い", "Different contents"),
+						None => tr("同名・未確認", "Not compared"),
+					};
+					text(c, left + usable * 0.43 - 162., y + 4., 158., 12., p.accent, label, 0.);
 				}
 				let dest = draw::fit_path_middle(c, &item.to.display().to_string(), 13., usable * 0.54);
 				text(
@@ -485,7 +642,11 @@ impl State {
 					0.,
 				);
 				text(c, left + 74., y + 4., 110., 13., p.ink, size(d.t.logical_bytes[n.0 as usize]), 1.);
-				let path = draw::fit_path_middle(c, &d.path(n), 13., usable - 218.);
+				let mut label = d.path(n);
+				if let Some((file, _, _)) = &self.files.current.checked[*group - 1].external {
+					label = format!("{label}  ↔  {}", file.display());
+				}
+				let path = draw::fit_path_middle(c, &label, 13., usable - 218.);
 				text(c, left + 205., y + 4., usable - 208., 13., p.ink, path, 0.);
 			} else {
 				for &(col, x, width) in &columns {
@@ -524,7 +685,9 @@ impl State {
 			self.hits.push((track, Action::Track));
 		}
 		c.rect(card, 8., p.raised, 0.);
-		if preview {
+		if environments {
+			self.environment_card(c, card, d, p);
+		} else if preview {
 			let count = self.rows.len() - self.files.excluded.len();
 			let hint = if self.rows.is_empty() && matches!(mode, Mode::Period(_)) {
 				tr(
@@ -538,8 +701,8 @@ impl State {
 				)
 			} else if matches!(mode, Mode::Period(_)) {
 				tr(
-					"表示中の期間だけ移動します。上書きなし・この起動中は取り消せます。",
-					"Only this period moves. No overwrites. Undo until you exit.",
+					"表示中の期間だけ移動します。上書きなし・再起動後も元へ戻せます。",
+					"Only this period moves. No overwrites. Undo even after restart.",
 				)
 			} else if mode == Mode::Undo {
 				tr(
@@ -548,8 +711,8 @@ impl State {
 				)
 			} else {
 				tr(
-					"同名ファイルは上書きしません。移動はこの起動中に取り消せます。",
-					"No overwrites. Undo is available until you exit.",
+					"同名ファイルは上書きしません。移動は再起動後も取り消せます。",
+					"No overwrites. Undo is available even after restart.",
 				)
 			};
 			text(c, left, card.y + 15., w - 300., 14., p.ink, hint, 0.);

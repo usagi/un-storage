@@ -1633,7 +1633,7 @@ mod tests {
 		let target = tree.add_node(proj, "target", 0, 0, now, NodeFlags::IS_DIR);
 		let debug = tree.add_node(target, "debug", 0, 0, now - 3600, NodeFlags::IS_DIR);
 		let inc = tree.add_node(debug, "incremental", 0, 0, now - 3600, NodeFlags::IS_DIR);
-		tree.add_node(inc, "cache.bin", 40_000_000, 40_001_536, now - 3600, NodeFlags::default());
+		tree.add_node(inc, "dep-graph.bin", 40_000_000, 40_001_536, now - 3600, NodeFlags::default());
 		tree.add_node(debug, "app.exe", 20_000_000, 20_000_768, now - 3600, NodeFlags::default());
 		tree.add_node(debug, "app.d", 0, 0, now - 3600, NodeFlags::default());
 		let release = tree.add_node(target, "release", 0, 0, now - 30 * 86_400, NodeFlags::IS_DIR);
@@ -1783,7 +1783,14 @@ mod tests {
 			let debug = tree.add_node(t, "debug", 0, 0, now, NodeFlags::IS_DIR);
 			tree.add_node(debug, ".cargo-lock", 0, 0, now, NodeFlags::default());
 			let deps = tree.add_node(debug, "deps", 0, 0, now, NodeFlags::IS_DIR);
-			tree.add_node(deps, "huge.rlib", 50_000_000_000, 50_000_004_096, now, NodeFlags::default());
+			tree.add_node(
+				deps,
+				"huge-0123456789abcdef.rlib",
+				50_000_000_000,
+				50_000_004_096,
+				now,
+				NodeFlags::default(),
+			);
 		}
 
 		tree.rollup_subtree_sizes();
@@ -1908,7 +1915,14 @@ mod tests {
 		let app_debug = tree.add_node(app_tgt, "debug", 0, 0, now, NodeFlags::IS_DIR);
 		tree.add_node(app_debug, ".cargo-lock", 0, 0, now, NodeFlags::default());
 		let app_deps = tree.add_node(app_debug, "deps", 0, 0, now, NodeFlags::IS_DIR);
-		tree.add_node(app_deps, "app.rlib", 150_000_000, 150_000_000, now, NodeFlags::default());
+		tree.add_node(
+			app_deps,
+			"app-0123456789abcdef.rlib",
+			150_000_000,
+			150_000_000,
+			now,
+			NodeFlags::default(),
+		);
 
 		// Hard-guarded `.target/`, project `.local/`, and shared `.cargo/registry`
 		let dot_target = tree.add_node(app, ".target", 0, 0, now, NodeFlags::IS_DIR);

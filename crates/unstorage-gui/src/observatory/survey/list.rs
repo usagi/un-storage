@@ -824,6 +824,7 @@ impl State {
 					eligible.insert(n);
 				}
 			}
+			let protected = self.keep_copies(&mut eligible);
 			let mut roots: Vec<_> = eligible
 				.iter()
 				.copied()
@@ -838,6 +839,13 @@ impl State {
 				proposed_by_mcp: false,
 			});
 			(changed, rejected) = self.basket.stage_selection(&d.t, candidates);
+			if protected {
+				rejected = Some(if i18n::is_ja() {
+					"同一内容を1つ残しました"
+				} else {
+					"Kept one matching copy"
+				});
+			}
 		} else {
 			changed = self.basket.unstage_selection(selection);
 		}

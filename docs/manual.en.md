@@ -17,6 +17,14 @@ For a quick tidy, open Downloads or Desktop from the location picker. In an exis
 3. **Check Before → After free space and execute**  
    Open **3. Basket** to review the projected host drive recovery and action mode (held for 7 days by default; permanent delete, cross-drive archive move, or WSL2 `.vhdx` compaction). Every item is written to a log of the run, which you can open later from **History**.
 
+## Choose a task and location
+
+Select a task before opening a location, or click the current location to free space, investigate growth, organize files, find duplicates or inspect storage by app.
+
+**By app** estimates usage from names and nearby files. Filter for shared stores or items unchanged for 180 days, or group by location. Dates include child updates and are not necessarily last use or build dates. Detection can miss or misidentify data. Use the appropriate package manager for shared stores. Models, environments and containers may contain personal data. Excluding a project from bulk picks affects bulk rebuildable suggestions and low-space proposals. Manual choices and existing Basket entries remain intact.
+
+Unrecognized entries under Cargo deps, incremental, build and .fingerprint keep that intermediate folder out of bulk cleanup. Preflight also blocks deleting a containing folder and shows an example. Keep personal work outside build output because files named like generated artifacts can be misidentified.
+
 ## Key Screens
 
 | 1. Disk | 2. Tidy Up | In Custody |
@@ -44,7 +52,7 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 
 1. **Folder** shows direct children. **All files** includes subfolders. Before selecting a row, use **Recently modified** or choose a type such as Documents or Pictures. Click a folder in the path or use the Back and Forward buttons on screen or on your mouse.
 2. **Duplicates** checks the displayed folder and its subfolders, even when a search is active. After confirmation it reads files of matching length and groups matching SHA-256 digests by number. Large files are sampled first. Empty, linked, protected and online-only files are excluded. Check which locations still need a copy. No files are automatically deleted.
-3. Choose **Organize → Preview moves**. All candidates start selected. Click rows to leave files in place, check the count and click **Move**. Only loose files move into Documents, Pictures, Videos, Music or Archives under the current folder. Existing names are never overwritten. Finish scanning and empty the Basket first.
+3. Choose **Organize → By type**. All candidates start selected. Click rows to leave files in place, check the count and click **Move**. Only loose files move into Documents, Pictures, Videos, Music or Archives under the current folder. Existing names are never overwritten. Finish scanning and empty the Basket first.
 
 **Suggestions** appear above the list when at least six loose files span two or more supported categories. Otherwise, if at least six of twelve or more files have gone unchanged for six months, you can search for older files including subfolders. Equal sizes prompt a content check but do not establish a match. Choose **Hide** to dismiss the suggestions. Suggestions alone do not read file contents.
 
@@ -57,7 +65,13 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 
 JPEG, PNG and WebP previews are created in memory only. Unsupported, damaged or changed images and images over 64 MiB, 16,384 pixels on either axis or the decoding memory limit may have no preview. The paths of confirmed matches remain in the list.
 
-**Undo moves** is available in the original folder until you exit. Changed files and occupied names are skipped. Empty folders remain. The seven-day holding period does not apply. Windows requires hard-link support and an interrupted move can leave both names in place.
+**Organize** by year, month or day modified. Date taken reads EXIF metadata in supported photos and skips missing or unreadable dates. Number conflicts adds (2) or higher to existing names and reads same-size files with matching names to compare contents. Check the preview first.
+
+Use **Group by selection or filter** for selected loose files or all eligible loose files if nothing is selected. Try `Trip | *.pdf` to group PDFs. You can also enter the absolute path of an existing folder on the same volume within this scan. Reuse or remove the last four rules in Organize. They are saved locally. Use the Basket for moves to another drive.
+
+**Choose copies** after comparing within a folder. Keep the newest, oldest, original-looking name or a copy in the selected file’s folder. Review the other copies selected for you. To compare another folder or drive, enter a non-overlapping absolute path. Storage reads matching-size candidates in both locations and lists matches on this side only. The other side remains intact. Before executing a Basket action staged from these results, Storage checks contents and verifies that a matching copy remains. Avoid concurrent edits.
+
+**Undo moves** works after restarting. Scan both locations and open the original folder. Paths and file identities are saved locally before moving. If the history cannot be written, moves do not start. Changed files and occupied names are skipped. Empty folders remain. The seven-day holding period does not apply. Windows requires hard-link support and an interrupted move can leave both names in place.
 
 **Search and display** — Press Ctrl+F and try `*.jpg path:holiday not:edited` or `re:^IMG_[0-9]+`. Save a query locally and use **Saved** to recall or remove it. Unsaved history lasts for this session. Click a header to sort and Shift-click another to add a key. Use **Columns** to adjust visibility and widths.
 

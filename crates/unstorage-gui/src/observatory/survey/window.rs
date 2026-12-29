@@ -388,7 +388,14 @@ impl ApplicationHandler<Answer> for App {
 			}
 			return;
 		}
+		let launch = matches!(out, Ok(Output::QuickFiles(..) | Output::Tree(_)));
+		if out.is_err() {
+			self.state.files.compare_on_open = false;
+		}
 		self.state.finish(out);
+		if launch && let Some(goal) = self.state.purpose.take() {
+			self.state.act(Action::Purpose(goal), &self.proxy);
+		}
 		self.state.show_next_notice();
 		if self.state.may_close() {
 			self.capture_geometry();

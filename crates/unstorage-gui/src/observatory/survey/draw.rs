@@ -681,6 +681,20 @@ impl State {
 		} else if let Some(edit) = self.editing {
 			let (go_lbl, hint) = match edit {
 				Scan => (i18n::msg(Msg::EditScanBtn), i18n::msg(Msg::EditScanHint)),
+				Action::Files(super::library::Cmd::Reference) => {
+					if i18n::is_ja() {
+						("内容を照合", "残すフォルダーの絶対パス（配下の同サイズのファイルを読みます）")
+					} else {
+						("Compare", "Absolute folder path to keep. Reads same-size files recursively.")
+					}
+				}
+				Action::Files(super::library::Cmd::Named) => {
+					if i18n::is_ja() {
+						("プレビュー", "サブフォルダー名 | *.pdf")
+					} else {
+						("Preview", "Subfolder | *.pdf")
+					}
+				}
 				Find => (i18n::msg(Msg::EditFindBtn), i18n::msg(Msg::EditFindHint)),
 				Save => (i18n::msg(Msg::EditSaveBtn), i18n::msg(Msg::EditSaveHint)),
 				Compare => (i18n::msg(Msg::EditDiffBtn), i18n::msg(Msg::EditDiffHint)),

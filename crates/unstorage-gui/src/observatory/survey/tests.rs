@@ -23,7 +23,7 @@ fn build_sample_state() -> (State, Id, Id, Id, Id, Id, Id, Id) {
 	let target = t.add_node(root, "target", 0, 0, now, Flags::IS_DIR);
 	let debug = t.add_node(target, "debug", 0, 0, now, Flags::IS_DIR);
 	let inc = t.add_node(debug, "incremental", 0, 0, now, Flags::IS_DIR);
-	t.add_node(inc, "cache.bin", 250_000_000, 250_003_456, now, Flags::default());
+	t.add_node(inc, "dep-graph.bin", 250_000_000, 250_003_456, now, Flags::default());
 	t.add_node(debug, "app.exe", 120_000_000, 120_001_536, now, Flags::default());
 	t.add_node(debug, "app.d", 0, 0, now, Flags::default());
 	t.add_node(debug, ".cargo-lock", 0, 0, now, Flags::default());
@@ -598,7 +598,7 @@ fn a_new_scan_keeps_the_place_and_the_basket() {
 	t.add_node(debug, ".cargo-lock", 0, 0, now, Flags::default());
 	t.add_node(debug, "deps", 0, 0, now, Flags::IS_DIR);
 	let new_inc = t.add_node(debug, "incremental", 0, 0, now, Flags::IS_DIR);
-	t.add_node(new_inc, "cache.bin", 300_000_000, 300_003_328, now, Flags::default());
+	t.add_node(new_inc, "dep-graph.bin", 300_000_000, 300_003_328, now, Flags::default());
 	t.rollup_subtree_sizes();
 	t.refine_semantic_categories(now, ColdDataPolicy::default());
 	let new = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
@@ -1137,9 +1137,9 @@ fn adding_in_bulk_leaves_a_narrower_choice_alone() {
 	let debug = t.add_node(target, "debug", 0, 0, old, Flags::IS_DIR);
 	t.add_node(debug, ".cargo-lock", 0, 0, old, Flags::default());
 	let inc = t.add_node(debug, "incremental", 0, 0, old, Flags::IS_DIR);
-	t.add_node(inc, "a.bin", 2 << 30, 2 << 30, old, Flags::default());
+	t.add_node(inc, "dep-graph.bin", 2 << 30, 2 << 30, old, Flags::default());
 	let deps = t.add_node(debug, "deps", 0, 0, old, Flags::IS_DIR);
-	t.add_node(deps, "a.rlib", 3 << 30, 3 << 30, old, Flags::default());
+	t.add_node(deps, "a-0123456789abcdef.rlib", 3 << 30, 3 << 30, old, Flags::default());
 	t.rollup_subtree_sizes();
 	t.refine_semantic_categories(now, ColdDataPolicy::default());
 	let d = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
@@ -1208,7 +1208,7 @@ fn project_in_use() -> (State, Arc<Data>, Id, Id, Id) {
 	let debug = t.add_node(target, "debug", 0, 0, now, Flags::IS_DIR);
 	t.add_node(debug, ".cargo-lock", 0, 0, now, Flags::default());
 	let inc = t.add_node(debug, "incremental", 0, 0, now, Flags::IS_DIR);
-	t.add_node(inc, "a.bin", 2 << 30, 2 << 30, now, Flags::default());
+	t.add_node(inc, "dep-graph.bin", 2 << 30, 2 << 30, now, Flags::default());
 	let build = t.add_node(debug, "build", 0, 0, now, Flags::IS_DIR);
 	t.add_node(build, "a.rlib", 3 << 30, 3 << 30, now, Flags::default());
 	t.rollup_subtree_sizes();
@@ -1404,7 +1404,7 @@ fn a_folder_of_other_things_gives_only_what_can_go() {
 		put(t, "work/app/Cargo.toml", 4096, LONG_AGO);
 		put(t, "work/app/src/mine.psd", 5 * GIB, LONG_AGO);
 		put(t, "work/app/target/debug/.cargo-lock", 0, LONG_AGO);
-		put(t, "work/app/target/debug/deps/a.rlib", 3 * GIB, LONG_AGO);
+		put(t, "work/app/target/debug/deps/liba-0123456789abcdef.rlib", 3 * GIB, LONG_AGO);
 		put(t, "work/app/target/debug/my-save.dat", GIB, LONG_AGO);
 	});
 	let at = |p: &str| d.t.resolve_subpath(p).unwrap();
@@ -1480,7 +1480,7 @@ fn a_project_in_use_is_not_taken_in_bulk_when_only_a_full_build_would_bring_it_b
 	let (d, mut s) = opened("C:/", |t| {
 		put(t, "work/app/Cargo.toml", 4096, SCANNED);
 		put(t, "work/app/target/debug/.cargo-lock", 0, SCANNED);
-		put(t, "work/app/target/debug/deps/a.rlib", 3 * GIB, SCANNED);
+		put(t, "work/app/target/debug/deps/liba-0123456789abcdef.rlib", 3 * GIB, SCANNED);
 	});
 	let target = d.t.resolve_subpath("work/app/target").unwrap();
 	let deps = d.t.resolve_subpath("work/app/target/debug/deps").unwrap();

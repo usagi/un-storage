@@ -16,7 +16,7 @@ use std::time::UNIX_EPOCH;
 
 use unstorage_core::pick;
 use unstorage_core::{
-	ArenaTree, CUSTODY_DIR_NAME, CleanupBasket, NodeFlags, PlannedAction, TEMP_IDLE_SECS, foreign_in_build, format_bytes, is_temp_name,
+	ArenaTree, CUSTODY_DIR_NAME, CleanupBasket, NodeFlags, PlannedAction, TEMP_IDLE_SECS, foreign_in_selection, format_bytes, is_temp_name,
 	plan::{PlanIssue, PlanIssueKind, PlanIssueSeverity, ValidatedCleanupPlan, ValidatedPlanItem, compute_relative_archive_subpath},
 	say,
 };
@@ -175,7 +175,7 @@ fn preflight(tree: &ArenaTree, basket: &CleanupBasket, check: &ChangeCheck) -> V
 		}
 
 		if matches!(cand.action, PlannedAction::MoveToTrash) {
-			let foreign = foreign_in_build(tree, cand.node);
+			let foreign = foreign_in_selection(tree, cand.node);
 			if !foreign.is_empty() {
 				let bytes = foreign
 					.iter()
@@ -184,9 +184,10 @@ fn preflight(tree: &ArenaTree, basket: &CleanupBasket, check: &ChangeCheck) -> V
 					severity: PlanIssueSeverity::Blocker,
 					kind: PlanIssueKind::ContainsForeignFiles { bytes },
 					message: say!(
-						"ビルド以外のファイル（{}）が中にあるため、まとめては消せません。候補の画面でビルド分だけを選んでください。",
-						"It holds {} of files that no build made, so it cannot go as a whole. Pick only the build output under Suggestions.",
-						format_bytes(bytes)
+						"生成物と確認できない項目（{}）があります。例：{}。まとめては消せません。",
+						"Unverified build items ({}), including {}. Cannot remove the folder as a whole.",
+						format_bytes(bytes),
+						tree.node_path(foreign[0])
 					),
 				});
 			}

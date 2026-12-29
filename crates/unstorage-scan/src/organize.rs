@@ -40,6 +40,21 @@ pub fn plain_folder(path: &Path) -> Result<(), String> {
 }
 
 impl FileMark {
+	/// Stable fields in the local organizer journal. Always check against live metadata before moving.
+	#[must_use]
+	pub const fn record(&self) -> (u64, u32, u64, Option<u64>) {
+		(self.number, self.stamp, self.len, self.device)
+	}
+	#[must_use]
+	pub const fn from_record((number, stamp, len, device): (u64, u32, u64, Option<u64>)) -> Self {
+		Self {
+			number,
+			stamp,
+			len,
+			device,
+		}
+	}
+
 	fn read(path: &Path, single: bool) -> Result<Self, String> {
 		refuse_protected_path(path)?;
 		plain_folder(path.parent().ok_or_else(changed)?)?;

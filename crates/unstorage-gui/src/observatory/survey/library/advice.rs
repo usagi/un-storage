@@ -2,7 +2,25 @@
 use super::organize::sortable_kind;
 use super::*;
 
-pub(super) const PROJECT_MARKERS: [&str; 5] = [".git", "Cargo.toml", "package.json", "pyproject.toml", "CMakeLists.txt"];
+pub(super) const PROJECT_MARKERS: [&str; 17] = [
+	".git",
+	"Cargo.toml",
+	"package.json",
+	"pyproject.toml",
+	"CMakeLists.txt",
+	"go.mod",
+	"pom.xml",
+	"settings.gradle",
+	"settings.gradle.kts",
+	"build.gradle",
+	"build.gradle.kts",
+	"project.godot",
+	"ProjectSettings",
+	"pubspec.yaml",
+	"global.json",
+	"setup.py",
+	"pyvenv.cfg",
+];
 
 #[derive(Default, Debug)]
 pub(super) struct Advice {

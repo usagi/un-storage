@@ -3,13 +3,29 @@ use super::*;
 use sha2::{Digest as _, Sha256};
 use std::io::{Read as _, Seek as _, SeekFrom};
 const BLOCK: usize = 64 * 1024;
+pub(super) fn compare_existing(d: &Data, id: Id, item: &Transfer, m: &Meter) -> Option<bool> {
+	let destination = item.to.with_file_name(item.from.file_name()?);
+	let other = d.t.resolve_subpath(destination.to_str()?)?;
+	if !same_root(&d.path(other), destination.to_str()?) {
+		return None;
+	}
+	FileMark::scanned(&d.t, other).ok()?;
+	if d.t.logical_bytes[id.0 as usize] != d.t.logical_bytes[other.0 as usize] {
+		return Some(false);
+	}
+	let mut buf = vec![0; BLOCK];
+	Some(hash_file(d, id, m, false, &mut buf).ok()? == hash_file(d, other, m, false, &mut buf).ok()?)
+}
 fn hash_file(d: &Data, n: Id, m: &Meter, sample: bool, buf: &mut [u8]) -> Result<[u8; 32], String> {
 	let path = PathBuf::from(d.path(n));
 	let mark = FileMark::scanned(&d.t, n)?;
-	let mut file = File::open(&path).map_err(|e| e.to_string())?;
+	digest_path(&path, &mark, d.t.logical_bytes[n.0 as usize], m, sample, buf)
+}
+fn digest_path(path: &Path, mark: &FileMark, len: u64, m: &Meter, sample: bool, buf: &mut [u8]) -> Result<[u8; 32], String> {
+	mark.check(path)?;
+	let mut file = File::open(path).map_err(|e| e.to_string())?;
 	let mut hash = Sha256::new();
 
-	let len = d.t.logical_bytes[n.0 as usize];
 	if sample && len > 3 * BLOCK as u64 {
 		for at in [0, len / 2 - BLOCK as u64 / 2, len - BLOCK as u64] {
 			file.seek(SeekFrom::Start(at))
@@ -27,11 +43,12 @@ fn hash_file(d: &Data, n: Id, m: &Meter, sample: bool, buf: &mut [u8]) -> Result
 			hash.update(&buf[..read]);
 		}
 	}
-	mark.check(&path)?;
+	mark.check(path)?;
 	Ok(hash.finalize().into())
 }
 
-fn by_hash(d: &Data, ids: &[Id], m: &Meter, sample: bool, buf: &mut [u8], skipped: &mut usize) -> Result<Vec<Vec<Id>>, String> {
+type Matches = Vec<([u8; 32], Vec<Id>)>;
+fn by_hash(d: &Data, ids: &[Id], m: &Meter, sample: bool, buf: &mut [u8], skipped: &mut usize) -> Result<Matches, String> {
 	let mut hashes = HashMap::<[u8; 32], Vec<Id>>::new();
 	for &n in ids {
 		m.check()?;
@@ -41,10 +58,13 @@ fn by_hash(d: &Data, ids: &[Id], m: &Meter, sample: bool, buf: &mut [u8], skippe
 		}
 	}
 	m.check()?;
-	Ok(hashes.into_values().filter(|v| v.len() > 1).collect())
+	Ok(hashes.into_iter().filter(|(_, v)| v.len() > 1).collect())
 }
 
 pub(super) fn find(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
+	if let Some(path) = t.view.reference.clone() {
+		return compare_folder(d, t, &path, m);
+	}
 	let mut ids = std::mem::take(&mut t.rows);
 	let len = |id: Id| d.t.logical_bytes[id.0 as usize];
 	m.phase(4, ids.len());
@@ -59,7 +79,7 @@ pub(super) fn find(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
 		let size = len(group[0]);
 		if group.len() > 1 && size != 0 {
 			if size > 3 * BLOCK as u64 {
-				for sampled in by_hash(d, group, m, true, &mut buf, &mut t.skipped)? {
+				for (_, sampled) in by_hash(d, group, m, true, &mut buf, &mut t.skipped)? {
 					groups.extend(by_hash(d, &sampled, m, false, &mut buf, &mut t.skipped)?);
 				}
 			} else {
@@ -70,16 +90,21 @@ pub(super) fn find(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
 	}
 	drop(ids);
 	// Break equal-space ties by scan ID, independent of hash map iteration order.
-	for group in &mut groups {
+	for (_, group) in &mut groups {
 		m.check()?;
 		if let Some((at, _)) = group.iter().enumerate().min_by_key(|(_, id)| id.0) {
 			group.swap(0, at);
 		}
 	}
-	groups.sort_unstable_by_key(|v| (std::cmp::Reverse(len(v[0]).saturating_mul((v.len() - 1) as u64)), v[0].0));
-	for (index, mut group) in groups.into_iter().enumerate() {
+	groups.sort_unstable_by_key(|(_, v)| (std::cmp::Reverse(len(v[0]).saturating_mul((v.len() - 1) as u64)), v[0].0));
+	for (index, (digest, mut group)) in groups.into_iter().enumerate() {
 		m.check()?;
 		order(d, &t.view, &mut group);
+		t.checked.push(Arc::new(Group {
+			external: None,
+			digest,
+			paths: group.iter().map(|&id| (id, PathBuf::from(d.path(id)))).collect(),
+		}));
 		for n in group {
 			t.rows.push(n);
 			t.copies.insert(n, index + 1);
@@ -87,4 +112,228 @@ pub(super) fn find(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
 	}
 	t.gallery = photos::Gallery::build(d, &t.rows, &t.copies);
 	m.check()
+}
+
+fn compare_folder(d: &Data, t: &mut Table, path: &Path, m: &Meter) -> Result<(), String> {
+	plain_folder(path)?;
+	let canonical = |p: &Path| fs::canonicalize(p).map_err(|e| e.to_string());
+	let a = canonical(Path::new(&d.path(t.view.root)))?;
+	let b = canonical(path)?;
+	if a.starts_with(&b) || b.starts_with(&a) {
+		return Err(tr("重ならない2つのフォルダーを指定してください", "Use two non-overlapping folders").into());
+	}
+	let reference = data::open_any_target(path, m, FileTableUse::Never)?;
+	let mut buf = vec![0; BLOCK];
+	let mut sizes: HashSet<_> = t.rows.iter().map(|n| d.t.logical_bytes[n.0 as usize]).collect();
+	sizes.remove(&0);
+	let mut external = HashMap::new();
+	let mut shared = HashSet::new();
+	for (i, &size) in reference.logical_bytes.iter().enumerate() {
+		m.check()?;
+		if !sizes.contains(&size) || reference.flags[i].contains(Flags::IS_DIR) {
+			continue;
+		}
+		let n = Id(u32::try_from(i).unwrap());
+		let Ok(mark) = FileMark::scanned(&reference, n) else {
+			t.skipped += 1;
+			continue;
+		};
+		let file = PathBuf::from(reference.node_path(n));
+		if let Ok(hash) = digest_path(&file, &mark, size, m, false, &mut buf) {
+			shared.insert(size);
+			external.entry(hash).or_insert((file, mark, size));
+		} else {
+			t.skipped += 1;
+		}
+	}
+	let mut groups = HashMap::<_, Vec<Id>>::new();
+	for n in std::mem::take(&mut t.rows) {
+		m.check()?;
+		if shared.contains(&d.t.logical_bytes[n.0 as usize]) {
+			match hash_file(d, n, m, false, &mut buf) {
+				Ok(hash) if external.contains_key(&hash) => groups.entry(hash).or_default().push(n),
+				Err(_) => t.skipped += 1,
+				_ => {}
+			}
+		}
+	}
+	let mut groups: Vec<_> = groups.into_iter().collect();
+	groups.sort_unstable_by_key(|(_, v)| (std::cmp::Reverse(d.t.logical_bytes[v[0].0 as usize]), v[0].0));
+	for (hash, ids) in groups {
+		t.checked.push(Arc::new(Group {
+			external: external.remove(&hash),
+			digest: hash,
+			paths: ids.iter().map(|&n| (n, PathBuf::from(d.path(n)))).collect(),
+		}));
+		for n in ids {
+			t.rows.push(n);
+			t.copies.insert(n, t.checked.len());
+		}
+	}
+	m.check()
+}
+pub(super) struct Group {
+	pub(super) external: Option<(PathBuf, FileMark, u64)>,
+	digest: [u8; 32],
+	paths: Vec<(Id, PathBuf)>,
+}
+
+fn warning() -> String {
+	tr(
+		"同じ内容のファイルを少なくとも1つ残してください。変更された場合は再照合してください。",
+		"Keep at least one matching copy. Compare again if files changed.",
+	)
+	.into()
+}
+
+#[derive(Clone, Default)]
+pub(in crate::observatory::survey) struct Checks(Vec<Arc<Group>>);
+
+impl Checks {
+	pub(in crate::observatory::survey) fn verify(&self, d: &Data, basket: &CleanupBasket, m: &Meter) -> Result<(), String> {
+		if self.0.is_empty() {
+			return Ok(());
+		}
+		let paths: HashSet<_> = basket.items().iter().map(|it| PathBuf::from(d.path(it.node))).collect();
+		let covered = |path: &Path| path.ancestors().any(|p| paths.contains(p));
+		let mut buf = vec![0; BLOCK];
+		for group in &self.0 {
+			m.check()?;
+			if !group.paths.iter().any(|(_, p)| covered(p)) {
+				continue;
+			}
+			let mut kept = false;
+			if let Some((file, mark, size)) = &group.external {
+				if covered(file) || digest_path(file, mark, *size, m, false, &mut buf) != Ok(group.digest) {
+					return Err(warning());
+				}
+				kept = true;
+			}
+			for &(original, ref path) in &group.paths {
+				let selected = covered(path);
+				if kept && !selected {
+					continue;
+				}
+				let id = if (original.0 as usize) < d.t.len() && Path::new(&d.path(original)) == path {
+					Some(original)
+				} else {
+					d.t.resolve_subpath(&path.to_string_lossy())
+				};
+				let matches = id.is_some_and(|n| Path::new(&d.path(n)) == path && hash_file(d, n, m, false, &mut buf) == Ok(group.digest));
+				if selected && !matches {
+					return Err(warning());
+				}
+				kept |= !selected && matches;
+			}
+			if !kept {
+				return Err(warning());
+			}
+		}
+		Ok(())
+	}
+}
+
+impl State {
+	pub(in crate::observatory::survey) fn keep_copies(&self, ids: &mut HashSet<Id>) -> bool {
+		let table = &self.files.current;
+		if table.view.reference.is_some() {
+			return false;
+		}
+		let mut left = HashSet::new();
+		let mut first = HashMap::new();
+		for (&id, &group) in &table.copies {
+			if self.is_node_staged(id) {
+				continue;
+			}
+			if ids.contains(&id) {
+				first
+					.entry(group)
+					.and_modify(|n: &mut Id| {
+						if id.0 < n.0 {
+							*n = id;
+						}
+					})
+					.or_insert(id);
+			} else {
+				left.insert(group);
+			}
+		}
+		let before = ids.len();
+		for (group, id) in first {
+			if !left.contains(&group) {
+				ids.remove(&id);
+			}
+		}
+		before != ids.len()
+	}
+	pub(in crate::observatory::survey) fn check_copy(&self, id: Id) -> Result<(), String> {
+		if self.files.current.copies.contains_key(&id) && self.keep_copies(&mut HashSet::from([id])) {
+			return Err(warning());
+		}
+		Ok(())
+	}
+	pub(in crate::observatory::survey) fn remember_copies(&mut self) {
+		let table = &self.files.current;
+		if table.checked.is_empty() {
+			return;
+		}
+		let mut known: HashSet<_> = self.files.checks.0.iter().map(Arc::as_ptr).collect();
+		for (&id, &group) in &table.copies {
+			if self.is_node_staged(id) {
+				let g = &table.checked[group - 1];
+				if known.insert(Arc::as_ptr(g)) {
+					self.files.checks.0.push(g.clone());
+				}
+			}
+		}
+	}
+	pub(in crate::observatory::survey) fn submit_reference(&mut self, path: PathBuf, bus: &EventLoopProxy<Answer>) {
+		self.visit(
+			bus,
+			View {
+				root: self.files.root(),
+				mode: Mode::Duplicates,
+				reference: Some(path),
+				..View::default()
+			},
+			0,
+		);
+	}
+	pub(super) fn select_copies(&mut self, d: &Data, policy: u8) {
+		let preferred = self.selected.map(|n| parent(d, n));
+		let rank = |n: Id| {
+			let stamp = d.t.mtime_unix_secs[n.0 as usize];
+			let name = d.name(n);
+			let copy = name.contains(" (") || name.to_lowercase().contains("copy") || name.contains("コピー");
+			(
+				policy == 3 && preferred != Some(parent(d, n)),
+				policy == 2 && copy,
+				if policy == 1 { stamp } else { stamp.saturating_neg() },
+				n.0,
+			)
+		};
+		let mut keep = HashMap::new();
+		self.selection.many.clear();
+		for (&n, &group) in &self.files.current.copies {
+			if self.is_node_staged(n) {
+				continue;
+			}
+			keep.entry(group)
+				.and_modify(|old| {
+					if rank(n) < rank(*old) {
+						*old = n;
+					}
+				})
+				.or_insert(n);
+			self.selection.many.insert(n);
+		}
+		for n in keep.values().filter(|_| self.files.current.view.reference.is_none()) {
+			self.selection.many.remove(n);
+		}
+		self.selected = self.rows.iter().copied().find(|n| self.selection.many.contains(n));
+		if self.selection.many.len() == 1 {
+			self.selection.many.clear();
+		}
+		self.files.panel = None;
+	}
 }

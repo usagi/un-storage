@@ -53,8 +53,18 @@ fn pass_on(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
 	}
 }
 
+fn application_path(launcher: &Path) -> io::Result<std::path::PathBuf> {
+	if !launcher.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("com")) {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			"Install the launcher as unstorage.com next to unstorage.exe",
+		));
+	}
+	Ok(launcher.with_extension("exe"))
+}
+
 fn run() -> io::Result<u8> {
-	let app = env::current_exe()?.with_extension("exe");
+	let app = application_path(&env::current_exe()?)?;
 	let args: Vec<_> = env::args_os().skip(1).collect();
 	let mut command = Command::new(&app);
 	command.args(&args);
@@ -98,6 +108,17 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn launcher_never_starts_its_own_executable() {
+		for name in ["unstorage-console.exe", "unstorage.EXE", "unstorage-console"] {
+			assert!(application_path(Path::new(name)).is_err());
+		}
+		assert_eq!(
+			application_path(Path::new("bin/unstorage.COM")).unwrap(),
+			Path::new("bin/unstorage.exe")
+		);
+	}
 
 	#[test]
 	fn only_the_window_is_not_waited_for() {

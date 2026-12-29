@@ -433,9 +433,13 @@ mod tests {
 		add(private, "notes.md", NodeFlags::default());
 		let target = add(app, "target", dir);
 		let debug = add(target, "debug", dir);
-		for part in [".fingerprint", "deps", "incremental"] {
+		for (part, name) in [
+			(".fingerprint", "invoked.timestamp"),
+			("deps", "libx-1234567890abcdef.rlib"),
+			("incremental", "dep-graph.bin"),
+		] {
 			let part = add(debug, part, dir);
-			add(part, "x", NodeFlags::default());
+			add(part, name, NodeFlags::default());
 		}
 		add(debug, ".cargo-lock", NodeFlags::default());
 		let shots = add(target, "screenshots", dir);

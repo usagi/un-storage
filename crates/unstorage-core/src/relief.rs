@@ -125,9 +125,9 @@ mod tests {
 		let debug = t.add_node(target, "debug", 0, 0, built, NodeFlags::IS_DIR);
 		t.add_node(debug, ".cargo-lock", 0, 0, built, NodeFlags::default());
 		let deps = t.add_node(debug, "deps", 0, 0, built, NodeFlags::IS_DIR);
-		t.add_node(deps, "a.rlib", 9 * GIB, 9 * GIB, built, NodeFlags::default());
+		t.add_node(deps, "a-0123456789abcdef.rlib", 9 * GIB, 9 * GIB, built, NodeFlags::default());
 		let inc = t.add_node(debug, "incremental", 0, 0, built, NodeFlags::IS_DIR);
-		t.add_node(inc, "a.bin", 2 * GIB, 2 * GIB, built, NodeFlags::default());
+		t.add_node(inc, "dep-graph.bin", 2 * GIB, 2 * GIB, built, NodeFlags::default());
 		[target, debug, inc, deps]
 	}
 

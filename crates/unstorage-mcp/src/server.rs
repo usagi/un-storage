@@ -1263,7 +1263,7 @@ mod tests {
 		let deps = tree.add_node(debug, "deps", 0, 0, now - 20 * 86_400, NodeFlags::IS_DIR);
 		tree.add_node(
 			deps,
-			"libdemo.rlib",
+			"libdemo-0123456789abcdef.rlib",
 			90_000_000,
 			90_001_408,
 			now - 20 * 86_400,
