@@ -109,6 +109,11 @@ fn organize_compare_refresh_and_undo() {
 	assert_eq!(plan.rows.len(), 1);
 	let item = &plan.moves[&plan.rows[0]];
 	assert!(!item.to.exists());
+	let marker = folder.join("Cargo.toml");
+	fs::write(&marker, b"[package]").unwrap();
+	assert!(transfer(item).is_err());
+	assert!(item.from.exists() && !item.to.exists());
+	fs::remove_file(marker).unwrap();
 	let reverse = transfer(item).unwrap();
 	let history = organize::updated_history(std::slice::from_ref(&reverse), vec![reverse.clone()], false);
 	assert_eq!(history.len(), 1);

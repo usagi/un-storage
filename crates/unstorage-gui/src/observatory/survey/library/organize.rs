@@ -124,14 +124,32 @@ pub(super) fn undo_rows(d: &Data, t: &mut Table, history: &[Transfer], m: &Meter
 	t.skipped = history.len() - t.rows.len();
 	Ok(())
 }
+pub(super) fn check_project(dir: &Path) -> Result<(), String> {
+	for name in advice::PROJECT_MARKERS {
+		if !dir
+			.join(name)
+			.symlink_metadata()
+			.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+		{
+			return Err(tr("プロジェクト直下は仕分け対象外です", "Project roots are excluded from organizing").into());
+		}
+	}
+	Ok(())
+}
+
 pub(super) fn transfer(item: &Transfer) -> Result<Transfer, String> {
 	let dir = item.to.parent().ok_or_else(|| "Missing parent".to_owned())?;
 	item.mark.check(&item.from)?;
-	plain_folder(dir.parent().ok_or_else(|| "Missing parent".to_owned())?)?;
-	match fs::create_dir(dir) {
-		Ok(()) => {}
-		Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-		Err(e) => return Err(e.to_string()),
+	let source = item.from.parent().ok_or_else(|| "Missing parent".to_owned())?;
+	if dir.parent() == Some(source) {
+		check_project(source)?;
+		match fs::create_dir(dir) {
+			Ok(()) => {}
+			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+			Err(e) => return Err(e.to_string()),
+		}
+	} else if source.parent() != Some(dir) {
+		return Err("Invalid move scope".into());
 	}
 	item.mark.move_to(&item.from, &item.to)?;
 	Ok(Transfer {

@@ -275,9 +275,7 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 	if matches!(mode, Mode::Arrange | Mode::Period(_)) {
 		let dir = PathBuf::from(d.path(root));
 		plain_folder(&dir)?;
-		if advice::PROJECT_MARKERS.iter().any(|name| dir.join(name).exists()) {
-			return Err(tr("プロジェクト直下は仕分け対象外です", "Project roots are excluded from organizing").into());
-		}
+		organize::check_project(&dir)?;
 		check_folder(d, root)?;
 	}
 	let filters = filters::Filters::parse(&t.view.query)?;

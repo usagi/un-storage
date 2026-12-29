@@ -2,6 +2,11 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.2.1] - 2026-12-29
+
+- Recheck project markers before moving each file, including when a project appeared after the preview. Undo no longer tries to create the original folder or requires a parent above a drive root.
+- Clarify when duplicate checks and photo previews read file contents in both manuals.
+
 ## [1.2.0] - 2026-12-29
 
 - Open everyday folders directly and review suggestions for sorting loose files by type or by a short date range. Preview each move, skip individual files and undo the batch during the same session.
