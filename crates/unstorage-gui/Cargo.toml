@@ -12,6 +12,10 @@ publish = false
 workspace = true
 
 [dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg","png","webp"], optional = true }
+dirs = { version = "6", optional = true }
+regex = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
 arboard = { version = "3.7", optional = true, default-features = false }
 chrono = { version = "0.4.46", optional = true, default-features = false, features = ["clock"] }
 serde_json = { workspace = true, optional = true }
@@ -27,6 +31,10 @@ winit = { version = "0.30.13", optional = true, default-features = false, featur
 
 [features]
 observatory = [
+	"dep:image",
+	"dep:dirs",
+	"dep:regex",
+	"dep:sha2",
 	"dep:arboard",
 	"dep:chrono",
 	"dep:serde_json",

@@ -190,17 +190,19 @@ impl State {
 		}
 
 		let mut qy = body_y + 26.;
-		for (q_idx, q) in inv.quick_folders.iter().take(4).enumerate() {
+		for (q_idx, q) in inv.quick_folders.iter().take(8).enumerate() {
 			draw_button(
 				self,
 				c,
-				area(right_x, qy, right_w, 36.),
+				area(right_x + (q_idx % 2) as f32 * (right_w + 6.) / 2., qy, (right_w - 6.) / 2., 36.),
 				Action::LaunchQuick(q_idx),
 				&q.label,
 				false,
 				p,
 			);
-			qy += 43.;
+			if q_idx % 2 == 1 || q_idx + 1 == inv.quick_folders.len() {
+				qy += 43.;
+			}
 		}
 		draw_button(
 			self,
@@ -1459,6 +1461,17 @@ impl State {
 		}
 		if caps.can_stage_archive {
 			items.push((Action::StageArchive(cm.node), i18n::msg(Msg::CtxMoveDrive), false));
+		}
+		if d.dir(cm.node) {
+			items.push((
+				Action::Files(library::Cmd::Open(cm.node, library::Mode::Folder)),
+				if i18n::is_ja() {
+					"ここでファイル整理"
+				} else {
+					"Organize here"
+				},
+				false,
+			));
 		}
 		if d.dir(cm.node) && d.t.first_child[cm.node.0 as usize].is_some() {
 			items.push((Action::Breakdown(cm.node, false), i18n::msg(Msg::Types), false));

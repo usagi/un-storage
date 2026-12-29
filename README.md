@@ -20,6 +20,10 @@ cargo run --release -p unstorage-cli
 
 ## What It Does
 
+### Tidy your Desktop or Downloads
+
+Looking for yesterday’s document? Open **Organize** and choose **Recently modified** or **Documents**. The list suggests what to try when file types are mixed or several files share a size. Compare identical photos side by side and check where each copy lives, even when the names differ. Choose **By date** to keep trip photos and hotel receipts together in a dated folder. Preview where loose files will go, choose what to move and undo moves from the same folder until you close the app.
+
 ### Shows the whole drive on one disc
 
 Gold is free space. Two rings show what fills the rest, and the green rim marks what can be tidied up. Click to select, double-click to look inside.

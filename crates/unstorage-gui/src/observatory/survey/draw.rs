@@ -793,7 +793,18 @@ impl State {
 				let step1_w: f32 = if w >= 1180. { 142. } else { 126. };
 				let step2_w: f32 = if w >= 1180. { 126. } else { 112. };
 				let step3_w: f32 = if w >= 1180. { 216. } else { 174. };
-				let track_x = 144.;
+				let width = if w >= 1180. { 116. } else { 96. };
+				let root = Id(0);
+				draw_step_button(
+					self,
+					c,
+					area(144., 9., width, 32.),
+					Action::Files(library::Cmd::Open(root, library::Mode::Folder)),
+					if i18n::is_ja() { "ファイル整理" } else { "Organize" },
+					self.browsing(),
+					p,
+				);
+				let track_x = 150. + width;
 				let track_w = (step1_w + step2_w + step3_w + 34.).min((rx - track_x - 10.).max(320.));
 				let s1_w = step1_w.min(track_w * 0.31);
 				let s2_w = step2_w.min(track_w * 0.27);
@@ -802,7 +813,7 @@ impl State {
 
 				let no_modal = self.modal == ModalKind::None;
 				// The list is a detail view of the disc, so both light up the first step.
-				let looking = matches!(self.active_tab, WorkspaceTab::Disk | WorkspaceTab::Explorer);
+				let looking = !self.browsing() && matches!(self.active_tab, WorkspaceTab::Disk | WorkspaceTab::Explorer);
 				draw_step_button(
 					self,
 					c,
@@ -892,13 +903,25 @@ impl State {
 			self.notice.as_str()
 		} else if matches!(self.active_tab, WorkspaceTab::Custody) {
 			""
+		} else if self.browsing() {
+			if self.files.preview() {
+				if i18n::is_ja() {
+					"行をクリックして対象を切替　·　Esc で一覧へ"
+				} else {
+					"Click rows to include or skip · Esc returns to the folder"
+				}
+			} else if i18n::is_ja() {
+				"Shift＋見出しで複数列を並べ替え　·　Ctrl+F で検索　·　F5 で再走査"
+			} else {
+				"Shift-click headers to sort by multiple columns · Ctrl+F to find · F5 to rescan"
+			}
 		} else if self.active_tab == WorkspaceTab::Disk {
 			i18n::msg(Msg::FooterHintDisc)
 		} else if self.active_tab == WorkspaceTab::Explorer {
 			i18n::msg(match self.listing {
 				Listing::Folders | Listing::Files | Listing::FilesIn(_) | Listing::Remaining => Msg::FooterHintList,
 				Listing::Groups => Msg::GroupFooter,
-				Listing::Search => Msg::FooterHintSearch,
+				Listing::Library | Listing::Search => Msg::FooterHintSearch,
 				Listing::Gone => Msg::FooterHintMissing,
 			})
 		} else {

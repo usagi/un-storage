@@ -1,10 +1,14 @@
 //! Optional search terms. Sizes refer to allocated bytes, dates to local calendar days.
 use super::super::i18n::{self, Msg};
 use chrono::{Local, NaiveDate, TimeZone};
+use regex::{Regex, RegexBuilder};
 
 #[derive(Default)]
 pub(super) struct Filters {
 	pub name: String,
+	pattern: Option<Regex>,
+	paths: Vec<(Regex, bool)>,
+	exclude: Vec<Regex>,
 	extensions: Vec<String>,
 	min: Option<u64>,
 	max: Option<u64>,
@@ -38,12 +42,41 @@ impl Filters {
 	pub fn parse(q: &str) -> Result<Self, String> {
 		let mut f = Self::default();
 		let mut words = Vec::new();
+		let glob = |value: &str, full: bool| {
+			let value = value.replace('\\', "/");
+			let pat = regex::escape(&value).replace(r"\*", ".*").replace(r"\?", ".");
+			let pat = if full { format!("^{pat}$") } else { pat };
+			RegexBuilder::new(&pat).case_insensitive(true).size_limit(1 << 20).build()
+		};
 		let mut filtered = false;
 		for term in q.split_whitespace() {
 			let lower = term.to_lowercase();
 			let (key, value) = lower.split_once(':').unwrap_or(("", ""));
 			let error = || i18n::fmt(Msg::FilterError, &[("term", term)]);
 			match key {
+				"re" => {
+					if value.is_empty() || f.pattern.is_some() {
+						return Err(error());
+					}
+					f.pattern = Some(
+						RegexBuilder::new(&term[3..])
+							.case_insensitive(true)
+							.size_limit(1 << 20)
+							.build()
+							.map_err(|_| error())?,
+					);
+				}
+				"path" | "not" => {
+					if value.is_empty() {
+						return Err(error());
+					}
+					let pattern = glob(value, false).map_err(|_| error())?;
+					if key == "path" || value.contains(['/', '\\']) {
+						f.paths.push((pattern, key == "not"));
+					} else {
+						f.exclude.push(pattern);
+					}
+				}
 				"ext" => {
 					for ext in value.split(',') {
 						let ext = ext.trim_start_matches('.');
@@ -72,20 +105,35 @@ impl Filters {
 		} else {
 			q.to_lowercase()
 		};
+		if f.name.contains(['/', '\\']) {
+			f.paths.push((glob(&f.name, false).map_err(|e| e.to_string())?, false));
+			f.name.clear();
+		} else if f.name.contains(['*', '?']) {
+			let pat = glob(&f.name, true).map_err(|e| e.to_string())?;
+			if f.pattern.is_some() {
+				return Err(i18n::fmt(Msg::FilterError, &[("term", q)]));
+			}
+			f.pattern = Some(pat);
+		}
 		Ok(f)
+	}
+	pub fn matches_path(&self, path: impl FnOnce() -> String) -> bool {
+		if self.paths.is_empty() {
+			return true;
+		}
+		let path = path().replace('\\', "/");
+		self.paths.iter().all(|(p, exclude)| p.is_match(&path) != *exclude)
 	}
 
 	pub fn matches_name(&self, lower: &str) -> bool {
 		if !self.extensions.is_empty() && !self.extensions.iter().any(|ext| lower.ends_with(ext)) {
 			return false;
 		}
-		if let Some(suffix) = self.name.strip_prefix('*') {
-			lower.ends_with(suffix)
-		} else if let Some(prefix) = self.name.strip_suffix('*') {
-			lower.starts_with(prefix)
-		} else {
-			lower.contains(&self.name)
-		}
+		!self.exclude.iter().any(|p| p.is_match(lower))
+			&& self.pattern.as_ref().map_or_else(
+				|| lower.contains(&self.name),
+				|p| p.is_match(lower) && (self.name.contains(['*', '?']) || lower.contains(&self.name)),
+			)
 	}
 
 	pub fn matches(&self, dir: bool, size: u64, modified: i64) -> bool {

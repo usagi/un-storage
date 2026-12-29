@@ -24,6 +24,7 @@ mod disc;
 mod draw;
 mod filters;
 mod growth;
+mod library;
 mod list;
 mod overlays;
 mod recovery;
@@ -136,6 +137,7 @@ pub(super) struct ExecutionReportData {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
+	Files(library::Cmd),
 	Back,
 	Open(Id),
 	Scan,
@@ -238,6 +240,9 @@ enum Action {
 }
 
 enum Output {
+	Photos(library::Photos),
+	Files(Box<library::ResultView>),
+	QuickFiles(Arc<Data>, Box<library::Table>),
 	ActivateWindow,
 	Tree(Arc<Data>),
 	/// A scan that ran beside the open view. Arrives outside any job.
@@ -335,6 +340,7 @@ pub(super) struct State {
 	data: Option<Arc<Data>>,
 	/// The open tree compared with an earlier record, for the list alone.
 	since: Option<Arc<Data>>,
+	files: library::Files,
 	listing: Listing,
 	split: bool,
 	selection: list::Selection,
@@ -448,6 +454,7 @@ impl Default for State {
 
 			data: None,
 			since: None,
+			files: library::Files::default(),
 			listing: Listing::default(),
 			split: true,
 			selection: list::Selection::default(),
@@ -1368,6 +1375,10 @@ impl State {
 	}
 
 	fn finish(&mut self, out: Answer) {
+		if let Ok(Output::Photos(photos)) = out {
+			self.files.accept_photos(photos);
+			return;
+		}
 		if matches!(out, Ok(Output::ActivateWindow)) {
 			return;
 		}
@@ -1410,8 +1421,18 @@ impl State {
 		self.press = None;
 		self.drag = None;
 		self.hover = None;
+
 		match out {
-			Ok(Output::ActivateWindow | Output::CustodyDue(_) | Output::Refreshed(..) | Output::Cause(..) | Output::OldBuilds(..)) => {}
+			Ok(Output::Files(result)) => self.accept_files(*result),
+			Ok(Output::QuickFiles(data, table)) => self.open_tree_with_files(data, secs, Some(*table)),
+			Ok(
+				Output::Photos(_)
+				| Output::ActivateWindow
+				| Output::CustodyDue(_)
+				| Output::Refreshed(..)
+				| Output::Cause(..)
+				| Output::OldBuilds(..),
+			) => {}
 			Ok(Output::HeldRestored(original)) => {
 				self.refresh_custody();
 				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
@@ -1804,6 +1825,10 @@ impl State {
 	}
 
 	fn open_tree(&mut self, data: Arc<Data>, secs: f32) {
+		self.open_tree_with_files(data, secs, None);
+	}
+	fn open_tree_with_files(&mut self, data: Arc<Data>, secs: f32, files: Option<library::Table>) {
+		self.files.reset();
 		if !self.data.as_ref().is_some_and(|old| same_root(&old.t.root_path, &data.t.root_path)) {
 			self.free_goal = None;
 		}
@@ -1881,7 +1906,11 @@ impl State {
 		{
 			self.notice = e;
 		}
-		self.show_listing(Listing::Folders);
+		if let Some(table) = files {
+			self.accept_quick_files(table);
+		} else {
+			self.show_listing(Listing::Folders);
+		}
 	}
 
 	fn scroll(&mut self, by: isize) {
@@ -2082,6 +2111,14 @@ impl State {
 			return;
 		}
 		if action == Action::Find {
+			if self.browsing() {
+				if let Err(e) = filters::Filters::parse(&v) {
+					self.notice = e;
+					return;
+				}
+				self.file_search(bus, self.find_scope.root, v);
+				return;
+			}
 			if v.is_empty() {
 				self.editing = None;
 				self.input.blur();
@@ -2575,6 +2612,16 @@ impl State {
 			self.context_menu = None;
 		}
 		match a {
+			Action::Files(cmd) => self.file_action(cmd, bus),
+			Back if self.browsing() => self.file_action(library::Cmd::Prev, bus),
+			Up if self.browsing() => self.file_action(library::Cmd::Up, bus),
+			Open(n) if self.browsing() => {
+				if self.data.as_ref().is_some_and(|d| d.dir(n)) {
+					self.file_action(library::Cmd::Open(n, library::Mode::Folder), bus);
+				} else {
+					self.act(Action::RevealNodeOs(n), bus);
+				}
+			}
 			CloseContextMenu => {
 				self.context_menu = None;
 			}
@@ -2598,6 +2645,9 @@ impl State {
 				self.active_tab = WorkspaceTab::Suggestions;
 			}
 			ShowDisk => {
+				if self.browsing() {
+					self.show_listing(Listing::Folders);
+				}
 				self.modal = ModalKind::None;
 				self.active_tab = WorkspaceTab::Disk;
 			}
@@ -2768,8 +2818,19 @@ impl State {
 			LaunchQuick(idx) => {
 				let inv = self.ensure_launcher().clone();
 				if let Some(q) = inv.quick_folders.get(idx) {
+					if self.refresh.is_some() || !self.basket.items().is_empty() {
+						self.notice = if i18n::is_ja() {
+							"走査を完了し、バスケットを空にしてください"
+						} else {
+							"Finish scanning and empty the Basket first"
+						}
+						.into();
+						return;
+					}
 					let p = q.path.clone();
-					self.launch_path(p, bus);
+					self.fresh = None;
+					self.last_scan = Some(p.clone());
+					self.scan_quick_files(p, bus);
 				}
 			}
 			Scan | Load | Save | Compare | Find | EditArchiveDest => {
@@ -2783,6 +2844,7 @@ impl State {
 					self.find_scope = self.current_scope();
 				}
 				let initial = match a {
+					Find if self.browsing() => self.files.query(),
 					Find if self.active_tab == WorkspaceTab::Explorer => self.query.clone(),
 					Scan => self.last_scan.as_ref().map_or_else(String::new, |p| p.display().to_string()),
 					EditArchiveDest => self.archive_dest.as_ref().map_or_else(String::new, |p| p.display().to_string()),

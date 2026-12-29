@@ -779,6 +779,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 					(Listing::FilesIn(target), true),
 					(Listing::Remaining, true),
 					(Listing::Search, true),
+					(Listing::Library, true),
 					(Listing::Gone, true),
 				] {
 					s.expanded = if with_growth {
@@ -1367,7 +1368,7 @@ fn put(t: &mut ArenaTree, path: &str, bytes: u64, at: i64) -> Id {
 	node
 }
 
-fn opened(root: &str, build: impl FnOnce(&mut ArenaTree)) -> (Arc<Data>, State) {
+pub(super) fn opened(root: &str, build: impl FnOnce(&mut ArenaTree)) -> (Arc<Data>, State) {
 	let mut t = ArenaTree::with_capacity(32);
 	t.root_path = root.into();
 	t.scanned_at_unix_secs = SCANNED;
@@ -1787,6 +1788,7 @@ fn large_file_listing_measurements() {
 		t.rollup_subtree_sizes();
 		let m = Meter::default();
 		let d = Data::new(Arc::new(t), None, &m).unwrap();
+		library::measure(&d, count);
 		let start = Instant::now();
 		let mut old: Vec<_> = (1..d.t.len())
 			.filter_map(|i| u32::try_from(i).ok().map(Id))

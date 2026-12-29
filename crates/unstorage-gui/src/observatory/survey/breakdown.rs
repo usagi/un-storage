@@ -35,13 +35,13 @@ pub(super) fn is_file(d: &Data, n: Id) -> bool {
 		&& !State::is_vhdx_slack_node(d, n)
 }
 
-fn extension(name: &str) -> &str {
+pub(super) fn extension(name: &str) -> &str {
 	name.rsplit_once('.')
 		.filter(|(stem, _)| !stem.is_empty())
 		.map_or("", |(_, ext)| ext)
 }
 
-fn kind(ext: &str) -> Msg {
+pub(super) fn kind(ext: &str) -> Msg {
 	match ext {
 		"" => Msg::NoExt,
 		"mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "wmv" | "ts" | "mpg" | "mpeg" => Msg::FilterVideo,
@@ -244,6 +244,7 @@ impl State {
 	pub(super) fn current_scope(&self) -> Scope {
 		if self.active_tab == WorkspaceTab::Explorer {
 			match self.listing {
+				Listing::Library => return Scope::folder(self.files.root()),
 				Listing::Search => return self.search_scope.clone(),
 				Listing::FilesIn(n) => return Scope::folder(n),
 				Listing::Groups => return Scope::folder(self.summary.root),

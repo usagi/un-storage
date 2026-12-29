@@ -2,6 +2,12 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.2.0] - 2026-12-29
+
+- Open everyday folders directly and review suggestions for sorting loose files by type or by a short date range. Preview each move, skip individual files and undo the batch during the same session.
+- Find identical files in a chosen folder and its subfolders. Compare JPEG, PNG and WebP thumbnails side by side and choose which copies to put in the Basket.
+- Browse the full file list beyond the first 1,000 results. Use path, exclusion, wildcard and regular expression filters, range selection, favorites and navigation history.
+
 ## [1.1.1] - 2026-12-29
 
 - Changing the move destination updates every pending move in the Basket and recalculates the execution plan. Setting a destination for the first time now adds the item you selected.

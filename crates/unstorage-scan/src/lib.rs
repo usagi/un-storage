@@ -36,6 +36,7 @@ mod fast;
 #[cfg(any(windows, test))]
 mod mft;
 mod old_builds;
+pub mod organize;
 mod scanned;
 pub mod steam;
 pub mod vhdx;

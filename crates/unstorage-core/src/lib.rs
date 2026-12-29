@@ -821,8 +821,9 @@ impl ArenaTree {
 		let norm_root = self.root_path.trim().replace('\\', "/");
 		let trimmed_root = norm_root.trim_end_matches('/');
 
-		let rel = if !trimmed_root.is_empty() && norm_input.len() >= trimmed_root.len() {
-			let prefix = &norm_input[..trimmed_root.len()];
+		let rel = if !trimmed_root.is_empty()
+			&& let Some(prefix) = norm_input.get(..trimmed_root.len())
+		{
 			let matches_root = if case_insensitive {
 				prefix.eq_ignore_ascii_case(trimmed_root)
 			} else {
@@ -1221,6 +1222,15 @@ impl Iterator for ChildIter<'_> {
 mod tests {
 	use super::*;
 
+	#[test]
+	fn relative_unicode_path_need_not_align_with_root_byte_length() {
+		let mut tree = ArenaTree::with_capacity(2);
+		tree.root_path = "/work".into();
+		let root = tree.add_node(NodeId::NONE, "work", 0, 0, 100, NodeFlags::IS_DIR);
+		let photo = tree.add_node(root, "写真.jpg", 256, 4096, 100, NodeFlags::default());
+		assert_eq!(tree.resolve_subpath("写真.jpg"), Some(photo));
+		assert_eq!(tree.resolve_subpath("/work/写真.jpg"), Some(photo));
+	}
 	#[test]
 	fn arena_interning_rollup_and_protected_basket_guard() {
 		let mut tree = ArenaTree::with_capacity(12);

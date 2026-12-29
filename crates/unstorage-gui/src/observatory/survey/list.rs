@@ -33,6 +33,7 @@ pub(super) enum Listing {
 	Groups,
 	Remaining,
 	/// What a search found.
+	Library,
 	Search,
 	/// What only the earlier record holds.
 	Gone,
@@ -124,7 +125,7 @@ impl State {
 			Listing::FilesIn(root) => self.rows = d.largest_files(root, MOST_FILES, self.sort, self.desc),
 			Listing::Groups => self.rows.clear(),
 			Listing::Remaining => self.rows = self.remaining_rows(&d),
-			Listing::Search | Listing::Gone => {}
+			Listing::Library | Listing::Search | Listing::Gone => {}
 		}
 		let bytes = |n: Id| d.t.allocated_bytes[n.0 as usize];
 		self.widest = self.rows.iter().map(|&n| bytes(n)).max().unwrap_or(0).max(1);
@@ -241,7 +242,7 @@ impl State {
 	}
 
 	/// Moves the table as little as possible to show the selected row.
-	fn reveal_selected(&mut self) {
+	pub(super) fn reveal_selected(&mut self) {
 		if let Some(at) = self.selected.and_then(|n| self.rows.iter().position(|&r| r == n)) {
 			if at < self.offset {
 				self.offset = at;
@@ -273,6 +274,10 @@ impl State {
 		};
 		let grown = self.growth_data();
 		let d = grown.clone().unwrap_or(d);
+		if self.browsing() {
+			self.draw_files(c, w, footer, &d, p);
+			return;
+		}
 		let key = Arc::as_ptr(&d.t) as usize;
 		if self.tidy_nodes.0 != key {
 			self.tidy_nodes = (key, disc::tidy_nodes(&d));
@@ -408,7 +413,7 @@ impl State {
 			match self.listing {
 				Listing::Files => i18n::fmt(Msg::ListFilesFmt, &[("n", &disc::grouped(self.rows.len()))]),
 				Listing::Gone => i18n::msg(Msg::VanishedExplain1).to_owned(),
-				Listing::Folders | Listing::Search | Listing::FilesIn(_) | Listing::Groups | Listing::Remaining => {
+				Listing::Library | Listing::Folders | Listing::Search | Listing::FilesIn(_) | Listing::Groups | Listing::Remaining => {
 					let root = friendly_display_path(&d.t.root_path);
 					let (total, free) = self.effective_volume_info(d);
 					let used = size(d.t.allocated_bytes[0]);
@@ -687,7 +692,7 @@ impl State {
 		}
 	}
 
-	fn draw_list_card(&mut self, c: &mut Canvas<'_>, card: Bounds, d: &Data, p: Palette) {
+	pub(super) fn draw_list_card(&mut self, c: &mut Canvas<'_>, card: Bounds, d: &Data, p: Palette) {
 		let x = card.x + 18.;
 		if !self.selection.many.is_empty() {
 			let count = i18n::fmt(Msg::BatchCount, &[("n", &self.selection.many.len().to_string())]);
@@ -767,6 +772,9 @@ impl State {
 
 impl State {
 	pub(super) fn select_row(&mut self, n: Id, ctrl: bool, shift: bool) {
+		if self.browsing() {
+			self.files.focus_photo(n);
+		}
 		let mut focus = Some(n);
 		let selection = &mut self.selection;
 		if shift {

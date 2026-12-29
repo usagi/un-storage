@@ -1,0 +1,803 @@
+//! File views operate on node IDs. Only visible rows need formatted paths and dates.
+mod advice;
+mod duplicates;
+mod organize;
+mod periods;
+mod photos;
+mod presentation;
+use super::*;
+use organize::{check_folder, plan, undo_rows};
+use periods::Basis;
+pub(super) use photos::Photos;
+
+use std::fs;
+
+use unstorage_scan::organize::{FileMark, plain_folder};
+
+fn tr(ja: &'static str, en: &'static str) -> &'static str {
+	if i18n::is_ja() { ja } else { en }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum Mode {
+	#[default]
+	Folder,
+	All,
+	Duplicates,
+	Arrange,
+	Period(Basis),
+	Undo,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct View {
+	pub root: Id,
+	pub mode: Mode,
+	pub query: String,
+	sort: Vec<(usize, bool)>,
+	offset: usize,
+	selected: Option<Id>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Cmd {
+	Open(Id, Mode),
+	Older,
+	Dismiss,
+	Pair(isize),
+	ShiftPeriod(isize),
+	Recent,
+	Kind(usize),
+	Prev,
+	Next,
+	Up,
+	Refresh,
+	Columns,
+	Width(usize, i8),
+	Visible(usize),
+	Order(usize, bool),
+	History,
+	Recall(usize),
+	SaveQuery,
+	Forget(usize),
+	Preview,
+	Compare,
+	Apply,
+	Undo,
+	Exclude(Id),
+	Move,
+	Close,
+}
+
+#[derive(Clone, Debug)]
+struct Transfer {
+	from: PathBuf,
+	to: PathBuf,
+	mark: FileMark,
+}
+
+#[derive(Default)]
+pub(super) struct Table {
+	view: View,
+	pub rows: Vec<Id>,
+	advice: advice::Advice,
+	periods: periods::Periods,
+	gallery: photos::Gallery,
+	copies: HashMap<Id, usize>,
+	moves: HashMap<Id, Transfer>,
+	skipped: usize,
+}
+pub(super) struct Files {
+	current: Table,
+	loading: bool,
+	token: Arc<()>,
+	back: Vec<View>,
+	forward: Vec<View>,
+	widths: [f32; 7],
+	visible: [bool; 7],
+	pub panel: Option<Cmd>,
+	saved: Vec<String>,
+	history: Vec<String>,
+	undo: HashMap<PathBuf, Arc<Vec<Transfer>>>,
+	excluded: HashSet<Id>,
+
+	loaded: bool,
+}
+
+impl Default for Files {
+	fn default() -> Self {
+		Self {
+			current: Table::default(),
+			loading: false,
+			token: Arc::new(()),
+			back: vec![],
+			forward: vec![],
+			widths: [225., 108., 96., 150., 82., 200., 96.],
+			visible: [true; 7],
+			panel: None,
+			saved: vec![],
+			history: vec![],
+			undo: HashMap::new(),
+			excluded: HashSet::new(),
+			loaded: false,
+		}
+	}
+}
+impl Files {
+	pub(super) fn table_top(&self) -> f32 {
+		if self.current.advice.visible() || matches!(self.current.view.mode, Mode::Period(_)) {
+			218.
+		} else if !self.current.gallery.active() {
+			166.
+		} else {
+			300.
+		}
+	}
+
+	pub fn preview(&self) -> bool {
+		matches!(self.current.view.mode, Mode::Arrange | Mode::Period(_) | Mode::Undo)
+	}
+	pub fn root(&self) -> Id {
+		self.current.view.root
+	}
+	pub fn query(&self) -> String {
+		self.current.view.query.clone()
+	}
+	pub fn reset(&mut self) {
+		self.current = Table::default();
+		self.back.clear();
+		self.forward.clear();
+		self.panel = None;
+		self.excluded.clear();
+	}
+	fn load(&mut self) {
+		if self.loaded {
+			return;
+		}
+		self.loaded = true;
+		let Some(path) = super::super::persistence::app_config_dir().map(|p| p.join("file-view.json")) else {
+			return;
+		};
+		if let Ok(bytes) = fs::read(path)
+			&& let Ok((saved, widths, visible)) = serde_json::from_slice::<(Vec<String>, [f32; 7], [bool; 7])>(&bytes)
+		{
+			self.saved = saved.into_iter().filter(|s| s.len() <= 4096).take(12).collect();
+			self.widths = widths.map(|w| w.clamp(70., 500.));
+			self.visible = visible;
+			self.visible[0] = true;
+		}
+	}
+	fn save(&self) -> Result<(), String> {
+		let base =
+			super::super::persistence::app_config_dir().ok_or_else(|| tr("設定を保存できません", "Settings unavailable").to_string())?;
+		fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+		fs::write(
+			base.join("file-view.json"),
+			serde_json::to_vec(&(&self.saved, self.widths, self.visible)).map_err(|e| e.to_string())?,
+		)
+		.map_err(|e| e.to_string())
+	}
+}
+
+fn ext(d: &Data, n: Id) -> &str {
+	breakdown::extension(d.name(n))
+}
+const KINDS: [(&str, &str, &str); 5] = [
+	("書類", "Documents", "pdf,doc,docx,ppt,pptx,xls,xlsx,txt,md,csv,odt"),
+	("写真・画像", "Pictures", "jpg,jpeg,png,gif,bmp,webp,avif,heic,tiff,tif,psd,svg,exr"),
+	("動画", "Videos", "mp4,mkv,avi,mov,webm,m4v,wmv,ts,mpg,mpeg"),
+	("音楽", "Music", "wav,flac,mp3,m4a,aac,opus,ogg,aiff"),
+	("圧縮ファイル", "Archives", "zip,gz,bz2,rar,7z,tar,xz,zst"),
+];
+fn query_label(query: &str) -> &str {
+	query
+		.strip_prefix("ext:")
+		.and_then(|list| KINDS.iter().find(|kind| kind.2 == list))
+		.map_or(query, |&(ja, en, _)| tr(ja, en))
+}
+fn category(d: &Data, n: Id) -> Option<&'static str> {
+	match breakdown::kind(&ext(d, n).to_ascii_lowercase()) {
+		Msg::KindImage => Some("Pictures"),
+		Msg::KindDocs => Some("Documents"),
+		Msg::FilterVideo => Some("Videos"),
+		Msg::KindAudio => Some("Music"),
+		Msg::FilterTypes => Some("Archives"),
+		_ => None,
+	}
+}
+fn parent(d: &Data, n: Id) -> Id {
+	d.t.parent[n.0 as usize]
+}
+fn compare(d: &Data, a: Id, b: Id, col: usize, places: &[usize]) -> std::cmp::Ordering {
+	let (i, j) = (a.0 as usize, b.0 as usize);
+
+	match col {
+		0 => d
+			.name(a)
+			.chars()
+			.flat_map(char::to_lowercase)
+			.cmp(d.name(b).chars().flat_map(char::to_lowercase)),
+		1 => d.t.allocated_bytes[i].cmp(&d.t.allocated_bytes[j]),
+		2 => d.t.logical_bytes[i].cmp(&d.t.logical_bytes[j]),
+		3 => d.t.mtime_unix_secs[i].cmp(&d.t.mtime_unix_secs[j]),
+		4 => ext(d, a)
+			.chars()
+			.flat_map(char::to_lowercase)
+			.cmp(ext(d, b).chars().flat_map(char::to_lowercase)),
+		5 => places[parent(d, a).0 as usize].cmp(&places[parent(d, b).0 as usize]),
+		_ => d.delta(a).cmp(&d.delta(b)),
+	}
+}
+
+fn order(d: &Data, view: &View, ids: &mut [Id]) {
+	// Resolve each parent once, even when millions of files share a handful of folders.
+	let mut places = Vec::new();
+	if view.sort.iter().any(|s| s.0 == 5) {
+		places.resize(d.t.len(), 0);
+		let mut parents = Vec::new();
+		for &id in ids.iter() {
+			let folder = parent(d, id);
+			if places[folder.0 as usize] == 0 {
+				places[folder.0 as usize] = 1;
+				parents.push((d.path(folder), folder));
+			}
+		}
+		parents.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+		for (i, (_, folder)) in parents.into_iter().enumerate() {
+			places[folder.0 as usize] = i;
+		}
+	}
+	ids.sort_unstable_by(|&a, &b| {
+		if view.mode == Mode::Folder {
+			let c = d.dir(b).cmp(&d.dir(a));
+			if !c.is_eq() {
+				return c;
+			}
+		}
+		for &(col, desc) in &view.sort {
+			let cmp = compare(d, a, b, col, &places);
+			if !cmp.is_eq() {
+				return if desc { cmp.reverse() } else { cmp };
+			}
+		}
+		a.0.cmp(&b.0)
+	});
+}
+
+fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, String> {
+	let mut t = Table { view, ..Table::default() };
+	let root = t.view.root;
+	let mode = t.view.mode;
+	if mode == Mode::Undo {
+		undo_rows(d, &mut t, undo, m)?;
+		return Ok(t);
+	}
+	if matches!(mode, Mode::Arrange | Mode::Period(_)) {
+		let dir = PathBuf::from(d.path(root));
+		plain_folder(&dir)?;
+		if advice::PROJECT_MARKERS.iter().any(|name| dir.join(name).exists()) {
+			return Err(tr("プロジェクト直下は仕分け対象外です", "Project roots are excluded from organizing").into());
+		}
+		check_folder(d, root)?;
+	}
+	let filters = filters::Filters::parse(&t.view.query)?;
+	let it: Box<dyn Iterator<Item = Id> + '_> = if matches!(mode, Mode::Folder | Mode::Arrange | Mode::Period(_)) {
+		Box::new(d.t.children_of(root))
+	} else {
+		Box::new(breakdown::descendants(&d.t, root))
+	};
+	let count = d.t.descendant_count[root.0 as usize] as usize;
+	if matches!(mode, Mode::All | Mode::Duplicates) && t.view.query.is_empty() {
+		t.rows.reserve_exact(count.min(d.t.len()));
+	}
+	let matches_name = |s: &str| filters.matches_name(&s.to_lowercase());
+	let hits = if t.view.query.is_empty() {
+		m.phase(3, count);
+		vec![]
+	} else {
+		d.matching_symbols(count, m, matches_name)?
+	};
+	for (i, n) in it.enumerate() {
+		if i % 8192 == 0 {
+			m.check()?;
+			m.done.store(i + hits.len(), Relaxed);
+		}
+		let j = n.0 as usize;
+		if d.hidden[j] || State::is_vhdx_slack_node(d, n) || (mode != Mode::Folder && d.dir(n)) {
+			continue;
+		}
+		if !(t.view.query.is_empty()
+			|| (filters.matches(d.dir(n), d.t.allocated_bytes[j], d.t.mtime_unix_secs[j])
+				&& hits.get(d.t.name[j].0 as usize).copied().unwrap_or_else(|| matches_name(d.name(n)))
+				&& filters.matches_path(|| d.path(n))))
+		{
+			continue;
+		}
+		if mode == Mode::Arrange {
+			let Some(item) = plan(d, n) else {
+				t.skipped += 1;
+				continue;
+			};
+			t.moves.insert(n, item);
+		}
+		t.rows.push(n);
+	}
+	if let Mode::Period(basis) = mode {
+		periods::build_periods(d, &mut t, basis, m)?;
+		return Ok(t);
+	}
+	if mode == Mode::Duplicates {
+		duplicates::find(d, &mut t, m)?;
+		return Ok(t);
+	} else if mode == Mode::Folder {
+		t.advice = advice::Advice::inspect(d, root, &t.rows, m)?;
+	}
+	m.check()?;
+	m.phase(4, t.rows.len());
+	order(d, &t.view, &mut t.rows);
+	m.check()?;
+	Ok(t)
+}
+
+impl Default for View {
+	fn default() -> Self {
+		Self {
+			root: Id(0),
+			mode: Mode::Folder,
+			query: String::new(),
+			sort: vec![(0, false)],
+			offset: 0,
+			selected: None,
+		}
+	}
+}
+
+fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<ArenaTree, String> {
+	let mut tree = ArenaTree::with_capacity(old.len() - old.descendant_count[root.0 as usize] as usize + branch.len());
+	tree.root_path.clone_from(&old.root_path);
+	// Keep the older cutoff for unrefreshed siblings. Never publish a mixed scan as a historical record.
+	tree.scanned_at_unix_secs = old.scanned_at_unix_secs;
+	// A subtree walk can only estimate allocation on a volume previously scanned via its file table.
+	let estimate = (old.measured_sizes && !branch.measured_sizes).then(|| old.estimated_allocated_bytes());
+	let old_bytes = estimate.as_ref().unwrap_or(&old.allocated_bytes);
+	tree.measured_sizes = old.measured_sizes && branch.measured_sizes;
+	tree.volume_total_bytes = branch.volume_total_bytes;
+	tree.volume_free_bytes = branch.volume_free_bytes;
+	let mut map = vec![Id::NONE; old.len()];
+
+	for i in 0..old.len() {
+		if i % 16384 == 0 {
+			m.check()?;
+		}
+		let n = Id(u32::try_from(i).unwrap());
+		let p = old.parent[i];
+		let par = if p.is_some() { map[p.0 as usize] } else { Id::NONE };
+		if p.is_some() && (!par.is_some() || p == root) {
+			continue;
+		}
+		let at_root = n == root;
+		let id = tree.add_node(
+			par,
+			old.node_name(n),
+			if at_root { 0 } else { old.logical_bytes[i] },
+			if at_root { 0 } else { old_bytes[i] },
+			if at_root {
+				branch.mtime_unix_secs[0]
+			} else {
+				old.mtime_unix_secs[i]
+			},
+			if at_root {
+				branch.flags[0].union(old.flags[i])
+			} else {
+				old.flags[i]
+			},
+		);
+		let j = id.0 as usize;
+		tree.stamp[j] = if at_root { branch.stamp[0] } else { old.stamp[i] };
+		tree.category[j] = old.category[i];
+		tree.evidence[j] = old.evidence[i];
+		map[i] = id;
+	}
+	let base = map[root.0 as usize];
+	map.clear();
+	map.push(base);
+	for i in 1..branch.len() {
+		if i % 16384 == 0 {
+			m.check()?;
+		}
+		let n = Id(u32::try_from(i).unwrap());
+		let id = tree.add_node(
+			map[branch.parent[i].0 as usize],
+			branch.node_name(n),
+			branch.logical_bytes[i],
+			branch.allocated_bytes[i],
+			branch.mtime_unix_secs[i],
+			branch.flags[i],
+		);
+		tree.stamp[id.0 as usize] = branch.stamp[i];
+		map.push(id);
+	}
+	tree.rollup_subtree_sizes();
+	tree.refine_semantic_categories(old.scanned_at_unix_secs, unstorage_core::ColdDataPolicy::default());
+	Ok(tree)
+}
+
+fn refresh(d: &Data, root: Id, m: &Meter, exclude: bool) -> Result<(Arc<Data>, Id), String> {
+	let name = d.path(root);
+	let path = Path::new(&name);
+	plain_folder(path)?;
+	if d.t.is_virtual_guest_node(root) || d.t.flags[root.0 as usize].contains(Flags::IS_VIRTUAL_FS_MOUNT) {
+		return Err(tr("仮想ディスクは全体を再走査してください", "Rescan the entire virtual disk").into());
+	}
+	let branch = data::open_any_target(path, m, FileTableUse::WhenAllowed)?;
+	m.check()?;
+	let tree = if root == Id(0) { branch } else { merge(&d.t, root, &branch, m)? };
+	let new_root = if root == Id(0) {
+		Id(0)
+	} else {
+		tree.resolve_subpath(&name)
+			.ok_or_else(|| tr("フォルダーが変わりました", "Folder changed").to_string())?
+	};
+	let fresh = Data::new_with_options(Arc::new(tree), Some(&d.t), m, exclude)?;
+	m.check()?;
+	Ok((Arc::new(fresh), new_root))
+}
+
+pub(super) struct ResultView {
+	table: Option<Table>,
+	fresh: Option<Arc<Data>>,
+	direction: i8,
+	moves: Option<(PathBuf, Vec<Transfer>)>,
+	message: String,
+}
+impl ResultView {
+	fn new(table: Table, direction: i8) -> Self {
+		Self {
+			table: Some(table),
+			fresh: None,
+			direction,
+			moves: None,
+			message: String::new(),
+		}
+	}
+}
+
+impl State {
+	pub(super) fn scan_quick_files(&mut self, path: PathBuf, bus: &EventLoopProxy<Answer>) {
+		self.files.load();
+		let (exclude, keep) = (self.exclude_dot_dirs, self.keep_records);
+		self.start(bus, path.display().to_string(), move |m| {
+			let data = scan_target(&path, m, FileTableUse::Never, exclude, keep)?;
+			let table = build(&data, View::default(), &[], m)?;
+			Ok(Output::QuickFiles(data, Box::new(table)))
+		});
+	}
+	pub(super) fn accept_quick_files(&mut self, table: Table) {
+		self.accept_files(ResultView::new(table, 0));
+	}
+	fn view_now(&self) -> View {
+		let mut v = self.files.current.view.clone();
+		v.offset = self.offset;
+		v.selected = self.selected;
+		v
+	}
+	pub(super) fn browsing(&self) -> bool {
+		self.active_tab == WorkspaceTab::Explorer && self.listing == Listing::Library
+	}
+	pub(super) fn accept_files(&mut self, mut r: ResultView) {
+		self.phase = AppPhase::Ready;
+		let mut selection = None;
+		if let Some(fresh) = r.fresh.take() {
+			self.fresh = Some((fresh, 0.));
+			self.adopt_fresh();
+		} else if self.browsing() && r.table.is_some() {
+			let now = self.view_now();
+			match r.direction {
+				-1 => {
+					self.files.back.pop();
+					self.files.forward.push(now);
+				}
+				1 => {
+					self.files.forward.pop();
+					self.files.back.push(now);
+				}
+				2 => {
+					selection = Some(std::mem::take(&mut self.selection));
+				}
+				_ => {
+					self.files.forward.clear();
+					self.files.back.push(now);
+					if self.files.back.len() > 64 {
+						self.files.back.remove(0);
+					}
+				}
+			}
+		}
+		if let Some((scope, moves)) = r.moves {
+			if moves.is_empty() {
+				self.files.undo.remove(&scope);
+			} else {
+				self.files.undo.insert(scope, Arc::new(moves));
+			}
+		}
+		self.files.panel = None;
+		self.notice = r.message;
+		if let Some(mut t) = r.table {
+			self.active_tab = WorkspaceTab::Explorer;
+			self.modal = ModalKind::None;
+			self.listing = Listing::Library;
+			self.offset = t.view.offset;
+			self.rows = std::mem::take(&mut t.rows);
+			self.clamp();
+			self.selected = t.view.selected.filter(|n| self.rows.contains(n));
+			self.selection = selection.unwrap_or_default();
+			self.click = None;
+			self.hover = None;
+			self.reveal = r.direction == 2 && self.selected.is_some();
+			self.files.excluded.clear();
+			if !t.view.query.is_empty() {
+				self.files.history.retain(|q| *q != t.view.query);
+				self.files.history.insert(0, t.view.query.clone());
+				self.files.history.truncate(12);
+			}
+			self.files.token = Arc::new(());
+			self.files.current = t;
+			if let Some(id) = self.selected {
+				self.files.focus_photo(id);
+			}
+		}
+	}
+	fn visit(&mut self, bus: &EventLoopProxy<Answer>, v: View, direction: i8) {
+		let Some(d) = self.growth_data().or_else(|| self.data.clone()) else {
+			return;
+		};
+		let undo = if v.mode == Mode::Undo {
+			self.files.undo.get(Path::new(&d.path(v.root))).cloned()
+		} else {
+			None
+		};
+		self.start(bus, d.path(v.root), move |m| {
+			Ok(Output::Files(Box::new(ResultView::new(
+				build(&d, v, undo.as_deref().map_or(&[], Vec::as_slice), m)?,
+				direction,
+			))))
+		});
+	}
+	pub(super) fn file_search(&mut self, bus: &EventLoopProxy<Answer>, root: Id, query: String) {
+		self.visit(
+			bus,
+			View {
+				root,
+				mode: Mode::All,
+				query,
+				sort: self.files.current.view.sort.clone(),
+				..View::default()
+			},
+			0,
+		);
+	}
+
+	pub(super) fn file_action(&mut self, cmd: Cmd, bus: &EventLoopProxy<Answer>) {
+		let Some(d) = self.growth_data().or_else(|| self.data.clone()) else {
+			return;
+		};
+		self.files.load();
+		let mut view = self.view_now();
+		let root = view.root;
+		let mut direction = 0;
+		match cmd {
+			Cmd::Dismiss => {
+				self.files.current.advice.dismissed = true;
+				return;
+			}
+			Cmd::Older => {
+				if let Some((_, query)) = self.files.current.advice.older.clone() {
+					self.file_search(bus, root, query);
+				}
+				return;
+			}
+			Cmd::ShiftPeriod(delta) => {
+				self.shift_period(delta);
+				return;
+			}
+			Cmd::Pair(delta) => {
+				self.change_pair(delta);
+				return;
+			}
+			Cmd::Recent => {
+				view = View {
+					root,
+					mode: Mode::All,
+					sort: vec![(3, true)],
+					..View::default()
+				};
+			}
+			Cmd::Kind(i) => {
+				self.file_search(bus, root, format!("ext:{}", KINDS[i].2));
+				return;
+			}
+			Cmd::Open(n, mode) => {
+				if self.browsing() && matches!(mode, Mode::Period(_)) && mode == view.mode && root == n {
+					return;
+				}
+				if !d.dir(n) {
+					return;
+				}
+				view = View {
+					root: n,
+					mode,
+					..View::default()
+				};
+				if mode == Mode::All {
+					view.sort = vec![(1, true)];
+				}
+			}
+			Cmd::Order(col, add) => {
+				if matches!(view.mode, Mode::Duplicates | Mode::Arrange | Mode::Period(_) | Mode::Undo) {
+					return;
+				}
+				let desc = view.sort.iter().find(|x| x.0 == col).map_or(matches!(col, 1..=3 | 6), |x| !x.1);
+				if add {
+					view.sort.retain(|x| x.0 != col);
+				} else {
+					view.sort.clear();
+				}
+				view.sort.push((col, desc));
+				view.offset = 0;
+				direction = 2;
+			}
+			Cmd::Prev => {
+				let Some(prev) = self.files.back.last() else {
+					return;
+				};
+				view = prev.clone();
+				direction = -1;
+			}
+			Cmd::Next => {
+				let Some(next) = self.files.forward.last() else {
+					return;
+				};
+				view = next.clone();
+				direction = 1;
+			}
+			Cmd::Up => {
+				let n = if view.mode == Mode::Folder && root != Id(0) {
+					parent(&d, root)
+				} else {
+					root
+				};
+				view = View {
+					root: n,
+					selected: Some(root),
+					..View::default()
+				};
+			}
+			Cmd::Refresh => {
+				if self.refresh.is_some() {
+					self.notice = i18n::msg(Msg::RefreshBusyWait).into();
+					return;
+				}
+				if self.fresh.is_some() {
+					self.show_fresh(bus);
+					return;
+				}
+				let exclude = self.exclude_dot_dirs;
+				let target = self.selected.filter(|&n| d.dir(n) && view.mode == Mode::Folder).unwrap_or(root);
+				let path = d.path(root);
+				self.start(bus, d.path(target), move |m| {
+					let (fresh, _) = refresh(&d, target, m, exclude)?;
+					view.root = fresh.t.resolve_subpath(&path).unwrap_or(Id(0));
+					view.selected = view.selected.and_then(|id| fresh.t.resolve_subpath(&d.path(id)));
+					if !matches!(view.mode, Mode::All | Mode::Folder) {
+						view.mode = Mode::Folder;
+					}
+					let mut out = ResultView::new(build(&fresh, view, &[], m)?, 0);
+					out.message = format!("{}  {}", tr("再走査", "Rescanned"), d.path(target));
+					out.fresh = Some(fresh);
+					Ok(Output::Files(Box::new(out)))
+				});
+				return;
+			}
+			Cmd::Columns | Cmd::History | Cmd::Compare | Cmd::Preview => {
+				self.files.panel = if self.files.panel == Some(cmd) { None } else { Some(cmd) };
+				return;
+			}
+			Cmd::Visible(i) => {
+				if i != 0 {
+					self.files.visible[i] = !self.files.visible[i];
+				}
+				if let Err(e) = self.files.save() {
+					self.notice = e;
+				}
+				return;
+			}
+			Cmd::Width(i, delta) => {
+				self.files.widths[i] = (self.files.widths[i] + f32::from(delta) * 24.).clamp(70., 500.);
+				if let Err(e) = self.files.save() {
+					self.notice = e;
+				}
+				return;
+			}
+			Cmd::SaveQuery => {
+				if !view.query.is_empty() {
+					self.files.saved.retain(|s| s != &view.query);
+					self.files.saved.insert(0, view.query);
+					self.files.saved.truncate(12);
+					if let Err(e) = self.files.save() {
+						self.notice = e;
+					}
+				}
+				self.files.panel = Some(Cmd::History);
+				return;
+			}
+			Cmd::Forget(i) => {
+				if i < self.files.saved.len() {
+					self.files.saved.remove(i);
+					if let Err(e) = self.files.save() {
+						self.notice = e;
+					}
+				}
+				return;
+			}
+			Cmd::Recall(i) => {
+				if let Some(q) = self.files.saved.iter().chain(&self.files.history).nth(i).cloned() {
+					self.file_search(bus, root, q);
+				}
+				return;
+			}
+			Cmd::Apply => {
+				self.apply_files(bus, d);
+				return;
+			}
+			Cmd::Undo => {
+				view = View {
+					root,
+					mode: Mode::Undo,
+					..View::default()
+				};
+			}
+			Cmd::Exclude(n) => {
+				if !self.files.excluded.insert(n) {
+					self.files.excluded.remove(&n);
+				}
+				return;
+			}
+			Cmd::Move => {
+				if let Some(n) = self.selected {
+					self.stage_archive(n);
+				}
+				return;
+			}
+			Cmd::Close => {
+				self.files.panel = None;
+				return;
+			}
+		}
+		self.visit(bus, view, direction);
+	}
+}
+
+use super::draw::{Palette, ROW, draw_button, draw_quiet_button, draw_step_button, folder, text};
+#[cfg(test)]
+pub(super) fn measure(d: &Data, count: usize) {
+	let start = Instant::now();
+	let table = build(
+		d,
+		View {
+			mode: Mode::All,
+			sort: vec![(1, true)],
+			..View::default()
+		},
+		&[],
+		&Meter::default(),
+	)
+	.unwrap();
+	assert_eq!(table.rows.len(), count);
+	eprintln!(
+		"files {count} sort {:?}, row buffer {} bytes",
+		start.elapsed(),
+		table.rows.capacity() * size_of::<Id>()
+	);
+}
+#[cfg(test)]
+mod checks;

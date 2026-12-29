@@ -187,9 +187,18 @@ pub(super) fn discover_launcher_inventory() -> LauncherInventory {
 		.or_else(|| std::env::var_os("HOME"))
 		.map(PathBuf::from);
 	if let Some(h) = &home {
-		for name in ["Downloads", "Documents", "projects"] {
-			let p = h.join(name);
-			if p.is_dir() {
+		for (ja, name, known) in [
+			("ダウンロード", "Downloads", dirs::download_dir()),
+			("デスクトップ", "Desktop", dirs::desktop_dir()),
+			("ドキュメント", "Documents", dirs::document_dir()),
+			("ピクチャ", "Pictures", dirs::picture_dir()),
+			("ビデオ", "Videos", dirs::video_dir()),
+			("ミュージック", "Music", dirs::audio_dir()),
+			("プロジェクト", "projects", None),
+		] {
+			let p = known.unwrap_or_else(|| h.join(name));
+			let name = if i18n::is_ja() { ja } else { name };
+			if p != *h && p.is_dir() && !quick_folders.iter().any(|q: &QuickFolder| q.path == p) {
 				quick_folders.push(QuickFolder {
 					label: format!("{name}  ({})", p.display()),
 					path: p,
@@ -508,11 +517,9 @@ impl Data {
 		self.search_in(q, col, desc, m, &super::breakdown::Scope::default())
 	}
 
-	pub(super) fn search_in(&self, q: &str, col: usize, desc: bool, m: &Meter, scope: &super::breakdown::Scope) -> Result<Vec<Id>, String> {
+	// Store one decision per interned name, only when cheaper than matching rows directly.
+	pub(super) fn matching_symbols(&self, count: usize, m: &Meter, matches_name: impl Fn(&str) -> bool) -> Result<Vec<bool>, String> {
 		let t = &self.t;
-		let filters = super::filters::Filters::parse(q)?;
-		let count = t.descendant_count[scope.root.0 as usize] as usize;
-		let matches_name = |name: &str| scope.accepts_name(name) && filters.matches_name(&name.to_lowercase());
 		let mut hits = Vec::new();
 		// A small folder must not pay for matching every name on the drive.
 		if count >= t.segments.len() {
@@ -528,6 +535,14 @@ impl Data {
 		} else {
 			m.phase(3, count);
 		}
+		Ok(hits)
+	}
+	pub(super) fn search_in(&self, q: &str, col: usize, desc: bool, m: &Meter, scope: &super::breakdown::Scope) -> Result<Vec<Id>, String> {
+		let t = &self.t;
+		let filters = super::filters::Filters::parse(q)?;
+		let count = t.descendant_count[scope.root.0 as usize] as usize;
+		let matches_name = |name: &str| scope.accepts_name(name) && filters.matches_name(&name.to_lowercase());
+		let hits = self.matching_symbols(count, m, matches_name)?;
 		let mut out = Vec::new();
 		for (step, n) in super::breakdown::descendants(t, scope.root).enumerate() {
 			let i = n.0 as usize;
@@ -538,6 +553,7 @@ impl Data {
 			}
 			if !self.hidden[i]
 				&& hits.get(s.0 as usize).copied().unwrap_or_else(|| matches_name(t.node_name(n)))
+				&& filters.matches_path(|| self.path(n))
 				&& (!scope.grouped() || super::breakdown::is_file(self, n))
 				&& filters.matches(t.flags[i].contains(Flags::IS_DIR), t.allocated_bytes[i], t.mtime_unix_secs[i])
 			{

@@ -8,6 +8,8 @@ U.N. Storage is a native Windows and GNU/Linux desktop workbench, CLI, and scope
 
 ## Quick Start (3 Steps)
 
+For a quick tidy, open Downloads or Desktop from the location picker. In an existing scan, right-click a folder and choose **Organize here**.
+
 1. **Launch and choose a target**  
    Extract the Windows ZIP and run `unstorage.exe` (no extra runtime required). On GNU/Linux, extract the tar.gz and run `./unstorage`. Pick a drive, folder, WSL2 `ext4.vhdx` image, or saved `.unsnap` snapshot to start inspecting.
 2. **Look at the disc, then pick what to tidy up**  
@@ -36,6 +38,32 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 ---
 
 ## Detailed Guide
+
+<details>
+<summary>Find, compare and move files with Organize</summary>
+
+1. **Folder** shows direct children. **All files** includes subfolders. Before selecting a row, use **Recently modified** or choose a type such as Documents or Pictures. Click a folder in the path or use the Back and Forward buttons on screen or on your mouse.
+2. **Duplicates** checks the displayed folder and its subfolders, even when a search is active. After confirmation it reads files of matching length and groups matching SHA-256 digests by number. Large files are sampled first. Empty, linked, protected and online-only files are excluded. Check which locations still need a copy. No files are automatically deleted.
+3. Choose **Organize → Preview moves**. All candidates start selected. Click rows to leave files in place, check the count and click **Move**. Only loose files move into Documents, Pictures, Videos, Music or Archives under the current folder. Existing names are never overwritten. Finish scanning and empty the Basket first.
+
+**Suggestions** appear above the list when at least six loose files span two or more supported categories. Otherwise, if at least six of twelve or more files have gone unchanged for six months, you can search for older files including subfolders. Equal sizes prompt a content check but do not establish a match. Choose **Hide** to dismiss the suggestions. Suggestions alone do not read file contents.
+
+**By date** keeps related files such as trip photos and hotel receipts together. **By date** in Folder view starts with creation dates. **Group by date** in the suggestion strip starts with modification dates. Switch between them in the preview. When a creation date is unavailable, the row shows the modification date it uses instead. Creation dates can change when copying and may differ from capture or download dates.
+
+- Only loose files of the types supported by Organize are considered. Starting with the newest local calendar day, group up to three consecutive days at a time. A gap starts another group. Each proposal needs at least two files. For example, files from August 1 and 2 go into `2026-08-01_2026-08-02`. One day uses `2026-08-01`.
+- The suggestion estimates counts from the scan. Preview excludes changed files and occupied destination names, so counts may drop. Use the arrows to review periods, deselect files to leave in place and click **Move**. Only the displayed group moves. Switching the date basis rebuilds the proposals and resets selections.
+
+**Compare photos** — Choose **Check copies**, review the scope and select **Compare contents**. Matching photos appear side by side. With three or more copies, use the arrows to change the right-hand image while keeping the left one in view. Select a photo or list row and check the location before adding anything to the Basket. Resized or recompressed versions with different contents do not match.
+
+JPEG, PNG and WebP previews are created in memory only. Unsupported, damaged or changed images and images over 64 MiB, 16,384 pixels on either axis or the decoding memory limit may have no preview. The paths of confirmed matches remain in the list.
+
+**Undo moves** is available in the original folder until you exit. Changed files and occupied names are skipped. Empty folders remain. The seven-day holding period does not apply. Windows requires hard-link support and an interrupted move can leave both names in place.
+
+**Search and display** — Press Ctrl+F and try `*.jpg path:holiday not:edited` or `re:^IMG_[0-9]+`. Save a query locally and use **Saved** to recall or remove it. Unsaved history lasts for this session. Click a header to sort and Shift-click another to add a key. Use **Columns** to adjust visibility and widths.
+
+**Rescan** — Select a folder in Folder view and press F5 to rescan just that subtree. With no selection, F5 scans the current location. Rescan first when starting from a saved record. Rescan the entire drive to account for changes elsewhere and hard links across folders.
+
+</details>
 
 <details>
 <summary>Temporary Files: Only What Nobody Used for Seven Days</summary>

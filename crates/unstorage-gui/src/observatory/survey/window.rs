@@ -51,6 +51,7 @@ impl App {
 		let mut px = surface.buffer_mut().map_err(|e| e.to_string())?;
 		let mut c = Canvas::new(&mut px, wh.width as usize, dpi, &mut self.fonts).map_err(|e| format!("{e:?}"))?;
 		self.state.settle(&self.proxy);
+		self.state.request_photos(&self.proxy);
 		self.state.draw(&mut c, wh.width as f32 / dpi, wh.height as f32 / dpi, dpi);
 		if let Some(job) = &self.state.job {
 			win.set_title(&format!("{}   /   U.N. Storage", job.m.description()));
@@ -191,6 +192,26 @@ impl App {
 			return;
 		}
 
+		if s.browsing() {
+			if s.files.panel.is_some() {
+				if matches!(k, Key::Named(NamedKey::Escape)) {
+					s.act(Action::Files(library::Cmd::Close), &self.proxy);
+				}
+				return;
+			}
+			match k {
+				Key::Named(NamedKey::F5) => {
+					s.act(Action::Files(library::Cmd::Refresh), &self.proxy);
+					return;
+				}
+				Key::Named(NamedKey::ArrowRight) if self.mods.alt_key() => {
+					s.act(Action::Files(library::Cmd::Next), &self.proxy);
+					return;
+				}
+				Key::Named(NamedKey::Delete | NamedKey::Space | NamedKey::Enter) if s.files.preview() => return,
+				_ => {}
+			}
+		}
 		if s.active_tab == WorkspaceTab::Disk && s.data.is_some() {
 			match k {
 				Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => s.scroll(1),
@@ -266,6 +287,7 @@ impl App {
 				let i = s.selected.and_then(|n| s.rows.iter().position(|&v| v == n)).unwrap_or(0);
 				let j = match key {
 					NamedKey::ArrowUp => i.saturating_sub(1),
+					NamedKey::ArrowDown if s.selected.is_none() => s.offset,
 					NamedKey::ArrowDown => i + 1,
 					NamedKey::PageDown => i + s.page,
 					NamedKey::PageUp => i.saturating_sub(s.page),
@@ -464,7 +486,11 @@ impl ApplicationHandler<Answer> for App {
 					if let Some(a) = s.press.take()
 						&& Some(a) == hit
 					{
-						if let Action::Row(n) = a
+						if let Action::Files(library::Cmd::Order(col, false)) = a
+							&& self.mods.shift_key()
+						{
+							s.act(Action::Files(library::Cmd::Order(col, true)), &self.proxy);
+						} else if let Action::Row(n) = a
 							&& (self.mods.control_key() || self.mods.shift_key())
 							&& s.job.is_none()
 						{
@@ -494,17 +520,21 @@ impl ApplicationHandler<Answer> for App {
 				}
 			}
 			WindowEvent::MouseInput {
+				button: MouseButton::Forward,
+				state: ElementState::Pressed,
+				..
+			} if self.state.browsing() => self.state.act(Action::Files(library::Cmd::Next), &self.proxy),
+			WindowEvent::MouseInput {
 				button: MouseButton::Back,
 				state: ElementState::Pressed,
 				..
 			} => self.state.act(Action::Back, &self.proxy),
 			WindowEvent::MouseWheel { delta, .. } => {
 				let s = &mut self.state;
-				if s.modal == ModalKind::None
-					&& s.active_tab == WorkspaceTab::Explorer
-					&& s.data.is_some()
-					&& (y < draw::TOP || y >= draw::TOP + s.page as f32 * draw::ROW)
-				{
+				if s.modal == ModalKind::None && s.active_tab == WorkspaceTab::Explorer && s.data.is_some() && {
+					let top = if s.browsing() { s.files.table_top() } else { draw::TOP };
+					y < top || y >= top + s.page as f32 * draw::ROW || s.browsing() && s.files.panel.is_some()
+				} {
 					return;
 				}
 				self.remainder += match delta {
