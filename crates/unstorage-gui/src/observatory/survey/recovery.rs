@@ -73,6 +73,14 @@ pub(super) fn parse_goal(text: &str, total: u64) -> Result<Option<u64>, String> 
 		.ok_or_else(|| i18n::msg(Msg::GoalInvalid).into())
 }
 
+pub(super) fn resolve_goal(text: &str, total: u64, free: u64) -> Result<Option<u64>, String> {
+	let Some(extra) = text.trim().strip_prefix('+') else {
+		return parse_goal(text, total);
+	};
+	let amount = parse_goal(extra, total.saturating_sub(free))?.ok_or_else(|| i18n::msg(Msg::GoalInvalid).to_string())?;
+	Ok(Some(free + amount))
+}
+
 pub(super) fn goal_line(goal: u64, free: u64, gains: (u64, u64)) -> String {
 	let short = |n| if n == 0 { i18n::msg(Msg::GoalMet).to_owned() } else { size(n) };
 	if free >= goal {

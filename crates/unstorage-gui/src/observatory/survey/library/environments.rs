@@ -186,7 +186,7 @@ pub(super) fn collect(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> 
 impl Files {
 	pub(in crate::observatory::survey) fn excluded_path(&self, path: &str) -> bool {
 		let file = Path::new(path);
-		self.ignored.iter().any(|p| file.starts_with(p) || p.starts_with(file))
+		self.exclusion_error.is_some() || self.ignored.iter().any(|p| file.starts_with(p) || p.starts_with(file))
 	}
 }
 impl State {
@@ -194,14 +194,7 @@ impl State {
 		let Some(entry) = self.files.current.environments.get(&n) else {
 			return;
 		};
-		let path = PathBuf::from(d.path(entry.owner));
-		self.relief.invalidate();
-		if !self.files.ignored.remove(&path) {
-			self.files.ignored.insert(path);
-		}
-		if let Err(e) = self.files.save() {
-			self.notice = e;
-		}
+		self.toggle_exclusion(PathBuf::from(d.path(entry.owner)));
 	}
 	pub(super) fn environment_card(&mut self, c: &mut Canvas<'_>, r: Bounds, d: &Data, p: Palette) {
 		let x = r.x + 16.;

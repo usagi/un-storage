@@ -27,6 +27,7 @@ mod growth;
 mod library;
 mod list;
 mod overlays;
+mod planner;
 mod recovery;
 mod relief;
 #[cfg(test)]
@@ -111,6 +112,7 @@ pub(super) enum ModalKind {
 	ConfirmRelease(Option<usize>),
 	/// Permanent removal of what costs least to lose, when the drive is nearly full.
 	ConfirmRelief,
+	SpacePlan,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -170,6 +172,7 @@ enum Action {
 	SearchHere(Id),
 	SearchAll,
 	EditGoal,
+	Space(planner::Command),
 	ReviewRemaining,
 	FilterPreset(&'static str),
 	ListMenu(Id),
@@ -241,6 +244,7 @@ enum Action {
 }
 
 enum Output {
+	Plans(Box<planner::Options>),
 	Photos(library::Photos),
 	Files(Box<library::ResultView>),
 	QuickFiles(Arc<Data>, Box<library::Table>),
@@ -272,6 +276,8 @@ enum Output {
 		vhdx_before: Option<u64>,
 		vhdx_after: Option<u64>,
 		sample_paths: Vec<String>,
+		cleared_paths: Vec<String>,
+		predicted: u64,
 		detail_log_path: Option<String>,
 	},
 	/// Items whose seven days were over at startup. Arrives outside any job.
@@ -361,6 +367,9 @@ pub(super) struct State {
 	find_scope: breakdown::Scope,
 	summary: breakdown::Summary,
 	free_goal: Option<u64>,
+	planner: planner::Review,
+	report_goal: Option<(u64, u64)>,
+	archive_free: Option<u64>,
 	offset: usize,
 	page: usize,
 	theme: usize,
@@ -473,6 +482,9 @@ impl Default for State {
 			find_scope: breakdown::Scope::default(),
 			summary: breakdown::Summary::default(),
 			free_goal: None,
+			planner: planner::Review::default(),
+			report_goal: None,
+			archive_free: None,
 			offset: 0,
 			page: 1,
 			theme: 3,
@@ -1268,6 +1280,10 @@ impl State {
 		let d = self.data.as_ref()?;
 		if self.cached_plan.is_none() {
 			let mut plan = preflight_live_basket(&d.t, &self.basket);
+			self.archive_free = plan.items.iter().find_map(|it| match &it.action {
+				PlannedAction::MoveToArchive { destination_root } => query_volume_space(Path::new(destination_root)).map(|(_, free)| free),
+				_ => None,
+			});
 			plan.items.sort_by_key(|item| std::cmp::Reverse(item.projected_bytes));
 			self.cached_plan = Some(plan);
 		}
@@ -1428,6 +1444,7 @@ impl State {
 		self.hover = None;
 
 		match out {
+			Ok(Output::Plans(options)) => self.accept_options(*options, cancelled),
 			Ok(Output::Files(result)) => self.accept_files(*result),
 			Ok(Output::QuickFiles(data, table)) => self.open_tree_with_files(data, secs, Some(*table)),
 			Ok(
@@ -1511,9 +1528,11 @@ impl State {
 					free_before,
 					free_after: new_volume_free,
 					first_error: None,
+					cleared_paths: vec![],
 					sample_paths: vec!["$Recycle.Bin".to_owned()],
 					detail_log_path,
 				});
+				self.report_goal = None;
 				self.last_report = Some(ExecutionReportData {
 					ok_count: 1,
 					failed_count: 0,
@@ -1583,9 +1602,11 @@ impl State {
 					free_before,
 					free_after: new_volume_free,
 					first_error: None,
+					cleared_paths: vec![],
 					sample_paths: vec![sample_name],
 					detail_log_path,
 				});
+				self.report_goal = None;
 				self.last_report = Some(ExecutionReportData {
 					ok_count: 1,
 					failed_count: 0,
@@ -1627,6 +1648,8 @@ impl State {
 				new_volume_free,
 				vhdx_before,
 				vhdx_after,
+				predicted,
+				cleared_paths,
 				sample_paths,
 				detail_log_path,
 			}) => {
@@ -1692,9 +1715,11 @@ impl State {
 					free_before,
 					free_after: new_volume_free,
 					first_error: first_err.clone(),
+					cleared_paths,
 					sample_paths,
 					detail_log_path,
 				});
+				self.report_goal = self.free_goal.map(|goal| (goal, predicted));
 				self.last_report = Some(ExecutionReportData {
 					ok_count: ok,
 					failed_count: untouched,
@@ -1834,6 +1859,8 @@ impl State {
 	}
 	fn open_tree_with_files(&mut self, data: Arc<Data>, secs: f32, files: Option<library::Table>) {
 		self.files.reset();
+		self.planner = planner::Review::default();
+		self.report_goal = None;
 		if !self.data.as_ref().is_some_and(|old| same_root(&old.t.root_path, &data.t.root_path)) {
 			self.free_goal = None;
 			self.files.checks = library::Checks::default();
@@ -1929,6 +1956,10 @@ impl State {
 				return;
 			}
 			ModalKind::ConfirmEmptyTrash | ModalKind::ConfirmCompactVhdx(_) | ModalKind::ConfirmRelease(_) => {
+				return;
+			}
+			ModalKind::SpacePlan => {
+				self.planner.scroll(by);
 				return;
 			}
 			ModalKind::ConfirmRelief => {
@@ -2114,11 +2145,15 @@ impl State {
 			let Some(d) = &self.data else {
 				return;
 			};
-			match recovery::parse_goal(&v, self.effective_volume_info(d).0) {
+			let (total, free) = self.effective_volume_info(d);
+			match recovery::resolve_goal(&v, total, free) {
 				Ok(goal) => {
 					self.free_goal = goal;
 					self.editing = None;
 					self.input.blur();
+					if goal.is_some() {
+						self.request_options(bus);
+					}
 				}
 				Err(error) => self.notice = error,
 			}
@@ -2791,6 +2826,7 @@ impl State {
 				self.active_tab = WorkspaceTab::Settings;
 			}
 			CloseOverlay => {
+				self.planner = planner::Review::default();
 				if self.modal != ModalKind::None {
 					self.modal = ModalKind::None;
 				} else if self.active_tab == WorkspaceTab::Basket
@@ -2986,6 +3022,7 @@ impl State {
 				self.selected = None;
 			}
 			Action::ToggleSplit => self.split = !self.split,
+			Action::Space(cmd) => self.space_command(cmd, bus),
 			Action::EditGoal => {
 				self.editing = Some(a);
 				self.set_input_text(&self.free_goal.map_or_else(String::new, |goal| {
@@ -3027,6 +3064,7 @@ impl State {
 			Action::SearchAll => self.find_scope = breakdown::Scope::default(),
 			Action::FilterPreset(key) => self.filter_preset(key),
 			Up => {
+				self.planner = planner::Review::default();
 				if self.modal != ModalKind::None {
 					self.modal = ModalKind::None;
 					return;
@@ -3360,6 +3398,7 @@ impl State {
 		self.start_exec(bus, label, move |m| {
 			checks.verify(&d, &basket_snapshot, m)?;
 			let plan = preflight_live_basket(&d.t, &basket_snapshot);
+			let predicted = recovery::Estimate::executable(&plan).gains(direct_delete).0;
 			let sample_paths: Vec<String> = plan
 				.items
 				.iter()
@@ -3392,6 +3431,7 @@ impl State {
 			let mut held_bytes = 0_u64;
 			let mut archive_bytes = 0_u64;
 			let mut completed_nodes = Vec::new();
+			let mut cleared_paths = Vec::new();
 			let mut failed_errors: Vec<(Id, String)> = Vec::new();
 			let mut log = RunLog::start(current_unix_secs());
 			let mut touched_wsl_distros: HashSet<String> = HashSet::new();
@@ -3567,6 +3607,12 @@ impl State {
 					if left > 0 {
 						failed_errors.push((item.node, i18n::fmt(Msg::PartlyLeftFmt, &[("n", &left.to_string())])));
 					} else {
+						if cleared_paths.len() < 256
+							&& !d.t.is_virtual_guest_node(item.node)
+							&& std::fs::symlink_metadata(&item.source_path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+						{
+							cleared_paths.push(item.source_path.clone());
+						}
 						completed_nodes.push(item.node);
 					}
 					if let Some((vhdx_host, _)) = parse_wsl_virtual_target(&item.source_path, &plan.root_path) {
@@ -3685,6 +3731,8 @@ impl State {
 				new_volume_free,
 				vhdx_before: vhdx_before_sum,
 				vhdx_after: vhdx_after_sum,
+				predicted,
+				cleared_paths,
 				sample_paths,
 				detail_log_path: log.finish(),
 			})

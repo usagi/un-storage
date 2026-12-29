@@ -83,6 +83,7 @@ pub(super) struct ExecutionLogEntry {
 	pub free_after: Option<u64>,
 	pub first_error: Option<String>,
 	pub sample_paths: Vec<String>,
+	pub cleared_paths: Vec<String>,
 	pub detail_log_path: Option<String>,
 }
 
@@ -438,6 +439,12 @@ pub(super) fn append_execution_log_to(path: &Path, entry: &ExecutionLogEntry) ->
 	if let Some(err) = &entry.first_error {
 		map.insert("first_error".to_owned(), Value::from(err.as_str()));
 	}
+	if !entry.cleared_paths.is_empty() {
+		map.insert(
+			"cleared_paths".into(),
+			Value::Array(entry.cleared_paths.iter().take(256).map(|s| Value::from(s.as_str())).collect()),
+		);
+	}
 	let samples: Vec<Value> = entry.sample_paths.iter().take(12).map(|p| Value::from(p.as_str())).collect();
 	map.insert("sample_paths".to_owned(), Value::Array(samples));
 	if let Some(detail_path) = &entry.detail_log_path {
@@ -492,6 +499,10 @@ pub(super) fn load_execution_logs_from(path: &Path, limit: usize) -> Vec<Executi
 			free_before: val.get("free_before").and_then(Value::as_u64),
 			free_after: val.get("free_after").and_then(Value::as_u64),
 			first_error: val.get("first_error").and_then(Value::as_str).map(str::to_owned),
+			cleared_paths: val
+				.get("cleared_paths")
+				.and_then(Value::as_array)
+				.map_or_default(|v| v.iter().take(256).filter_map(Value::as_str).map(str::to_owned).collect()),
 			sample_paths: val
 				.get("sample_paths")
 				.and_then(Value::as_array)

@@ -50,6 +50,10 @@ Every scan leaves a small record of names and sizes. The next scan points at the
 
 Tidied items move into a holding folder on the same drive without being copied. Put them back with one click, or free the space right away. After seven days they are deleted the next time the app opens. Anything that changed while it was held stays until you decide.
 
+### Compare plans for a space target
+
+Enter `+5 GiB` in the Basket to make another 5 GiB available. Compare local rebuilds, a broader plan including download caches, and moving files to another drive. Adding a plan changes no files. The immediate estimate excludes items in custody.
+
 ### Makes room when a drive is nearly full
 
 When little space is left, the app gathers what costs least to lose from the whole drive. Check the list, confirm, and it is deleted right away instead of being held, so the space is there at once.

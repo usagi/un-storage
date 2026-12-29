@@ -2,6 +2,12 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.4.0] - 2026-12-30
+
+- Compare local rebuilds, download caches and archive moves against a total or additional free space target. Review and omit suggestions before adding them to the Basket.
+- Show available space after existing and proposed moves, distinguish immediate gains from custody release and compare estimates with measured results.
+- Highlight paths using space again after cleanup. Exclude files or folders from bulk cleanup and pause suggestions if exclusions cannot be read.
+
 ## [1.3.1] - 2026-12-29
 
 - Recheck both folders when undoing a move, including project markers added after preview.

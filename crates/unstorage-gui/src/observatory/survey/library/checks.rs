@@ -379,3 +379,22 @@ fn refresh_small_branch_in_large_tree() {
 		start.elapsed().saturating_sub(total)
 	);
 }
+
+#[test]
+fn damaged_exclusions_do_not_silently_enable_bulk_selection() {
+	let base = super::super::tests::test_dir().join(format!("exclusions-{}", std::process::id()));
+	fs::create_dir_all(&base).unwrap();
+	let path = base.join("excluded-projects.json");
+	let blocked = HashSet::from([base.join("personal")]);
+	save_exclusions(&path, &blocked).unwrap();
+	assert_eq!(read_exclusions(&path).unwrap(), blocked);
+	fs::write(&path, b"[").unwrap();
+	assert!(read_exclusions(&path).is_err());
+	let files = Files {
+		exclusion_error: Some("invalid".into()),
+		..Files::default()
+	};
+	assert!(files.excluded_path("any"));
+	fs::remove_file(path).unwrap();
+	fs::remove_dir(base).unwrap();
+}

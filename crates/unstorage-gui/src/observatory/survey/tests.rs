@@ -54,7 +54,7 @@ fn build_sample_state() -> (State, Id, Id, Id, Id, Id, Id, Id) {
 }
 
 /// The folder for temporary files has rules of its own.
-fn test_dir() -> PathBuf {
+pub(super) fn test_dir() -> PathBuf {
 	Path::new(env!("CARGO_MANIFEST_DIR"))
 		.ancestors()
 		.nth(2)
@@ -400,6 +400,7 @@ fn persistence_round_trip_and_unknown_keys() {
 			free_before: Some(10_000),
 			free_after: Some(1_010_000),
 			first_error: None,
+			cleared_paths: vec!["C:/workspace/target".into()],
 			sample_paths: vec!["C:/workspace/target".into()],
 			detail_log_path: None,
 		},
@@ -421,6 +422,7 @@ fn persistence_round_trip_and_unknown_keys() {
 			free_before: Some(1_010_000),
 			free_after: Some(1_510_000),
 			first_error: Some("Access denied".into()),
+			cleared_paths: vec![],
 			sample_paths: vec!["[WSL2] /home/dev/cache".into()],
 			detail_log_path: Some(detail_path.to_string_lossy().into_owned()),
 		},
@@ -432,6 +434,8 @@ fn persistence_round_trip_and_unknown_keys() {
 	assert_eq!(logs[0].first_error.as_deref(), Some("Access denied"));
 	assert_eq!(logs[0].detail_log_path.as_deref(), Some(detail_path.to_string_lossy().as_ref()));
 	assert_eq!(logs[1].ok_count, 3);
+	assert_eq!(logs[1].cleared_paths, ["C:/workspace/target"]);
+	assert_eq!(logs[0].cleared_paths, [] as [&str; 0]);
 	assert_eq!(logs[1].detail_log_path, None);
 
 	let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -690,6 +694,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 		free_before: Some(250_000_000_000),
 		free_after: Some(250_500_000_000),
 		first_error: Some("Permission denied".into()),
+		cleared_paths: vec![],
 		sample_paths: vec!["C:/workspace/project/target".into()],
 		detail_log_path: Some("C:/workspace/runs/run-1800000000.jsonl".into()),
 	});
@@ -855,6 +860,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 						if tab == WorkspaceTab::Basket {
 							assert!(s.hits.iter().any(|(_, a)| *a == Action::ReviewRemaining));
 							assert!(s.hits.iter().any(|(_, a)| *a == Action::EditGoal));
+							assert!(s.hits.iter().any(|(_, a)| *a == Action::Space(planner::Command::Open)));
 						}
 					}
 				}

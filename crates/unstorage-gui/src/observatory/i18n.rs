@@ -182,7 +182,7 @@ messages! {
 	ConfirmTitleFmt => ("cfm.title_fmt", "Basket  ·  %{n} items  ·  Ready %{size}", "バスケット %{n} 件　実行可能 %{size}"),
 	GoalEdit => ("goal.edit", "Free space target", "目標空き容量"),
 	GoalApply => ("goal.apply", "Apply", "設定"),
-	GoalHint => ("goal.hint", "Target free space, e.g. 50 GiB or 500 MB. Leave blank to clear.", "目標の空き容量を入力（例 50 GiB、500 MB）。空欄で解除"),
+	GoalHint => ("goal.hint", "Target free space (50 GiB) or extra space (+5 GiB). Blank clears.", "空きの合計は 50 GiB、追加で空けるなら +5 GiB。空欄で解除"),
 	GoalInvalid => ("goal.invalid", "Enter a positive whole number and unit within the drive size. The default is GiB.", "ドライブ容量以内の正の整数と単位を入力してください。単位の省略時は GiB です。"),
 	GoalLine => ("goal.line", "Target %{goal}   ·   Shortfall   ·   now %{now}   →   after cleanup %{after}   →   after release %{later}", "目標 %{goal}   ·   不足分　現在 %{now}　→　実行直後 %{after}　→　預かり解放後 %{later}"),
 	GoalMet => ("goal.met", "Target reached", "達成"),

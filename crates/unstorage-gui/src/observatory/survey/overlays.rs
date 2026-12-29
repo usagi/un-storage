@@ -261,6 +261,7 @@ impl State {
 			ModalKind::ConfirmEmptyTrash => self.draw_confirm_empty_recycle_bin(c, w, h, p),
 			ModalKind::ConfirmCompactVhdx(id) => self.draw_confirm_compact_vhdx(c, w, h, id, p),
 			ModalKind::ConfirmRelease(index) => self.draw_confirm_release(c, w, h, index, p),
+			ModalKind::SpacePlan => self.draw_space_plan(c, w, h, p),
 			ModalKind::ConfirmRelief => self.draw_confirm_relief(c, w, h, p),
 			ModalKind::None => {}
 		}
@@ -336,11 +337,22 @@ impl State {
 		}
 		if let Some(goal) = target {
 			let line = recovery::goal_line(goal, free_now, (gain, later));
+			if self.job.is_none() {
+				draw_button(
+					self,
+					c,
+					area(hero.right() - 168., hero.y + 55., 154., 24.),
+					Action::Space(planner::Command::Open),
+					library::tr("整理案を比較", "Compare plans"),
+					true,
+					p,
+				);
+			}
 			text(
 				c,
 				hero.x + 16.,
 				hero.y + 52.,
-				hero.w - 32.,
+				hero.w - 194.,
 				12.,
 				if free_now >= goal { p.mint } else { p.accent },
 				line,
@@ -405,7 +417,11 @@ impl State {
 			let has_fail = rep.failed_count > 0;
 			let banner_col = if has_fail { p.rose } else { p.mint };
 			let has_err_line = rep.first_error.is_some();
-			let banner_h = if has_err_line { 72. } else { 54. };
+			let outcome = self
+				.report_goal
+				.zip(rep.free_after)
+				.map(|((goal, estimate), free)| planner::outcome(goal, free, estimate, &rep));
+			let banner_h = if has_err_line { 72. } else { 54. } + if outcome.is_some() { 20. } else { 0. };
 			let banner = area(panel.x + 14., cur_y, panel.w - 28., banner_h);
 			if tier <= 1 {
 				c.rect(banner, 8., p.sel, 0.);
@@ -444,6 +460,9 @@ impl State {
 					deltas.join("   ·   "),
 					0.,
 				);
+			}
+			if let Some(line) = outcome {
+				text(c, banner.x + 14., banner.bottom() - 27., banner.w - 420., 11.5, p.ink, line, 0.);
 			}
 			if let Some(err) = &rep.first_error {
 				text(c, banner.x + 14., banner.y + 46., banner.w - 420., 11., p.rose, err, 0.);
@@ -580,10 +599,18 @@ impl State {
 		if has_archive_items {
 			let arch_bar = area(panel.x + 14., cur_y, panel.w - 28., 32.);
 			c.rect(arch_bar, 6., p.bg, 0.);
-			let arch_txt = match &self.archive_dest {
+			let path_label = match &self.archive_dest {
 				Some(dst) => i18n::fmt(Msg::D2ArchiveBarFmt, &[("path", &dst.display().to_string())]),
 				None => i18n::msg(Msg::D2ArchiveNone).to_owned(),
 			};
+			let demand = plan
+				.items
+				.iter()
+				.filter(|it| matches!(it.action, PlannedAction::MoveToArchive { .. }))
+				.fold(0u64, |v, it| {
+					v.saturating_add(d.t.logical_bytes[it.node.0 as usize].max(it.projected_bytes))
+				});
+			let arch_txt = planner::archive_label(&path_label, self.archive_free, demand);
 			text(
 				c,
 				arch_bar.x + 12.,
@@ -1468,6 +1495,19 @@ impl State {
 		self.hits.clear();
 		let caps = self.capabilities(&d, cm.node);
 		let mut items: Vec<(Action, &str, bool)> = Vec::new();
+		self.files.load();
+		if !d.t.is_virtual_guest_node(cm.node) {
+			let excluded = self.files.ignored.contains(Path::new(&d.path(cm.node)));
+			items.push((
+				Action::Space(planner::Command::Ignore(cm.node)),
+				if excluded {
+					library::tr("整理案の除外を解除", "Allow in plans")
+				} else {
+					library::tr("一括整理から除外", "Exclude from bulk plans")
+				},
+				false,
+			));
+		}
 		if caps.can_empty_recycle_bin {
 			items.push((Action::AskEmptyRecycleBin, i18n::msg(Msg::CtxEmptyBin), true));
 		}

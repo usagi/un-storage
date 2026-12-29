@@ -37,6 +37,12 @@ pub struct ReliefPlan {
 /// The cheapest step that still frees a noticeable amount. `skip` leaves out nodes already handled or in use.
 #[must_use]
 pub fn plan_relief(tree: &ArenaTree, insights: &[DiscoveryInsight], skip: impl Fn(NodeId) -> bool) -> Option<ReliefPlan> {
+	relief_options(tree, insights, skip).find(|plan| plan.bytes >= MIN_STEP_BYTES)
+}
+
+/// Disjoint candidates within each cost tier, including small steps for a user-specified goal.
+/// A dormant profile may contain an intermediate from the first tier. Never sum across tiers without checking ancestry.
+pub fn relief_options(tree: &ArenaTree, insights: &[DiscoveryInsight], skip: impl Fn(NodeId) -> bool) -> impl Iterator<Item = ReliefPlan> {
 	let (mut intermediates, mut idle) = (Vec::new(), Vec::new());
 	let now = tree.scanned_at_unix_secs;
 	for insight in insights {
@@ -69,12 +75,11 @@ pub fn plan_relief(tree: &ArenaTree, insights: &[DiscoveryInsight], skip: impl F
 	}
 	[(ReliefStep::Intermediates, intermediates), (ReliefStep::IdleOutput, idle)]
 		.into_iter()
-		.map(|(step, nodes)| {
+		.map(move |(step, nodes)| {
 			let nodes = largest_first(tree, nodes, &skip);
 			let bytes = nodes.iter().fold(0_u64, |sum, n| sum.saturating_add(removable_bytes(tree, *n)));
 			ReliefPlan { step, nodes, bytes }
 		})
-		.find(|plan| plan.bytes >= MIN_STEP_BYTES)
 }
 
 /// Whether an entry lies where apps keep their own data. A cache name alone could be the user's own folder.

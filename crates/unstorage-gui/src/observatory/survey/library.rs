@@ -19,7 +19,7 @@ use std::fs;
 
 use unstorage_scan::organize::{FileMark, plain_folder};
 
-fn tr(ja: &'static str, en: &'static str) -> &'static str {
+pub(super) fn tr(ja: &'static str, en: &'static str) -> &'static str {
 	if i18n::is_ja() { ja } else { en }
 }
 
@@ -126,7 +126,8 @@ pub(super) struct Files {
 	pub(super) compare_on_open: bool,
 	saved: Vec<String>,
 	recipes: Vec<String>,
-	ignored: HashSet<PathBuf>,
+	pub(super) ignored: HashSet<PathBuf>,
+	pub(super) exclusion_error: Option<String>,
 	history: Vec<String>,
 
 	excluded: HashSet<Id>,
@@ -150,6 +151,7 @@ impl Default for Files {
 			saved: vec![],
 			recipes: vec![],
 			ignored: HashSet::new(),
+			exclusion_error: None,
 			history: vec![],
 
 			excluded: HashSet::new(),
@@ -192,10 +194,18 @@ impl Files {
 		let Some(path) = super::super::persistence::app_config_dir().map(|p| p.join("file-view.json")) else {
 			return;
 		};
-		self.ignored = fs::read(path.with_file_name("excluded-projects.json"))
-			.ok()
-			.and_then(|b| serde_json::from_slice(&b).ok())
-			.unwrap_or_default();
+		match read_exclusions(&path.with_file_name("excluded-projects.json")) {
+			Ok(set) => self.ignored = set,
+			Err(e) => {
+				self.exclusion_error = Some(format!(
+					"{} {e}",
+					tr(
+						"除外設定を読み取れません。一括整理を停止しました。",
+						"Cannot read exclusions. Bulk plans disabled."
+					)
+				));
+			}
+		}
 		if let Ok(bytes) = fs::read(path.with_file_name("organizer-rules.json"))
 			&& let Ok(rules) = serde_json::from_slice::<Vec<String>>(&bytes)
 		{
@@ -214,11 +224,6 @@ impl Files {
 		let base =
 			super::super::persistence::app_config_dir().ok_or_else(|| tr("設定を保存できません", "Settings unavailable").to_string())?;
 		fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-		fs::write(
-			base.join("excluded-projects.json"),
-			serde_json::to_vec(&self.ignored).map_err(|e| e.to_string())?,
-		)
-		.map_err(|e| e.to_string())?;
 		fs::write(
 			base.join("organizer-rules.json"),
 			serde_json::to_vec(&self.recipes).map_err(|e| e.to_string())?,
@@ -937,3 +942,69 @@ pub(super) fn measure(d: &Data, count: usize) {
 }
 #[cfg(test)]
 mod checks;
+
+fn read_exclusions(path: &Path) -> std::io::Result<HashSet<PathBuf>> {
+	match fs::read(path) {
+		Ok(data) => {
+			let paths: HashSet<PathBuf> = serde_json::from_slice(&data)?;
+			if paths
+				.iter()
+				.any(|p| !p.is_absolute() || p.components().any(|c| c == std::path::Component::ParentDir))
+			{
+				return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+			}
+			Ok(paths)
+		}
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+		Err(e) => Err(e),
+	}
+}
+fn save_exclusions(path: &Path, paths: &HashSet<PathBuf>) -> std::io::Result<()> {
+	use std::io::Write as _;
+	let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+	let mut file = File::options().write(true).create_new(true).open(&tmp)?;
+	let written = serde_json::to_writer(&mut file, paths)
+		.map_err(std::io::Error::from)
+		.and_then(|()| file.flush())
+		.and_then(|()| file.sync_all());
+	drop(file);
+	let result = written.and_then(|()| fs::rename(&tmp, path));
+	if result.is_err() {
+		let _ = fs::remove_file(tmp);
+	}
+	result
+}
+impl State {
+	pub(super) fn toggle_exclusion(&mut self, path: PathBuf) {
+		self.files.load();
+		if let Some(error) = &self.files.exclusion_error {
+			self.notice.clone_from(error);
+			return;
+		}
+		let Some(base) = super::super::persistence::app_config_dir() else {
+			self.notice = tr("設定を保存できません", "Settings unavailable").into();
+			return;
+		};
+		let mut paths = self.files.ignored.clone();
+		let removed = paths.remove(&path);
+		if !removed {
+			paths.insert(path);
+		}
+		match fs::create_dir_all(&base).and_then(|()| save_exclusions(&base.join("excluded-projects.json"), &paths)) {
+			Ok(()) => {
+				self.files.ignored = paths;
+				self.relief.invalidate();
+				self.notice = if removed {
+					tr("除外を解除しました", "Exclusion removed")
+				} else {
+					tr(
+						"一括整理から除外しました。既存の予定はそのままです",
+						"Excluded from bulk plans. Existing items are unchanged.",
+					)
+				}
+				.into();
+			}
+			Err(e) => self.notice = e.to_string(),
+		}
+	}
+}
