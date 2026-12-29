@@ -123,8 +123,8 @@ impl VerifiedCopy {
 		}
 		let before = state(source, &meta)?;
 		// The number tells later whether what lies there is the file made here, or one that somebody else put there.
-		let made = make_empty(destination).map_err(problem)?;
-		let done = fs::copy(source, destination);
+		let (mut output, made) = make_empty(destination).map_err(problem)?;
+		let done = fill(&mut output, source, destination, &meta);
 		let arrived = look(destination).ok().filter(|now| now.number == made);
 		let is_complete = arrived.as_ref().and_then(|a| a.file).is_some_and(|(len, _)| len == meta.len());
 		self.copied.push(Copied {
@@ -222,13 +222,29 @@ fn state(path: &Path, meta: &fs::Metadata) -> Result<State, String> {
 	})
 }
 
-/// Makes a new file, never opening one that is there already, and returns its number.
-fn make_empty(path: &Path) -> std::io::Result<Option<u64>> {
-	let file = fs::File::options().write(true).create_new(true).open(path)?;
+#[cfg(unix)]
+fn fill(output: &mut fs::File, source: &Path, _: &Path, meta: &fs::Metadata) -> std::io::Result<u64> {
+	let count = std::io::copy(&mut fs::File::open(source)?, output)?;
+	output.set_permissions(meta.permissions())?;
+	output.sync_all()?;
+	Ok(count)
+}
+#[cfg(windows)]
+fn fill(_: &mut fs::File, source: &Path, destination: &Path, _: &fs::Metadata) -> std::io::Result<u64> {
+	// Keep the destination locked against rename while native copy preserves alternate streams.
+	fs::copy(source, destination)
+}
+/// Keep the exclusive creation handle alive through the identity check.
+fn make_empty(path: &Path) -> std::io::Result<(fs::File, Option<u64>)> {
+	let mut options = fs::File::options();
 	#[cfg(windows)]
-	return Ok(winapi_util::file::information(&file).ok().map(|i| i.file_index()));
+	std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 3);
+	let file = options.write(true).create_new(true).open(path)?;
+	#[cfg(windows)]
+	let number = winapi_util::file::information(&file).ok().map(|i| i.file_index());
 	#[cfg(unix)]
-	return Ok(Some(std::os::unix::fs::MetadataExt::ino(&file.metadata()?)));
+	let number = Some(std::os::unix::fs::MetadataExt::ino(&file.metadata()?));
+	Ok((file, number))
 }
 
 #[cfg(unix)]
@@ -287,6 +303,23 @@ pub(crate) const fn device(_: &fs::Metadata) -> Option<u64> {
 mod tests {
 	use super::*;
 
+	#[test]
+	fn replacement_cannot_receive_copy_bytes() {
+		let f = Folder::new("replace");
+		let path = f.0.join("reserved");
+		let (mut file, _) = make_empty(&path).unwrap();
+		#[cfg(windows)]
+		assert!(fs::rename(&path, f.0.join("moved")).is_err());
+		#[cfg(unix)]
+		{
+			fs::remove_file(&path).unwrap();
+			fs::write(&path, "other").unwrap();
+		}
+		let src = f.0.join("src/a.txt");
+		fill(&mut file, &src, &path, &fs::metadata(&src).unwrap()).unwrap();
+		#[cfg(unix)]
+		assert_eq!(fs::read(path).unwrap(), b"other");
+	}
 	#[test]
 	fn what_changed_after_it_was_copied_stays() {
 		let base = crate::test_dir().join(format!("unstorage_late_change_{}", std::process::id()));

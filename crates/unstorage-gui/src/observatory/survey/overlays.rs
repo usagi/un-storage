@@ -1497,7 +1497,7 @@ impl State {
 		let mut items: Vec<(Action, &str, bool)> = Vec::new();
 		self.files.load();
 		if !d.t.is_virtual_guest_node(cm.node) {
-			let excluded = self.files.ignored.contains(Path::new(&d.path(cm.node)));
+			let excluded = library::exact_exclusion(Path::new(&d.path(cm.node)), &self.files.ignored);
 			items.push((
 				Action::Space(planner::Command::Ignore(cm.node)),
 				if excluded {

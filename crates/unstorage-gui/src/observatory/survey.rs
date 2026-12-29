@@ -3395,9 +3395,25 @@ impl State {
 		self.last_exec_errors.clear();
 		let label = i18n::msg(Msg::ExecModalTitle).to_owned();
 		let checks = self.files.checks.clone();
+		let reviewed = self.ensure_validated_plan();
 		self.start_exec(bus, label, move |m| {
 			checks.verify(&d, &basket_snapshot, m)?;
 			let plan = preflight_live_basket(&d.t, &basket_snapshot);
+			if plan.items.iter().any(|i| {
+				i.is_executable()
+					&& i.archive_volume.is_some()
+					&& !reviewed.as_ref().is_some_and(|old| {
+						old.items
+							.iter()
+							.any(|p| p.node == i.node && p.action == i.action && p.archive_volume == i.archive_volume && p.is_executable())
+					})
+			}) {
+				return Err(library::tr(
+					"退避先が変わりました。再確認してください。",
+					"Archive destination changed. Review it again.",
+				)
+				.to_owned());
+			}
 			let predicted = recovery::Estimate::executable(&plan).gains(direct_delete).0;
 			let sample_paths: Vec<String> = plan
 				.items

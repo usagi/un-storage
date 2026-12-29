@@ -2,6 +2,12 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.4.1] - 2026-12-30
+
+- Check archive space using at least the logical size and combine demand across folders on the same volume.
+- Stop archive moves if the destination volume identity changes after review. Protect newly created files against replacement during copying.
+- Respect bulk exclusions across path case changes on Windows.
+
 ## [1.4.0] - 2026-12-30
 
 - Compare local rebuilds, download caches and archive moves against a total or additional free space target. Review and omit suggestions before adding them to the Basket.

@@ -274,7 +274,7 @@ impl State {
 				id == Id(0)
 					|| d.hidden[id.0 as usize]
 					|| overlaps(t, id, &blocked)
-					|| excluded.iter().any(|p| path.starts_with(p) || p.starts_with(&path))
+					|| library::overlaps_exclusion(&path, &excluded)
 					|| State::is_protected_ui_container(d, id)
 					|| t.is_virtual_guest_node(id)
 					|| unstorage_core::basket::check_whole(t, id).is_err()

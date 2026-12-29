@@ -186,7 +186,7 @@ pub(super) fn collect(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> 
 impl Files {
 	pub(in crate::observatory::survey) fn excluded_path(&self, path: &str) -> bool {
 		let file = Path::new(path);
-		self.exclusion_error.is_some() || self.ignored.iter().any(|p| file.starts_with(p) || p.starts_with(file))
+		self.exclusion_error.is_some() || super::overlaps_exclusion(file, &self.ignored)
 	}
 }
 impl State {

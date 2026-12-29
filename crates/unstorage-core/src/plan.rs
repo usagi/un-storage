@@ -63,6 +63,7 @@ pub struct PlanIssue {
 /// Single deduplicated, preflight-checked cleanup item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedPlanItem {
+	pub archive_volume: Option<String>,
 	pub node: NodeId,
 	pub source_path: String,
 	/// Relative path under `root_path` preserved when archiving to another volume.
@@ -381,6 +382,7 @@ mod tests {
 			scanned_at_unix_secs: 1_800_000_000,
 			items: vec![
 				ValidatedPlanItem {
+					archive_volume: None,
 					node: NodeId(2),
 					source_path: "C:/workspace/app/target".to_owned(),
 					relative_path: "app/target".to_owned(),
@@ -393,6 +395,7 @@ mod tests {
 					issues: Vec::new(),
 				},
 				ValidatedPlanItem {
+					archive_volume: None,
 					node: NodeId(3),
 					source_path: "C:/workspace/runs/R01".to_owned(),
 					relative_path: "runs/R01".to_owned(),
@@ -407,6 +410,7 @@ mod tests {
 					issues: Vec::new(),
 				},
 				ValidatedPlanItem {
+					archive_volume: None,
 					node: NodeId(4),
 					source_path: "C:/workspace/app/tmp".to_owned(),
 					relative_path: "app/tmp".to_owned(),

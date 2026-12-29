@@ -943,6 +943,28 @@ pub(super) fn measure(d: &Data, count: usize) {
 #[cfg(test)]
 mod checks;
 
+fn exclusion_key(path: &Path) -> std::borrow::Cow<'_, Path> {
+	#[cfg(windows)]
+	if let Some(s) = path.to_str() {
+		let normal = s.replace('/', r"\");
+		let normal = normal.strip_prefix(r"\\?\").unwrap_or(&normal);
+		return PathBuf::from(normal.to_uppercase()).into();
+	}
+	path.into()
+}
+pub(super) fn overlaps_exclusion(path: &Path, ignored: &HashSet<PathBuf>) -> bool {
+	if ignored.is_empty() {
+		return false;
+	}
+	let file = exclusion_key(path);
+	ignored.iter().any(|p| {
+		let p = exclusion_key(p);
+		file.starts_with(&p) || p.starts_with(&file)
+	})
+}
+pub(super) fn exact_exclusion(path: &Path, ignored: &HashSet<PathBuf>) -> bool {
+	ignored.iter().any(|p| exclusion_key(p) == exclusion_key(path))
+}
 fn read_exclusions(path: &Path) -> std::io::Result<HashSet<PathBuf>> {
 	match fs::read(path) {
 		Ok(data) => {
@@ -986,8 +1008,10 @@ impl State {
 			return;
 		};
 		let mut paths = self.files.ignored.clone();
-		let removed = paths.remove(&path);
-		if !removed {
+		let removed = exact_exclusion(&path, &paths);
+		if removed {
+			paths.retain(|p| exclusion_key(p) != exclusion_key(&path));
+		} else {
 			paths.insert(path);
 		}
 		match fs::create_dir_all(&base).and_then(|()| save_exclusions(&base.join("excluded-projects.json"), &paths)) {

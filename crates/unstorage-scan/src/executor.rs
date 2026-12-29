@@ -259,8 +259,8 @@ fn preflight(tree: &ArenaTree, basket: &CleanupBasket, check: &ChangeCheck) -> V
 						),
 					});
 				}
-				let entry = archive_demands.entry(destination_root.clone()).or_insert(0);
-				*entry = entry.saturating_add(cand.reclaimable_bytes);
+				let entry = archive_demands.entry(destination_root.clone()).or_default();
+				*entry = entry.saturating_add(tree.logical_bytes[idx].max(cand.reclaimable_bytes));
 			}
 		} else if src_str.contains("::/") || src_str.contains("[rootfs]") || tree.is_virtual_guest_node(cand.node) {
 			issues.push(PlanIssue {
@@ -331,14 +331,15 @@ fn preflight(tree: &ArenaTree, basket: &CleanupBasket, check: &ChangeCheck) -> V
 								),
 							});
 						}
-						let entry = archive_demands.entry(destination_root.clone()).or_insert(0);
-						*entry = entry.saturating_add(cand.reclaimable_bytes);
+						let entry = archive_demands.entry(destination_root.clone()).or_default();
+						*entry = entry.saturating_add(tree.logical_bytes[idx].max(cand.reclaimable_bytes));
 					}
 				}
 			}
 		}
 
 		preliminary.push(ValidatedPlanItem {
+			archive_volume: None,
 			node: cand.node,
 			source_path: src_str,
 			relative_path: rel_str,
@@ -353,8 +354,28 @@ fn preflight(tree: &ArenaTree, basket: &CleanupBasket, check: &ChangeCheck) -> V
 	}
 
 	// Second pass: check cumulative archive demand against each destination volume's actual free space
-	for (dest_root, &required) in &archive_demands {
-		let avail = query_volume_space(Path::new(dest_root)).map(|(_, free)| free);
+	let volumes: HashMap<_, _> = archive_demands
+		.keys()
+		.map(|root| (root, query_volume_identity(Path::new(root))))
+		.collect();
+	let mut totals = HashMap::new();
+	for (root, &bytes) in &archive_demands {
+		if let Some(volume) = &volumes[root] {
+			let sum = totals.entry(volume).or_insert(0u64);
+			*sum = sum.saturating_add(bytes);
+		}
+	}
+	for item in &mut preliminary {
+		if let PlannedAction::MoveToArchive { destination_root } = &item.action {
+			item.archive_volume = volumes.get(destination_root).cloned().flatten();
+		}
+	}
+	for dest_root in archive_demands.keys() {
+		let required = volumes[dest_root].as_ref().map_or(u64::MAX, |v| totals[v]);
+		let avail = volumes[dest_root]
+			.as_ref()
+			.and_then(|_| query_volume_space(Path::new(dest_root)))
+			.map(|(_, free)| free);
 		if avail.is_none_or(|free| free < required) {
 			for item in &mut preliminary {
 				if let PlannedAction::MoveToArchive { destination_root } = &item.action
@@ -458,6 +479,16 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 			continue;
 		}
 
+		if let PlannedAction::MoveToArchive { destination_root } = &item.action
+			&& (item.archive_volume.is_none() || query_volume_identity(Path::new(destination_root)) != item.archive_volume)
+		{
+			failed_untouched_count += 1;
+			outcomes.push(ItemOutcome::FailedUntouched {
+				source_path: src_path,
+				error: say!("退避先のドライブを再確認してください。", "Check the archive volume again."),
+			});
+			continue;
+		}
 		if mode == ExecutionMode::DryRunOnly {
 			succeeded_count += 1;
 			outcomes.push(ItemOutcome::DryRunReady {
@@ -2203,11 +2234,19 @@ mod tests {
 			)
 			.unwrap();
 
+		report.tree.logical_bytes[target_node.0 as usize] = u64::MAX;
 		// Force snapshot timestamp slightly into the past so current disk mtime triggers TOCTOU guard too
 		report.tree.scanned_at_unix_secs = 1_000_000;
 		let plan = preflight_cleanup_basket(&report.tree, &basket, PreflightOptions::default());
 		assert_eq!(plan.blocked_item_count, 1);
 		assert_eq!(plan.executable_immediate_freed_bytes, 0);
+		assert!(plan.items[0].issues.iter().any(|i| matches!(
+			i.kind,
+			PlanIssueKind::InsufficientDestinationSpace {
+				required_bytes: u64::MAX,
+				..
+			}
+		)));
 		let kinds: Vec<_> = plan.items[0].issues.iter().map(|i| &i.kind).collect();
 		assert!(kinds.iter().any(|k| matches!(k, PlanIssueKind::SameVolumeArchiveZeroGain { .. })));
 		assert!(kinds.iter().any(|k| matches!(k, PlanIssueKind::ModifiedSinceSnapshot { .. })));

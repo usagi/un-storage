@@ -398,3 +398,12 @@ fn damaged_exclusions_do_not_silently_enable_bulk_selection() {
 	fs::remove_file(path).unwrap();
 	fs::remove_dir(base).unwrap();
 }
+
+#[test]
+fn exclusion_components_follow_platform_case() {
+	let mut files = Files::default();
+	files.ignored.insert(PathBuf::from("Work/Été"));
+	assert_eq!(files.excluded_path("work/été/build"), cfg!(windows));
+	assert_eq!(files.excluded_path("WORK"), cfg!(windows));
+	assert!(!files.excluded_path("Work/Été2"));
+}
