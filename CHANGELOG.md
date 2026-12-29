@@ -2,6 +2,12 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.3.1] - 2026-12-29
+
+- Recheck both folders when undoing a move, including project markers added after preview.
+- Reject unverifiable archive space, redirected archive parents and same-volume host moves. Use exclusive creation and verified copying for archive transfers.
+- Clarify when the application reads file contents.
+
 ## [1.3.0] - 2026-12-29
 
 - Sort loose files by date or a saved rule, compare name conflicts and undo moves from the original folder after restarting.

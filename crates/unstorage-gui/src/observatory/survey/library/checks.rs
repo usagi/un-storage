@@ -147,6 +147,8 @@ fn organize_compare_refresh_and_undo() {
 	across.files.checks.verify(&d, &across.basket, &m).unwrap();
 	fs::write(external.join("saved.jpg"), b"changed").unwrap();
 	assert!(across.files.checks.verify(&d, &across.basket, &m).is_err());
+	fs::remove_file(external.join("saved.jpg")).unwrap();
+	assert!(across.files.checks.verify(&d, &across.basket, &m).is_err());
 	let mut rule = view(Mode::Arrange);
 	rule.rule.recipe = Recipe::Named;
 	rule.rule.name = "Travel".into();
@@ -241,6 +243,11 @@ fn organize_compare_refresh_and_undo() {
 	.unwrap();
 	assert_eq!(undo_again.rows.len(), 1);
 	assert_eq!(undo_again.skipped, 1);
+	let marker = reverse.from.parent().unwrap().join("Cargo.toml");
+	fs::write(&marker, b"project").unwrap();
+	assert!(transfer(&reverse).is_err());
+	assert!(reverse.from.exists() && !reverse.to.exists());
+	fs::remove_file(marker).unwrap();
 	transfer(&reverse).unwrap();
 	assert_eq!(fs::read(&item.from).unwrap(), b"abc".repeat(4096));
 	let replay = build(

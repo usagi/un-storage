@@ -133,15 +133,14 @@ pub(super) fn transfer(item: &Transfer) -> Result<Transfer, String> {
 	let dir = item.to.parent().ok_or_else(|| "Missing parent".to_owned())?;
 	item.mark.check(&item.from)?;
 	let source = item.from.parent().ok_or_else(|| "Missing parent".to_owned())?;
+	check_project(source)?;
 	if dir.parent() == Some(source) {
-		check_project(source)?;
 		match fs::create_dir(dir) {
 			Ok(()) => {}
 			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
 			Err(e) => return Err(e.to_string()),
 		}
-	} else if source.parent() != Some(dir) {
-		check_project(source)?;
+	} else {
 		plain_folder(dir)?;
 	}
 	check_project(dir)?;
@@ -180,6 +179,16 @@ impl State {
 		self.start_exec(bus, tr("ファイルを移動", "Moving files").into(), move |m| {
 			let journal = journal::Journal::open(&scope)?;
 			let previous = journal::read(&scope)?;
+			if undo {
+				let records: std::collections::HashMap<_, _> = previous.iter().map(|t| (&t.from, (&t.to, &t.mark))).collect();
+				if list.iter().any(|t| records.get(&t.from) != Some(&(&t.to, &t.mark))) {
+					return Err(tr(
+						"履歴が変わりました。元へ戻すを開き直してください。",
+						"History changed. Reopen Undo.",
+					)
+					.into());
+				}
+			}
 			let refresh_root = if list.iter().all(|item| {
 				let path = if undo { &item.from } else { &item.to };
 				path.starts_with(&scope)

@@ -31,6 +31,8 @@ pub enum PlanIssueKind {
 	VirtualGuestPathNotDirectlyMovable,
 	/// Archive move destination resides on the exact same physical volume as the source (`0 B` net free space gained).
 	SameVolumeArchiveZeroGain { volume_identity: String },
+	/// Destination free space could not be verified.
+	DestinationUnavailable,
 	/// Archive destination volume lacks sufficient free space for the cumulative planned archive batch.
 	InsufficientDestinationSpace {
 		destination_root: String,

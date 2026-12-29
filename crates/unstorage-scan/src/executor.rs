@@ -355,13 +355,19 @@ fn preflight(tree: &ArenaTree, basket: &CleanupBasket, check: &ChangeCheck) -> V
 	// Second pass: check cumulative archive demand against each destination volume's actual free space
 	for (dest_root, &required) in &archive_demands {
 		let avail = query_volume_space(Path::new(dest_root)).map(|(_, free)| free);
-		if let Some(free_bytes) = avail
-			&& free_bytes < required
-		{
+		if avail.is_none_or(|free| free < required) {
 			for item in &mut preliminary {
 				if let PlannedAction::MoveToArchive { destination_root } = &item.action
 					&& destination_root == dest_root
 				{
+					let Some(free_bytes) = avail else {
+						item.issues.push(PlanIssue {
+							severity: PlanIssueSeverity::Blocker,
+							kind: PlanIssueKind::DestinationUnavailable,
+							message: say!("退避先の空き容量を確認できません。", "Cannot verify available archive space."),
+						});
+						continue;
+					};
 					item.issues.push(PlanIssue {
 						severity: PlanIssueSeverity::Blocker,
 						kind: PlanIssueKind::InsufficientDestinationSpace {
@@ -649,9 +655,8 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 					.and_then(|(_building_waits, checked)| move_path_to_archive(&src_path, &dst_path, &checked));
 				match moved {
 					Ok(moved) => {
-						// Renaming within a drive frees nothing there and moves everything at once.
-						let bytes = moved.map_or(item.projected_bytes, |m| m.bytes.min(item.projected_bytes));
-						let left_count = moved.map_or(0, |m| m.left_count);
+						let bytes = moved.bytes.min(item.projected_bytes);
+						let left_count = moved.left_count;
 						succeeded_count += 1;
 						archive_moved_bytes = archive_moved_bytes.saturating_add(bytes);
 						outcomes.push(ItemOutcome::MovedToArchive {
@@ -1444,9 +1449,7 @@ fn move_wsl_unc_to_archive(unc_src: &Path, dst_path: &Path, guest_path: &str, ch
 	if fs::symlink_metadata(dst_path).is_ok() {
 		return Err(format!("destination `{}` already exists", dst_path.display()));
 	}
-	if let Some(parent) = dst_path.parent() {
-		fs::create_dir_all(parent).map_err(|e| say!("`{}` を作れません: {e}", "cannot create `{}`: {e}", parent.display()))?;
-	}
+	prepare_archive(dst_path)?;
 	move_by_copy(unc_src, dst_path, checked)
 }
 
@@ -1944,43 +1947,47 @@ pub fn move_to_freedesktop_trash_dir(target: &Path, trash_dir: &Path, now_unix_s
 	Err("exhausted unique Trash entry attempts".to_owned())
 }
 
-/// Moves `source` to `destination` preserving structure, refusing to overwrite existing targets,
-/// and verifying full byte copy before source removal when crossing filesystem boundaries.
-/// Returns what became of the originals, or `None` when a rename took all of them along.
-///
-/// # Errors
-/// Returns an error if `destination` already exists or if copying/renaming fails (leaving `source` intact).
-pub(crate) fn move_path_to_archive(source: &Path, destination: &Path, checked: &Seen) -> Result<Option<Moved>, String> {
-	if fs::symlink_metadata(destination).is_ok() {
+/// Check existing parents before creating any missing directories.
+fn prepare_archive(destination: &Path) -> Result<(), String> {
+	let invalid = || {
+		say!(
+			"退避先を確認できません。移動先を選び直してください。",
+			"Cannot verify archive destination. Choose the destination again."
+		)
+	};
+	let parent = destination.parent().ok_or_else(invalid)?;
+	if !destination.is_absolute() || destination.components().any(|c| c == std::path::Component::ParentDir) {
+		return Err(invalid());
+	}
+	let mut missing = Vec::new();
+	for path in parent.ancestors() {
+		match fs::symlink_metadata(path) {
+			Ok(_) => {
+				crate::organize::plain_folder(path)?;
+				break;
+			}
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(path),
+			Err(e) => return Err(e.to_string()),
+		}
+	}
+	for path in missing.into_iter().rev() {
+		fs::create_dir(path).map_err(|e| e.to_string())?;
+	}
+	crate::organize::plain_folder(parent)
+}
+
+fn move_path_to_archive(source: &Path, destination: &Path, checked: &Seen) -> Result<Moved, String> {
+	let different = query_volume_identity(source)
+		.zip(query_volume_identity(destination))
+		.is_some_and(|(a, b)| !a.eq_ignore_ascii_case(&b));
+	if !different {
 		return Err(say!(
-			"移動先に同じ名前の物があるため、上書きせずに残しました（`{}`）",
-			"archive destination `{}` already exists; refusing overwrite",
-			destination.display()
+			"別ドライブへの退避を確認できません。",
+			"Cannot verify a different archive volume."
 		));
 	}
-	let meta = fs::symlink_metadata(source).map_err(|e| say!("`{}` を確かめられません: {e}", "cannot stat `{}`: {e}", source.display()))?;
-	if is_symlink_or_reparse(&meta) {
-		return Err(say!(
-			"リンクのため移動しません",
-			"refusing to archive-move symbolic link or reparse point"
-		));
-	}
-	if let Some(parent) = destination.parent() {
-		fs::create_dir_all(parent).map_err(|e| {
-			say!(
-				"移動先のフォルダー `{}` を作れません: {e}",
-				"cannot create archive parent `{}`: {e}",
-				parent.display()
-			)
-		})?;
-	}
-
-	// Fast path: atomic same-filesystem rename
-	if fs::rename(source, destination).is_ok() {
-		return Ok(None);
-	}
-
-	move_by_copy(source, destination, checked).map(Some)
+	prepare_archive(destination)?;
+	move_by_copy(source, destination, checked)
 }
 
 fn move_by_copy(source: &Path, destination: &Path, checked: &Seen) -> Result<Moved, String> {
@@ -2149,6 +2156,21 @@ mod tests {
 		fs::remove_dir_all(root).unwrap();
 	}
 
+	#[test]
+	fn archive_requires_plain_parents() {
+		let base = crate::test_dir().join(format!("archive-parents-{}", std::process::id()));
+		fs::create_dir_all(&base).unwrap();
+		assert!(prepare_archive(&base.join("a/../b/item")).is_err());
+		assert!(!base.join("a").exists());
+		prepare_archive(&base.join("a/b/item")).unwrap();
+		#[cfg(unix)]
+		{
+			std::os::unix::fs::symlink(base.join("a"), base.join("redirect")).unwrap();
+			assert!(prepare_archive(&base.join("redirect/c/item")).is_err());
+			assert!(!base.join("a/c").exists());
+		}
+		fs::remove_dir_all(base).unwrap();
+	}
 	#[test]
 	fn preflight_detects_same_volume_archive_trap_and_toctou_modification() {
 		let base = crate::test_dir().join(format!("unstorage_preflight_test_{}", std::process::id()));

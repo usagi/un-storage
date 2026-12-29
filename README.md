@@ -64,7 +64,7 @@ When little space is left, the app gathers what costs least to lose from the who
 
 ## Good to Know
 
-- **File contents are never read.** Only names, sizes, and dates are. There are three exceptions: the file system structures of a `.vhdx` file, to list what is inside; the notes Cargo keeps in a Rust `target/`, to tell old versions apart; and the lists Steam keeps (`libraryfolders.vdf` and `appmanifest_*.acf`), to name games and their sizes.
+- **When files are read.** Ordinary size totals use metadata. Duplicate detection and rechecks, photo previews, capture dates, name conflict comparisons and verified archive copies read file contents. Specialized analysis also reads VHDX filesystem structures, Cargo build records and Steam manifests.
 - **Hard links and compressed files** count what they really occupy when a whole NTFS drive is read the fast way. Scans that open folders one by one count them at their full size on Windows.
 - **Themes**: Annular Eclipse, Lunar Eclipse, and Midnight Sun, or follow the system. Japanese and English.
 
