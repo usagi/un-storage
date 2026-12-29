@@ -31,22 +31,13 @@ fn verify_startup_transaction_clean() -> Result<(), Box<dyn std::error::Error>> 
 	}
 	#[cfg(not(feature = "desktop"))]
 	lang::use_japanese(lang::locale_tag_is_ja(&lang::detect_os_locale()));
-	#[cfg(all(not(feature = "desktop"), windows))]
-	{
-		if let Ok(exe) = env::current_exe()
-			&& let Some(dir) = exe.parent()
-		{
-			let marker = dir.join(".unpm-transaction");
-			match marker.symlink_metadata() {
-				Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-				Ok(_) | Err(_) => {
-					return Err(io::Error::other(
-						"An interrupted UNPackageManager update (.unpm-transaction) was detected. Open standalone UNPackageManager to recover before launching U.N. Storage.",
-					)
-					.into());
-				}
-			}
-		}
+	#[cfg(not(feature = "desktop"))]
+	if !unstorage_gui::update_allows_startup() {
+		return Err(io::Error::other(unstorage_core::pick(
+			"更新状態を確認できません。UNPackageManager で復旧してから起動してください。",
+			"Update state could not be verified. Recover with UNPackageManager before launching.",
+		))
+		.into());
 	}
 	Ok(())
 }

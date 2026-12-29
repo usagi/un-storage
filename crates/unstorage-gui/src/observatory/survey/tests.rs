@@ -694,6 +694,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 		detail_log_path: Some("C:/workspace/runs/run-1800000000.jsonl".into()),
 	});
 	s.selected_history = Some(0);
+	s.free_goal = Some(300 * GIB);
 	s.last_report = Some(ExecutionReportData {
 		ok_count: 2,
 		failed_count: 1,
@@ -753,6 +754,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 		.collect();
 
 	let crowded = with_large_caches(&d, &[inc, target, Id(0)]);
+	s.summary = breakdown::Summary::build(&lost, Id(0), false, &Meter::default()).unwrap();
 	let Ok(mut fonts) = Fonts::system() else {
 		return;
 	};
@@ -766,12 +768,16 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 				s.modal = ModalKind::None;
 				s.context_menu = None;
 
+				// The remaining-items view and the report share the same failed run.
+				s.last_exec_errors.insert(inc, "in use".into());
 				// The list: folded, opened to its last row, the largest files, a search, and what went away
 				s.active_tab = WorkspaceTab::Explorer;
 				for (listing, with_growth) in [
 					(Listing::Folders, false),
 					(Listing::Folders, true),
 					(Listing::Files, true),
+					(Listing::FilesIn(target), true),
+					(Listing::Remaining, true),
 					(Listing::Search, true),
 					(Listing::Gone, true),
 				] {
@@ -795,6 +801,14 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 				}
 				s.show_listing(Listing::Folders);
 
+				s.show_listing(Listing::Groups);
+				{
+					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
+					s.draw(&mut c, win_w, win_h, dpi);
+					assert_hits_valid(&s, win_w, win_h, dpi, "Extensions");
+					assert!(s.hits.iter().any(|(_, a)| matches!(a, Action::GroupFiles(_))));
+				}
+				s.show_listing(Listing::Folders);
 				// Explorer + Context Menu
 				s.theme = 0;
 				s.context_menu = Some(ContextMenuState {
@@ -806,6 +820,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 					let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
 					s.draw(&mut c, win_w, win_h, dpi);
 					assert_hits_valid(&s, win_w, win_h, dpi, &format!("ContextMenu/p{pref}"));
+					assert!(s.hits.iter().any(|(_, a)| *a == Action::List(Listing::FilesIn(target))));
 				}
 				s.context_menu = None;
 
@@ -836,6 +851,10 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 						let mut c = Canvas::new(&mut pixels, width, dpi, &mut fonts).unwrap();
 						s.draw(&mut c, win_w, win_h, dpi);
 						assert_hits_valid(&s, win_w, win_h, dpi, &format!("{tab:?}/tier{tier}/p{pref}"));
+						if tab == WorkspaceTab::Basket {
+							assert!(s.hits.iter().any(|(_, a)| *a == Action::ReviewRemaining));
+							assert!(s.hits.iter().any(|(_, a)| *a == Action::EditGoal));
+						}
 					}
 				}
 				s.visual_tier = 3;
@@ -891,6 +910,8 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 				}
 				s.disc.show_growth(false);
 
+				// The nearly full drive is a separate scan with no previous errors.
+				s.last_exec_errors.clear();
 				// Disk and its confirmation on a drive that is nearly full
 				s.horizon = Some(Horizon::Days);
 				s.cause = Some(Cause {
@@ -966,6 +987,35 @@ fn assert_hits_valid(s: &State, win_w: f32, win_h: f32, dpi: f32, ctx: &str) {
 }
 
 #[test]
+fn largest_files_rank_within_the_folder_before_limiting() {
+	let mut tree = ArenaTree::with_capacity(3100);
+	tree.root_path = "C:/workspace".into();
+	let root = tree.add_node(Id::NONE, "workspace", 0, 0, 100, Flags::IS_DIR);
+	let folder = tree.add_node(root, "small", 0, 0, 100, Flags::IS_DIR);
+	let sub = tree.add_node(folder, "nested", 0, 0, 100, Flags::IS_DIR);
+	let hidden = tree.add_node(folder, "private", 0, 0, 100, Flags::IS_DIR.union(Flags::IS_SENSITIVE_DIR));
+	tree.add_node(hidden, "secret", 9000, 9000, 100, Flags::default());
+	for i in 0..3000 {
+		tree.add_node(root, &format!("outside-{i}"), 100, 100, 100, Flags::default());
+	}
+	let a = tree.add_node(folder, "a", 10, 10, 100, Flags::default());
+	let b = tree.add_node(sub, "b", 10, 10, 100, Flags::default());
+	tree.add_node(sub, "c", 0, 0, 100, Flags::default());
+	tree.rollup_subtree_sizes();
+	let d = Arc::new(Data::new(Arc::new(tree), None, &Meter::default()).unwrap());
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d.clone())));
+	s.show_listing(Listing::Files);
+	assert_eq!(s.rows.len(), 1000);
+	assert!(s.rows.iter().all(|n| d.t.parent[n.0 as usize] == root));
+	s.show_listing(Listing::FilesIn(folder));
+	assert_eq!(s.rows, [a, b]);
+	assert_eq!(d.largest_files(folder, 1, list::BY_SIZE, true), [a]);
+	s.leave_list();
+	assert_eq!((s.listing, s.selected), (Listing::Folders, Some(folder)));
+}
+
+#[test]
 fn progress_and_real_tree_navigation() {
 	let m = Meter::default();
 	let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -998,7 +1048,7 @@ fn progress_and_real_tree_navigation() {
 	assert!(s.rows.iter().all(|&n| !d.dir(n)));
 	let bytes = |n: Id| d.t.allocated_bytes[n.0 as usize];
 	assert!(s.rows.windows(2).all(|w| bytes(w[0]) >= bytes(w[1])));
-	assert_eq!(d.largest_files(3, list::BY_SIZE, true), s.rows[..3]);
+	assert_eq!(d.largest_files(Id(0), 3, list::BY_SIZE, true), s.rows[..3]);
 	s.leave_list();
 	assert_eq!((s.listing, s.active_tab), (Listing::Folders, WorkspaceTab::Disk));
 	let a = d.search("*.rs", 0, false, &m).unwrap();
@@ -1684,4 +1734,137 @@ fn combined_view_tracks_the_tree_and_preserves_row_actions() {
 			}
 		}
 	}
+}
+
+#[test]
+fn saved_theme_ids_and_system_tracking_preserve_storage_colors() {
+	let mut s = State::default();
+	for (id, theme, colors) in [
+		(0, Theme::AnnularEclipse, (0x009c_b9f2, 0x00ff_8f8f, 0x006e_e7c8)),
+		(1, Theme::LunarEclipse, (0x00c3_adff, 0x00ff_adbf, 0x0076_ecc4)),
+		(2, Theme::MidnightSun, (0x003f_68a8, 0x00a6_2c4d, 0x0015_7a5e)),
+	] {
+		s.apply_loaded_settings(AppSettings {
+			theme: id,
+			..s.current_settings()
+		});
+		for light in [false, true] {
+			s.os_light = light;
+			assert_eq!(s.effective_theme(), theme);
+			assert_eq!(s.current_settings().theme, id);
+		}
+		let p = draw::Palette::for_theme(theme);
+		assert_eq!((p.blue, p.rose, p.mint), colors);
+		assert_eq!(p.bg, theme.atmosphere().base);
+		assert_eq!(p.accent, theme.craft().selection_bar);
+	}
+	s.apply_loaded_settings(AppSettings {
+		theme: 3,
+		..s.current_settings()
+	});
+	for (light, expected) in [(true, Theme::MidnightSun), (false, Theme::AnnularEclipse)] {
+		s.os_light = light;
+		assert_eq!(s.effective_theme(), expected);
+		assert_eq!(s.current_settings().theme, 3);
+	}
+}
+
+#[test]
+#[ignore = "release-mode measurement with synthetic scan trees"]
+fn large_file_listing_measurements() {
+	for count in [3_000_000usize, 6_000_000] {
+		let mut t = ArenaTree::with_capacity(count + 10000);
+		t.root_path = "C:/workspace".into();
+		let root = t.add_node(Id::NONE, "workspace", 0, 0, LONG_AGO, Flags::IS_DIR);
+		let names: Vec<_> = (0..1000).map(|i| format!("f{i}.{}", ["mp4", "zip", "txt", "wav"][i % 4])).collect();
+		for k in 0..count / 1000 {
+			let folder = t.add_node(root, &format!("folder{k}"), 0, 0, LONG_AGO, Flags::IS_DIR);
+			for (j, name) in names.iter().enumerate() {
+				let bytes = ((k * 1000 + j) as u64 * 104_729) % 10_000_019 + 1;
+				t.add_node(folder, name, bytes, bytes, LONG_AGO, Flags::default());
+			}
+		}
+		t.rollup_subtree_sizes();
+		let m = Meter::default();
+		let d = Data::new(Arc::new(t), None, &m).unwrap();
+		let start = Instant::now();
+		let mut old: Vec<_> = (1..d.t.len())
+			.filter_map(|i| u32::try_from(i).ok().map(Id))
+			.filter(|&n| breakdown::is_file(&d, n))
+			.collect();
+		let peak = old.capacity() * std::mem::size_of::<Id>();
+		old.select_nth_unstable_by_key(1000, |n| std::cmp::Reverse(d.t.allocated_bytes[n.0 as usize]));
+		old.truncate(1000);
+		d.order(&mut old, list::BY_SIZE, true);
+		let baseline = start.elapsed();
+		let start = Instant::now();
+		let mut rows = d.largest_files(root, 1000, list::BY_SIZE, true);
+		let rank = start.elapsed();
+		assert_eq!(rows, old);
+		let start = Instant::now();
+		d.order(&mut rows, 0, false);
+		let sort = start.elapsed();
+		let start = Instant::now();
+		let summary = breakdown::Summary::build(&d, root, false, &m).unwrap();
+		assert_eq!(summary.len(), 4);
+		let current = rows.capacity() * std::mem::size_of::<Id>();
+		println!(
+			"{count} files: baseline {baseline:?}, rank {rank:?}, re-sort {sort:?}, groups {:?}, candidate bytes {peak} -> {current}",
+			start.elapsed()
+		);
+	}
+}
+
+#[test]
+fn scope_search_returns_to_groups_without_losing_the_folder() {
+	let (d, mut s) = opened("C:/workspace", |t| {
+		put(t, "video/day/clip.MP4", GIB, LONG_AGO);
+		put(t, "video/clip.mp4", 16, LONG_AGO);
+		put(t, "video/music.wav", 2 * GIB, LONG_AGO);
+		put(t, "else/clip.mp4", 4 * GIB, LONG_AGO);
+	});
+	let root = d.t.resolve_subpath("video").unwrap();
+	let m = Meter::default();
+	let summary = breakdown::Summary::build(&d, root, false, &m).unwrap();
+	assert_eq!(summary.len(), 2);
+	let scope = summary.scope(1).unwrap();
+	let files = d.search_in("min:1GiB", list::BY_SIZE, true, &m, &scope).unwrap();
+	assert_eq!(files, [d.t.resolve_subpath("video/day/clip.MP4").unwrap()]);
+	s.finish(Ok(Output::Groups(summary)));
+	s.finish(Ok(Output::Rows(files, "min:1GiB".into(), list::BY_SIZE, true, scope)));
+	assert_eq!(s.current_scope().root, root);
+	let scope = s.current_scope();
+	let rows = d.search_in("", 1, true, &m, &scope).unwrap();
+	s.finish(Ok(Output::Rows(rows.clone(), String::new(), 1, true, scope)));
+	s.select_row(rows[0], false, false);
+	s.select_row(rows[1], true, false);
+	s.finish(Ok(Output::Sorted(vec![rows[1], rows[0]], 1, false)));
+	assert_eq!(s.selection.many.len(), 2);
+	s.leave_list();
+	assert_eq!(s.listing, Listing::Groups);
+	s.leave_list();
+	assert_eq!(s.listing, Listing::FilesIn(root));
+	assert_eq!(s.rows.len(), 3);
+}
+
+#[test]
+fn targets_and_remaining_items_use_the_current_volume() {
+	assert_eq!(recovery::parse_goal(" 2 ", 3 * GIB), Ok(Some(2 * GIB)));
+	assert_eq!(recovery::parse_goal("500 MB", GIB), Ok(Some(500_000_000)));
+	assert_eq!(recovery::parse_goal("", GIB), Ok(None));
+	for v in ["-10", "0", "2GiB", "1 2", "18446744073709551615 TiB"] {
+		assert!(recovery::parse_goal(v, GIB).is_err());
+	}
+	let (d, mut s) = opened("C:/workspace", |t| {
+		put(t, "a/b.wav", GIB, LONG_AGO);
+		put(t, "outside.wav", 2 * GIB, LONG_AGO);
+	});
+	let n = d.t.resolve_subpath("a/b.wav").unwrap();
+	s.last_exec_errors.insert(n, "busy".into());
+	s.show_listing(Listing::Remaining);
+	assert_eq!(s.rows, [n]);
+	s.free_goal = Some(GIB);
+	s.finish(Ok(Output::Tree(opened("D:/other", |_| {}).0)));
+	assert_eq!(s.free_goal, None);
+	assert!(s.last_exec_errors.is_empty() && s.listing == Listing::Folders);
 }

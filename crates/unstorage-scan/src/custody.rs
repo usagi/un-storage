@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use unstorage_core::{CUSTODY_DIR_NAME, pick, say};
 
 use crate::archive::number;
-use crate::disposal::{Part, Seen, current_unix_secs, inspect, lock, look_at_all, plan_disposal, remove_unit};
+use crate::disposal::{LockedFile, Part, Seen, current_unix_secs, inspect, lock, look_at_all, plan_disposal, remove_unit};
 use crate::executor::{is_symlink_or_reparse, refuse_protected_path};
 use crate::scanned::Scanned;
 
@@ -401,7 +401,7 @@ impl CustodyStore {
 	}
 
 	/// Only what was `seen` goes; anything that came since then stays.
-	fn release_seen(entry: &CustodyEntry, seen: &Seen, guard: fs::File) -> ReleaseReport {
+	fn release_seen(entry: &CustodyEntry, seen: &Seen, guard: LockedFile) -> ReleaseReport {
 		let mut report = ReleaseReport::default();
 		for (i, stored, _) in entry.present() {
 			let (freed, left) = remove_unit(&stored, seen);
@@ -448,7 +448,7 @@ impl CustodyStore {
 		total
 	}
 
-	fn lock_current(&self, entry: &CustodyEntry) -> Result<fs::File, String> {
+	fn lock_current(&self, entry: &CustodyEntry) -> Result<LockedFile, String> {
 		self.ensure_owned(entry)?;
 		let guard = lock_folder(&entry.dir)?;
 		if read_record(&entry.dir).as_ref() != Some(entry) || entry.present().is_empty() {
@@ -613,7 +613,7 @@ fn create_entry_dir(root: &Path, now: i64) -> Result<PathBuf, String> {
 }
 
 // Separate handles coordinate threads and processes. The record itself is replaced on every write.
-fn lock_folder(dir: &Path) -> Result<fs::File, String> {
+fn lock_folder(dir: &Path) -> Result<LockedFile, String> {
 	let file = fs::File::options()
 		.read(true)
 		.write(true)
@@ -621,15 +621,14 @@ fn lock_folder(dir: &Path) -> Result<fs::File, String> {
 		.truncate(false)
 		.open(dir.join(LOCK_FILE))
 		.map_err(|e| say!("預かり項目を開けません: {e}", "cannot open the custody item: {e}"))?;
-	file.try_lock().map_err(|e| match e {
+	LockedFile::acquire(file).map_err(|e| match e {
 		fs::TryLockError::WouldBlock => say!("この預かり項目は処理中です", "this custody item is already being processed"),
 		fs::TryLockError::Error(e) => say!("預かり項目をロックできません: {e}", "cannot lock the custody item: {e}"),
-	})?;
-	Ok(file)
+	})
 }
 
 /// Removes the record and the now empty folders. Non-recursive on purpose: anything unexpected keeps its folder.
-fn discard_empty_entry(entry: &CustodyEntry, guard: fs::File) {
+fn discard_empty_entry(entry: &CustodyEntry, guard: LockedFile) {
 	for i in 0..entry.units.len() {
 		let _ = fs::remove_dir(entry.slot(i));
 	}

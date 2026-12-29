@@ -123,8 +123,24 @@ pub struct ExecutionSummary {
 
 /// Validates all user-adopted items in `basket` against live disk state, volume identities, and destination free space.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, options: PreflightOptions) -> ValidatedCleanupPlan {
+	preflight(tree, basket, &ChangeCheck::Snapshot(options))
+}
+
+/// Matches individual files against the live scan. Folder actions may keep changed children
+/// and operate on the rest, so contents are checked during execution.
+#[must_use]
+pub fn preflight_live_basket(tree: &ArenaTree, basket: &CleanupBasket) -> ValidatedCleanupPlan {
+	preflight(tree, basket, &ChangeCheck::LiveFiles)
+}
+
+enum ChangeCheck {
+	Snapshot(PreflightOptions),
+	LiveFiles,
+}
+
+#[allow(clippy::too_many_lines)]
+fn preflight(tree: &ArenaTree, basket: &CleanupBasket, check: &ChangeCheck) -> ValidatedCleanupPlan {
 	let adopted = basket.items();
 	let mut archive_demands: HashMap<String, u64> = HashMap::new();
 	let mut preliminary: Vec<ValidatedPlanItem> = Vec::with_capacity(adopted.len());
@@ -276,7 +292,17 @@ pub fn preflight_cleanup_basket(tree: &ArenaTree, basket: &CleanupBasket, option
 						});
 					}
 					let disk_mtime = extract_mtime_secs(&meta);
-					if !options.allow_modified_since_scan && tree.scanned_at_unix_secs > 0 && disk_mtime >= tree.scanned_at_unix_secs {
+					let recent = tree.scanned_at_unix_secs > 0 && disk_mtime >= tree.scanned_at_unix_secs;
+					let changed = match check {
+						ChangeCheck::Snapshot(options) => !options.allow_modified_since_scan && recent,
+						ChangeCheck::LiveFiles => {
+							!is_dir
+								&& !tree.first_child[idx].is_some()
+								&& !is_symlink_or_reparse(&meta)
+								&& (recent || !Scanned::of(tree, cand.node).holds(src_path, &meta, false))
+						}
+					};
+					if changed {
 						issues.push(PlanIssue {
 							severity: PlanIssueSeverity::Blocker,
 							kind: PlanIssueKind::ModifiedSinceSnapshot {
@@ -2086,6 +2112,40 @@ mod tests {
 		assert!(trash.join("files").join("cache blob.bin_1").exists());
 
 		let _ = fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn changed_file_is_excluded_from_live_estimate_even_with_an_older_timestamp() {
+		let root = crate::test_dir().join(format!("live_estimate_{}", std::process::id()));
+		fs::create_dir_all(&root).unwrap();
+		let file = root.join("clip.mp4");
+		fs::write(&file, vec![0_u8; 16384]).unwrap();
+		let mut report = scan_directory_with_options(&root, &ScanOptions::default()).unwrap();
+		report.tree.scanned_at_unix_secs = i64::MAX;
+		let tree = &report.tree;
+		let node = tree
+			.children_of(unstorage_core::NodeId(0))
+			.find(|&n| tree.node_name(n) == "clip.mp4")
+			.unwrap();
+		let mut basket = CleanupBasket::new();
+		basket
+			.stage(
+				tree,
+				StagedCandidate {
+					node,
+					action: PlannedAction::MoveToTrash,
+					reclaimable_bytes: 16384,
+					reason: "test".into(),
+					proposed_by_mcp: false,
+				},
+			)
+			.unwrap();
+		assert!(preflight_live_basket(tree, &basket).items[0].is_executable());
+		fs::write(file, b"changed").unwrap();
+		let plan = preflight_live_basket(tree, &basket);
+		assert!(!plan.items[0].is_executable());
+		assert_eq!(plan.executable_trash_bytes, 0);
+		fs::remove_dir_all(root).unwrap();
 	}
 
 	#[test]

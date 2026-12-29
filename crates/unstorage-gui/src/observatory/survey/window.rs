@@ -160,13 +160,18 @@ impl App {
 		if self.mods.control_key()
 			&& let Key::Character(ch) = k
 		{
-			let a = match ch.to_ascii_lowercase().as_str() {
-				"f" => Find,
-				"o" => Load,
-				"s" => Save,
-				"c" => Copy,
-				"l" => ShowLocations,
-				_ => return,
+			use unuit::controls::{Act, Edit, Input, STANDARD};
+			let [letter] = ch.as_bytes() else { return };
+			// Opening a snapshot and choosing a scan location are specific to this workspace.
+			let a = match letter.to_ascii_lowercase() {
+				b'o' => Load,
+				b'l' => ShowLocations,
+				key => match STANDARD.act(Input::main(char::from(key))) {
+					Some(Act::Find) => Find,
+					Some(Act::Save) => Save,
+					Some(Act::Edit(Edit::Copy)) => Copy,
+					_ => return,
+				},
 			};
 			s.act(a, &self.proxy);
 			return;
@@ -227,7 +232,7 @@ impl App {
 			Key::Named(NamedKey::Escape) if !s.selection.many.is_empty() => s.act(Action::ClearSelection, &self.proxy),
 			Key::Named(NamedKey::ArrowLeft) if self.mods.alt_key() => s.act(Back, &self.proxy),
 			Key::Named(NamedKey::Backspace | NamedKey::Escape) => s.act(Up, &self.proxy),
-			Key::Named(key) if s.listing == Listing::Gone => match key {
+			Key::Named(key) if matches!(s.listing, Listing::Gone | Listing::Groups) => match key {
 				NamedKey::PageDown => s.scroll(s.page.cast_signed()),
 				NamedKey::PageUp => s.scroll(-s.page.cast_signed()),
 				NamedKey::ArrowDown => s.scroll(1),

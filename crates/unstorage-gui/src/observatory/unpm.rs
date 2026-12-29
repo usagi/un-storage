@@ -9,22 +9,13 @@ use super::i18n::{self, Msg};
 pub const PRODUCT_ID: &str = "un-storage";
 
 /// Per U.N. Series `RELEASE.md`, aborts startup before writing user settings or opening devices
-/// when an interrupted Windows update marker (`.unpm-transaction`) is present next to the executable.
+/// when an interrupted update marker (`.unpm-transaction`) is present next to the executable.
 ///
 /// # Errors
 /// Returns an error notice when `.unpm-transaction` exists or cannot be confirmed absent.
 pub fn verify_startup_transaction_clean() -> Result<(), String> {
-	#[cfg(windows)]
-	{
-		if let Ok(exe) = std::env::current_exe()
-			&& let Some(dir) = exe.parent()
-		{
-			let marker = dir.join(".unpm-transaction");
-			match marker.symlink_metadata() {
-				Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-				Ok(_) | Err(_) => return Err(i18n::msg(Msg::UnpmInterrupted).to_owned()),
-			}
-		}
+	if !crate::update_allows_startup() {
+		return Err(i18n::msg(Msg::UnpmInterrupted).to_owned());
 	}
 	Ok(())
 }

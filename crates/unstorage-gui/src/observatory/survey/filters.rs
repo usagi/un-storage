@@ -12,7 +12,7 @@ pub(super) struct Filters {
 	before: Option<i64>,
 }
 
-fn bytes(s: &str) -> Option<u64> {
+pub(super) fn bytes(s: &str) -> Option<u64> {
 	let at = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
 	let scale = match &s[at..] {
 		"" | "b" => 1,

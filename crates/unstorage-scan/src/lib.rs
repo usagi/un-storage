@@ -47,8 +47,8 @@ pub use custody::{CUSTODY_DAYS, CustodyEntry, CustodyStore, HoldReport, ReleaseR
 pub use executor::{
 	ExecutionMode, ExecutionSummary, ItemOutcome, PreflightOptions, RemovalReport, VhdxCompactOutcome, compact_vhdx_file,
 	delete_path_directly_guarded, empty_system_recycle_bin, execute_cleanup_plan, execute_cleanup_plan_deferred_trim,
-	measure_recycle_bin_bytes, move_path_to_system_trash, parse_wsl_virtual_target, preflight_cleanup_basket, resolve_vhdx_host_path,
-	resolve_wsl_distro_for_vhdx, trim_wsl_distro, validate_wsl_guest_delete_path,
+	measure_recycle_bin_bytes, move_path_to_system_trash, parse_wsl_virtual_target, preflight_cleanup_basket, preflight_live_basket,
+	resolve_vhdx_host_path, resolve_wsl_distro_for_vhdx, trim_wsl_distro, validate_wsl_guest_delete_path,
 };
 pub use ext4::{Ext4Error, Ext4SuperblockInfo};
 pub use old_builds::find_old_builds;

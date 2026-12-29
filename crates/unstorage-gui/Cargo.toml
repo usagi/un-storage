@@ -16,6 +16,7 @@ arboard = { version = "3.7", optional = true, default-features = false }
 chrono = { version = "0.4.46", optional = true, default-features = false, features = ["clock"] }
 serde_json = { workspace = true, optional = true }
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["x11", "x11-dlopen"] }
+un-artdesign-theme = { workspace = true, optional = true }
 un-packagemanager = { workspace = true, optional = true }
 unstorage-core.workspace = true
 unstorage-scan = { workspace = true, optional = true }
@@ -30,6 +31,7 @@ observatory = [
 	"dep:chrono",
 	"dep:serde_json",
 	"dep:softbuffer",
+	"dep:un-artdesign-theme",
 	"dep:un-packagemanager",
 	"dep:unstorage-scan",
 	"dep:unuit-canvas",

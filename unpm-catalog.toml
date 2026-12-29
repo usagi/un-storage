@@ -1,4 +1,4 @@
-schema = 2
+schema = 4
 id = "un-storage"
 name = "U.N. Storage"
 homepage = "https://github.com/usagi/un-storage"
@@ -9,12 +9,12 @@ description = { ja = "U.N. Storage は、ドライブの空き・使っている
 package-schema = 2
 directory = "UNStorage"
 executable = "unstorage.exe"
-files = ["unstorage.exe", "LICENSE", "LICENSE.unuit", "THIRD_PARTY_NOTICES.md", "README.md", "README.ja.md"]
+files = ["unstorage.exe", "unstorage.com", "LICENSE", "LICENSE.unuit", "THIRD_PARTY_NOTICES.md", "README.md", "README.ja.md"]
 
 [platform.linux-x86_64]
 package-schema = 1
 directory = "UNStorage"
-launch = "managed"
+launch = "unstorage"
 executables = ["unstorage"]
 files = ["unstorage", "LICENSE", "LICENSE.unuit", "THIRD_PARTY_NOTICES.md", "README.md", "README.ja.md"]
 

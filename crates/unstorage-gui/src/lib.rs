@@ -12,6 +12,35 @@ use unuit::{
 #[cfg(feature = "observatory")]
 pub mod observatory;
 
+/// Checks the executable's directory before a desktop or command-line launch.
+/// An unreadable marker must not be mistaken for a completed update.
+#[must_use]
+pub fn update_allows_startup() -> bool {
+	std::env::current_exe().is_ok_and(|exe| exe.parent().is_some_and(update_marker_absent))
+}
+
+fn update_marker_absent(dir: &std::path::Path) -> bool {
+	dir.join(".unpm-transaction")
+		.symlink_metadata()
+		.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[test]
+fn interrupted_update_blocks_startup_until_recovery() {
+	let dir = std::env::temp_dir().join(format!("unstorage-update-{}", std::process::id()));
+	std::fs::create_dir(&dir).unwrap();
+	let marker = dir.join(".unpm-transaction");
+	assert!(update_marker_absent(&dir));
+	std::fs::write(&marker, b"pending").unwrap();
+	assert!(!update_marker_absent(&dir));
+	std::fs::remove_file(&marker).unwrap();
+	std::fs::create_dir(&marker).unwrap();
+	assert!(!update_marker_absent(&dir));
+	std::fs::remove_dir(marker).unwrap();
+	assert!(update_marker_absent(&dir));
+	std::fs::remove_dir(dir).unwrap();
+}
+
 /// Computed panel geometry for the main U.N. Storage observatory workspace.
 pub type ObservatoryFrame = Stage<3>;
 

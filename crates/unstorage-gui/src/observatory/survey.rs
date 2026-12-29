@@ -18,6 +18,7 @@
 	clippy::wildcard_imports
 )]
 
+mod breakdown;
 pub(super) mod data;
 mod disc;
 mod draw;
@@ -45,6 +46,7 @@ use std::{
 	},
 	time::{Instant, SystemTime, UNIX_EPOCH},
 };
+use un_artdesign_theme::{Preference, Scheme, Theme};
 use unstorage_core::{
 	ArenaTree, ClassificationEvidence, CleanupBasket, DiscoveryInsight, ExportFilter, FreeSpace, Horizon, InsightKind, NodeFlags as Flags,
 	NodeId as Id, PlannedAction, ReclaimCategory, StagedCandidate, TrustTier, analyze_cargo_output, export_markdown_report, forecast,
@@ -54,7 +56,7 @@ use unstorage_scan::{
 	CustodyEntry, CustodyStore, ExecutionMode, FileTableUse, ItemOutcome, PreflightOptions, ReleaseReport, ScanOptions, ScanProgress,
 	SteamGameAdvice, compact_vhdx_file, discover_steam_games, empty_system_recycle_bin, execute_cleanup_plan_deferred_trim,
 	expand_vhdx_node_in_tree, find_old_builds, measure_recycle_bin_bytes, parse_wsl_virtual_target, preflight_cleanup_basket,
-	query_volume_space, resolve_vhdx_host_path, resolve_wsl_distro_for_vhdx, scan_with_progress, trim_wsl_distro,
+	preflight_live_basket, query_volume_space, resolve_vhdx_host_path, resolve_wsl_distro_for_vhdx, scan_with_progress, trim_wsl_distro,
 	validate_wsl_guest_delete_path,
 };
 use unuit::{Bounds, area};
@@ -159,6 +161,13 @@ enum Action {
 	ToggleSplit,
 	Batch(bool),
 	ClearSelection,
+	Breakdown(Id, bool),
+	GroupFiles(usize),
+	SortGroups(usize),
+	SearchHere(Id),
+	SearchAll,
+	EditGoal,
+	ReviewRemaining,
 	FilterPreset(&'static str),
 	ListMenu(Id),
 	Submit,
@@ -239,7 +248,9 @@ enum Output {
 	OldBuilds(Arc<Data>, Id, OldBuilds),
 	ExpandedVhdx(Arc<Data>, Id),
 	Compared(Arc<Data>),
-	Rows(Vec<Id>, String, usize, bool),
+	Rows(Vec<Id>, String, usize, bool, breakdown::Scope),
+	Groups(breakdown::Summary),
+	Sorted(Vec<Id>, usize, bool),
 	Saved(String),
 	Executed {
 		ok: usize,
@@ -339,6 +350,10 @@ pub(super) struct State {
 	sort: usize,
 	desc: bool,
 	query: String,
+	search_scope: breakdown::Scope,
+	find_scope: breakdown::Scope,
+	summary: breakdown::Summary,
+	free_goal: Option<u64>,
 	offset: usize,
 	page: usize,
 	theme: usize,
@@ -423,7 +438,7 @@ pub(super) struct State {
 	visual_tier: u8,
 	cache_atmosphere: bool,
 	atmo_cache: Vec<u32>,
-	atmo_key: (usize, usize, usize, u8),
+	atmo_key: (usize, usize, Theme, u8),
 }
 
 impl Default for State {
@@ -445,6 +460,10 @@ impl Default for State {
 			sort: 1,
 			desc: true,
 			query: String::new(),
+			search_scope: breakdown::Scope::default(),
+			find_scope: breakdown::Scope::default(),
+			summary: breakdown::Summary::default(),
+			free_goal: None,
 			offset: 0,
 			page: 1,
 			theme: 3,
@@ -518,7 +537,7 @@ impl Default for State {
 			visual_tier: 3,
 			cache_atmosphere: true,
 			atmo_cache: Vec::new(),
-			atmo_key: (0, 0, 0, 0),
+			atmo_key: (0, 0, Theme::AnnularEclipse, 0),
 		}
 	}
 }
@@ -688,17 +707,16 @@ impl State {
 		capabilities::evaluate_node_capabilities(self, d, id)
 	}
 
-	pub(super) fn effective_theme(&self) -> usize {
-		match self.theme {
-			0..=2 => self.theme,
-			_ => {
-				if self.os_light {
-					2
-				} else {
-					0
-				}
-			}
-		}
+	/// Settings store stable numeric IDs independently of the theme enum's declaration order.
+	pub(super) fn effective_theme(&self) -> Theme {
+		let preference = match self.theme {
+			0 => Preference::Explicit(Theme::AnnularEclipse),
+			1 => Preference::Explicit(Theme::LunarEclipse),
+			2 => Preference::Explicit(Theme::MidnightSun),
+			_ => Preference::System,
+		};
+		let scheme = if self.os_light { Scheme::Light } else { Scheme::Dark };
+		preference.resolve_daily(Some(scheme), None)
 	}
 
 	pub(super) fn apply_loaded_settings(&mut self, settings: AppSettings) {
@@ -944,8 +962,10 @@ impl State {
 				continue;
 			}
 			self.basket_exact.insert(cand.node, cand.action.clone());
-			self.estimate
-				.add(&cand.action, cand.reclaimable_bytes, d.t.is_virtual_guest_node(cand.node));
+			if !self.last_exec_errors.contains_key(&cand.node) {
+				self.estimate
+					.add(&cand.action, cand.reclaimable_bytes, d.t.is_virtual_guest_node(cand.node));
+			}
 			self.staged_total_bytes = self.staged_total_bytes.saturating_add(cand.reclaimable_bytes);
 
 			let mut p = d.t.parent.get(cand.node.0 as usize).copied().unwrap_or(Id::NONE);
@@ -1235,13 +1255,7 @@ impl State {
 	pub(super) fn ensure_validated_plan(&mut self) -> Option<unstorage_core::plan::ValidatedCleanupPlan> {
 		let d = self.data.as_ref()?;
 		if self.cached_plan.is_none() {
-			let mut plan = preflight_cleanup_basket(
-				&d.t,
-				&self.basket,
-				PreflightOptions {
-					allow_modified_since_scan: true,
-				},
-			);
+			let mut plan = preflight_live_basket(&d.t, &self.basket);
 			plan.items.sort_by_key(|item| std::cmp::Reverse(item.projected_bytes));
 			self.cached_plan = Some(plan);
 		}
@@ -1726,7 +1740,20 @@ impl State {
 				self.phase = AppPhase::Ready;
 			}
 			Ok(Output::Tree(data)) => self.open_tree(data, secs),
-			Ok(Output::Rows(v, q, col, desc)) => {
+			Ok(Output::Sorted(rows, col, desc)) => {
+				self.rows = rows;
+				(self.sort, self.desc) = (col, desc);
+				self.phase = AppPhase::Ready;
+				self.reveal = true;
+			}
+			Ok(Output::Groups(summary)) => {
+				self.summary = summary;
+				self.show_listing(Listing::Groups);
+				self.active_tab = WorkspaceTab::Explorer;
+				self.phase = AppPhase::Ready;
+			}
+			Ok(Output::Rows(v, q, col, desc, scope)) => {
+				self.search_scope = scope;
 				self.show_listing(Listing::Search);
 				self.rows = v;
 				self.sort = col;
@@ -1777,6 +1804,12 @@ impl State {
 	}
 
 	fn open_tree(&mut self, data: Arc<Data>, secs: f32) {
+		if !self.data.as_ref().is_some_and(|old| same_root(&old.t.root_path, &data.t.root_path)) {
+			self.free_goal = None;
+		}
+		self.summary = breakdown::Summary::default();
+		self.search_scope = breakdown::Scope::default();
+		self.find_scope = breakdown::Scope::default();
 		self.records = RecordStore::for_user().map_or_else(Vec::new, |s| s.list(&data.t.root_path));
 		self.records.retain(|r| r.scanned_at < data.t.scanned_at_unix_secs);
 		self.last_scan = Some(PathBuf::from(&data.t.root_path));
@@ -1926,21 +1959,32 @@ impl State {
 			return;
 		};
 		let v = self.input.value().trim().trim_matches('"').to_owned();
+		if action == Action::EditGoal {
+			let Some(d) = &self.data else {
+				return;
+			};
+			match recovery::parse_goal(&v, self.effective_volume_info(d).0) {
+				Ok(goal) => {
+					self.free_goal = goal;
+					self.editing = None;
+					self.input.blur();
+				}
+				Err(error) => self.notice = error,
+			}
+			return;
+		}
 		if action == Action::Find {
 			if v.is_empty() {
 				self.editing = None;
 				self.input.blur();
-				self.show_listing(Listing::Folders);
+				self.leave_list();
 				return;
 			}
 			if let Err(e) = filters::Filters::parse(&v) {
 				self.notice = e;
 				return;
 			}
-			if let Some(d) = self.data.clone() {
-				let label = i18n::fmt(Msg::NavSearchFmt, &[("q", &v)]);
-				self.start(bus, label, move |m| Ok(Output::Rows(d.search(&v, 1, true, m)?, v, 1, true)));
-			}
+			self.search_in(bus, self.find_scope.clone(), v, list::BY_SIZE, true);
 			return;
 		}
 		let p = PathBuf::from(v);
@@ -2274,6 +2318,15 @@ impl State {
 		let mut dropped = 0_usize;
 		for item in self.basket.items().iter().chain(self.basket.mcp_proposals()) {
 			let kept = moved(item.node).is_some_and(|node| {
+				let (i, j) = (item.node.0 as usize, node.0 as usize);
+				if old.dir(item.node) != new.dir(node)
+					|| (!new.dir(node)
+						&& (old.t.logical_bytes[i] != new.t.logical_bytes[j]
+							|| old.t.mtime_unix_secs[i] != new.t.mtime_unix_secs[j]
+							|| (old.t.stamp[i] != 0 && new.t.stamp[j] != 0 && old.t.stamp[i] != new.t.stamp[j])))
+				{
+					return false;
+				}
 				let candidate = StagedCandidate {
 					node,
 					reclaimable_bytes: match item.action {
@@ -2668,8 +2721,11 @@ impl State {
 				}
 				self.modal = ModalKind::None;
 				self.editing = Some(a);
+				if a == Find {
+					self.find_scope = self.current_scope();
+				}
 				let initial = match a {
-					Find => self.query.clone(),
+					Find if self.active_tab == WorkspaceTab::Explorer => self.query.clone(),
 					Scan => self.last_scan.as_ref().map_or_else(String::new, |p| p.display().to_string()),
 					EditArchiveDest => self.archive_dest.as_ref().map_or_else(String::new, |p| p.display().to_string()),
 					_ => String::new(),
@@ -2761,6 +2817,45 @@ impl State {
 				self.selected = None;
 			}
 			Action::ToggleSplit => self.split = !self.split,
+			Action::EditGoal => {
+				self.editing = Some(a);
+				self.set_input_text(&self.free_goal.map_or_else(String::new, |goal| {
+					if goal % (1 << 30) == 0 {
+						format!("{} GiB", goal >> 30)
+					} else {
+						format!("{goal} B")
+					}
+				}));
+			}
+			Action::ReviewRemaining => {
+				self.active_tab = WorkspaceTab::Explorer;
+				self.sort = list::BY_SIZE;
+				self.desc = true;
+				self.show_listing(Listing::Remaining);
+			}
+			Action::Breakdown(root, by_kind) => {
+				if let Some(d) = self.growth_data().or_else(|| self.data.clone()) {
+					self.start(bus, i18n::msg(Msg::Types).into(), move |m| {
+						Ok(Output::Groups(breakdown::Summary::build(&d, root, by_kind, m)?))
+					});
+				}
+			}
+			Action::SortGroups(col) => {
+				self.summary.sort(col);
+				self.offset = 0;
+			}
+			Action::GroupFiles(index) => {
+				if let Some(scope) = self.summary.scope(index) {
+					self.summary.offset = self.offset;
+					self.search_in(bus, scope, String::new(), list::BY_SIZE, true);
+				}
+			}
+			Action::SearchHere(root) => {
+				self.find_scope = breakdown::Scope::folder(root);
+				self.editing = Some(Find);
+				self.set_input_text("");
+			}
+			Action::SearchAll => self.find_scope = breakdown::Scope::default(),
 			Action::FilterPreset(key) => self.filter_preset(key),
 			Up => {
 				if self.modal != ModalKind::None {
@@ -2982,12 +3077,25 @@ impl State {
 				let desc = if self.sort == i { !self.desc } else { i != 0 };
 				if self.listing == Listing::Search {
 					if let Some(d) = self.growth_data().or_else(|| self.data.clone()) {
-						let q = self.query.clone();
-						self.start(bus, "sort".into(), move |m| Ok(Output::Rows(d.search(&q, i, desc, m)?, q, i, desc)));
+						// Keep the existing selection and visible rows intact until the sort succeeds.
+						let mut rows = self.rows.clone();
+						self.start(bus, i18n::msg(Msg::SortingRows).into(), move |m| {
+							m.phase(4, rows.len());
+							m.check()?;
+							d.order(&mut rows, i, desc);
+							m.check()?;
+							Ok(Output::Sorted(rows, i, desc))
+						});
 					}
 				} else {
 					(self.sort, self.desc) = (i, desc);
-					self.refill();
+					if matches!(self.listing, Listing::Files | Listing::FilesIn(_)) {
+						if let Some(d) = self.growth_data().or_else(|| self.data.clone()) {
+							d.order(&mut self.rows, i, desc);
+						}
+					} else {
+						self.refill();
+					}
 					self.reveal = true;
 				}
 			}
@@ -3120,13 +3228,7 @@ impl State {
 		self.last_exec_errors.clear();
 		let label = i18n::msg(Msg::ExecModalTitle).to_owned();
 		self.start_exec(bus, label, move |m| {
-			let plan = preflight_cleanup_basket(
-				&d.t,
-				&basket_snapshot,
-				PreflightOptions {
-					allow_modified_since_scan: true,
-				},
-			);
+			let plan = preflight_live_basket(&d.t, &basket_snapshot);
 			let sample_paths: Vec<String> = plan
 				.items
 				.iter()
@@ -3171,6 +3273,7 @@ impl State {
 					let rem = &non_vhdx_items[idx..];
 					untouched += rem.len();
 					for left in rem {
+						failed_errors.push((left.node, i18n::msg(Msg::RunStopped).into()));
 						log.push(&ExecutedItemLog {
 							status: "cancelled".to_owned(),
 							action: "pending".to_owned(),
@@ -3347,7 +3450,21 @@ impl State {
 				m.done.store(idx + 1, Relaxed);
 			}
 
-			if !m.scan.cancelled.load(Relaxed) && !vhdx_jobs.is_empty() {
+			if m.scan.cancelled.load(Relaxed) {
+				for (node, host) in &vhdx_jobs {
+					if let Some(id) = node {
+						untouched += 1;
+						failed_errors.push((*id, i18n::msg(Msg::RunStopped).into()));
+						log.push(&ExecutedItemLog {
+							status: "cancelled".into(),
+							action: "compact_vhdx".into(),
+							path: host.to_string_lossy().into_owned(),
+							bytes: 0,
+							error: Some("cancelled by user".into()),
+						});
+					}
+				}
+			} else if !vhdx_jobs.is_empty() {
 				let mut seen_vhdx: HashSet<String> = HashSet::new();
 				for (opt_node, vhdx_host) in vhdx_jobs {
 					let key = vhdx_host.to_string_lossy().to_ascii_lowercase();
@@ -3488,6 +3605,7 @@ impl State {
 					next_data.before = before_clone;
 					next_data.before.resize(next_data.t.len(), 0);
 					next_data.vanished = vanished_clone;
+					next_data.removed = d.removed.clone();
 					next_data.compared = compared_clone.map(|mut sizes| {
 						sizes.extend_from_slice(&next_data.t.allocated_bytes[sizes.len()..]);
 						sizes

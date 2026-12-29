@@ -12,7 +12,7 @@ use super::*;
 use unstorage_core::friendly_display_path;
 use unuit_canvas::Prepared;
 
-/// Longer lists of files say nothing more about where the space went.
+/// Bound the result even on volumes containing millions of files.
 const MOST_FILES: usize = 1000;
 const CARD_H: f32 = 86.;
 const INDENT: f32 = 16.;
@@ -28,6 +28,10 @@ pub(super) enum Listing {
 	Folders,
 	/// The largest files of the whole tree.
 	Files,
+	/// Rank descendants before applying the limit.
+	FilesIn(Id),
+	Groups,
+	Remaining,
 	/// What a search found.
 	Search,
 	/// What only the earlier record holds.
@@ -72,17 +76,27 @@ impl Data {
 		out
 	}
 
-	/// The `most` largest files below the root, in the given order.
-	pub(super) fn largest_files(&self, most: usize, col: usize, desc: bool) -> Vec<Id> {
+	/// Keep at most two batches of candidates, independent of the number of files.
+	pub(super) fn largest_files(&self, root: Id, most: usize, col: usize, desc: bool) -> Vec<Id> {
+		if most == 0 {
+			return Vec::new();
+		}
 		let t = &self.t;
-		let bytes = |n: &Id| std::cmp::Reverse(t.allocated_bytes[n.0 as usize]);
-		let mut v: Vec<Id> = (1..t.len())
-			.filter(|&i| !self.hidden[i] && t.allocated_bytes[i] > 0 && !t.first_child[i].is_some() && !t.flags[i].contains(Flags::IS_DIR))
-			.filter_map(|i| u32::try_from(i).ok().map(Id))
-			.filter(|&n| !State::is_vhdx_slack_node(self, n))
-			.collect();
+		let rank = |n: &Id| (std::cmp::Reverse(t.allocated_bytes[n.0 as usize]), n.0);
+		let mut v = Vec::new();
+		let mut cutoff = None;
+		for n in breakdown::descendants(t, root) {
+			if t.allocated_bytes[n.0 as usize] > 0 && cutoff.is_none_or(|limit| rank(&n) < limit) && breakdown::is_file(self, n) {
+				v.push(n);
+				if v.len() == most.saturating_mul(2) {
+					let (_, boundary, _) = v.select_nth_unstable_by_key(most, rank);
+					cutoff = Some(rank(boundary));
+					v.truncate(most);
+				}
+			}
+		}
 		if v.len() > most {
-			v.select_nth_unstable_by_key(most, bytes);
+			v.select_nth_unstable_by_key(most, rank);
 			v.truncate(most);
 		}
 		self.order(&mut v, col, desc);
@@ -106,7 +120,10 @@ impl State {
 		};
 		match self.listing {
 			Listing::Folders => self.rows = d.open_rows(&self.expanded, self.sort, self.desc),
-			Listing::Files => self.rows = d.largest_files(MOST_FILES, self.sort, self.desc),
+			Listing::Files => self.rows = d.largest_files(Id(0), MOST_FILES, self.sort, self.desc),
+			Listing::FilesIn(root) => self.rows = d.largest_files(root, MOST_FILES, self.sort, self.desc),
+			Listing::Groups => self.rows.clear(),
+			Listing::Remaining => self.rows = self.remaining_rows(&d),
 			Listing::Search | Listing::Gone => {}
 		}
 		let bytes = |n: Id| d.t.allocated_bytes[n.0 as usize];
@@ -117,6 +134,10 @@ impl State {
 	pub(super) fn show_listing(&mut self, listing: Listing) {
 		self.selection = Selection::default();
 		self.listing = listing;
+		if matches!(listing, Listing::FilesIn(_)) {
+			(self.sort, self.desc) = (BY_SIZE, true);
+			self.selected = None;
+		}
 		self.query.clear();
 		self.hover = None;
 		self.click = None;
@@ -182,7 +203,23 @@ impl State {
 
 	/// One step back towards the disc.
 	pub(super) fn leave_list(&mut self) {
-		if self.listing == Listing::Folders {
+		if self.listing == Listing::Search && self.search_scope.grouped() {
+			self.show_listing(Listing::Groups);
+			self.offset = self.summary.offset;
+			self.clamp();
+		} else if self.listing == Listing::Remaining {
+			self.active_tab = WorkspaceTab::Basket;
+			self.show_listing(Listing::Folders);
+		} else if self.listing == Listing::Groups || self.listing == Listing::Search {
+			let root = self.current_scope().root;
+			if root == Id(0) {
+				self.show_listing(Listing::Folders);
+			} else {
+				self.show_listing(Listing::FilesIn(root));
+			}
+		} else if let Listing::FilesIn(root) = self.listing {
+			self.show_in_folders(root);
+		} else if self.listing == Listing::Folders {
 			self.active_tab = WorkspaceTab::Disk;
 		} else {
 			self.show_listing(Listing::Folders);
@@ -190,7 +227,9 @@ impl State {
 	}
 
 	pub(super) fn count(&self) -> usize {
-		if self.listing == Listing::Gone {
+		if self.listing == Listing::Groups {
+			self.summary.len()
+		} else if self.listing == Listing::Gone {
 			self.growth_data().map_or(0, |d| d.vanished.len())
 		} else {
 			self.rows.len()
@@ -257,11 +296,15 @@ impl State {
 			self.reveal_selected();
 		}
 		self.clamp();
-		self.draw_list_switch(c, panel, &d, p);
-		if self.listing == Listing::Gone {
-			self.draw_gone_rows(c, panel, &d, p);
+		if self.listing == Listing::Groups {
+			self.draw_groups(c, panel, card, &d, p);
 		} else {
-			self.draw_list_rows(c, panel, &d, grown.is_some(), p);
+			self.draw_list_switch(c, panel, &d, p);
+			if self.listing == Listing::Gone {
+				self.draw_gone_rows(c, panel, &d, p);
+			} else {
+				self.draw_list_rows(c, panel, &d, grown.is_some(), p);
+			}
 		}
 
 		let len = self.page;
@@ -275,6 +318,9 @@ impl State {
 			self.track = Some((track, thumb));
 			self.hits.push((track, Action::Track));
 		}
+		if self.listing == Listing::Groups {
+			return;
+		}
 		draw_glass_surface(c, card, [corner; 4], self.visual_tier, false, self.effective_theme(), p);
 		self.draw_list_card(c, card, &d, p);
 	}
@@ -282,10 +328,63 @@ impl State {
 	fn draw_list_switch(&mut self, c: &mut Canvas<'_>, panel: Bounds, d: &Data, p: Palette) {
 		let y = panel.y + 6.;
 		let mut x = panel.x + 12.;
-		let mut info = if self.listing == Listing::Search {
-			draw_button(self, c, area(x, y, 96., 28.), Action::Up, i18n::msg(Msg::NavClear), false, p);
-			x += 108.;
-			i18n::fmt(Msg::ListFoundFmt, &[("q", &self.query), ("n", &disc::grouped(self.rows.len()))])
+		let mut info = if self.listing == Listing::Remaining {
+			draw_button(
+				self,
+				c,
+				area(x, y, 144., 28.),
+				Action::ShowBasket,
+				i18n::msg(Msg::ToBasketBtn),
+				false,
+				p,
+			);
+			x += 156.;
+			self.remaining_label(d)
+		} else if let Listing::FilesIn(root) = self.listing {
+			draw_button(
+				self,
+				c,
+				area(x, y, 118., 28.),
+				Action::DiscList(root),
+				i18n::msg(Msg::ScopeBack),
+				false,
+				p,
+			);
+			x += 124.;
+			draw_button(
+				self,
+				c,
+				area(x, y, 132., 28.),
+				Action::List(Listing::Files),
+				i18n::msg(Msg::ScopeEntireScan),
+				false,
+				p,
+			);
+			x += 144.;
+			for (label, action) in [
+				(Msg::Types, Action::Breakdown(root, false)),
+				(Msg::SearchHere, Action::SearchHere(root)),
+			] {
+				draw_button(self, c, area(x, y, 126., 28.), action, i18n::msg(label), false, p);
+				x += 132.;
+			}
+			let label = i18n::fmt(Msg::ScopeFilesFmt, &[("n", &disc::grouped(self.rows.len()))]);
+			let room = panel.right() - x - width_of(c, &label, 12.) - 42.;
+			let path = fit_path_middle(c, &d.path(root), 12., room.max(0.));
+			format!("{label}   {path}")
+		} else if self.listing == Listing::Search {
+			let back = if self.search_scope.grouped() { Msg::Types } else { Msg::NavClear };
+			draw_button(self, c, area(x, y, 126., 28.), Action::Up, i18n::msg(back), false, p);
+			x += 136.;
+			let label = self.search_scope.label(d);
+			let shown = fit_path_middle(c, &label, 12., 250.);
+			text(c, x, y + 5., 250., 12., p.accent, shown, 0.);
+			x += 260.;
+			if self.query.is_empty() {
+				i18n::fmt(Msg::GroupFound, &[("n", &disc::grouped(self.rows.len()))])
+			} else {
+				i18n::fmt(Msg::ListFoundFmt, &[("q", &self.query), ("n", &disc::grouped(self.rows.len()))])
+			}
 		} else {
 			let mut switches = vec![(Listing::Folders, Msg::ListFolders), (Listing::Files, Msg::ListFiles)];
 			if !d.vanished.is_empty() {
@@ -296,10 +395,20 @@ impl State {
 				draw_step_button(self, c, r, Action::List(listing), i18n::msg(label), self.listing == listing, p);
 				x += 142.;
 			}
+			draw_button(
+				self,
+				c,
+				area(x, y, 118., 28.),
+				Action::Breakdown(Id(0), false),
+				i18n::msg(Msg::Types),
+				false,
+				p,
+			);
+			x += 124.;
 			match self.listing {
 				Listing::Files => i18n::fmt(Msg::ListFilesFmt, &[("n", &disc::grouped(self.rows.len()))]),
 				Listing::Gone => i18n::msg(Msg::VanishedExplain1).to_owned(),
-				Listing::Folders | Listing::Search => {
+				Listing::Folders | Listing::Search | Listing::FilesIn(_) | Listing::Groups | Listing::Remaining => {
 					let root = friendly_display_path(&d.t.root_path);
 					let (total, free) = self.effective_volume_info(d);
 					let used = size(d.t.allocated_bytes[0]);
@@ -325,6 +434,9 @@ impl State {
 		}
 		let left = x + 8.;
 		let room = panel.right() - 16. - left;
+		if room < 30. {
+			return;
+		}
 		if self.listing == Listing::Folders && width_of(c, &info, 12.) > room {
 			let (total, free) = self.effective_volume_info(d);
 			info = if total > 0 {
@@ -517,7 +629,9 @@ impl State {
 		let tidy = disc::tidy_bytes(d, &self.tidy_nodes.1, n);
 		let flags = d.t.flags[i];
 		let dim = |m: Msg| (i18n::msg(m).to_owned(), p.dim);
-		if self.capabilities(d, n).is_cleaned {
+		if let Some(error) = self.last_exec_errors.get(&n) {
+			(error.clone(), p.rose)
+		} else if self.capabilities(d, n).is_cleaned {
 			dim(Msg::ItemCleanedBadge)
 		} else if Self::is_vhdx_slack_node(d, n) {
 			dim(Msg::InspVhdxSlackExplain)

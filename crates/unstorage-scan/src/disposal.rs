@@ -142,10 +142,28 @@ impl Seen {
 	}
 }
 
+/// A concurrently spawned child can retain the open file description until exec.
+/// Unlock explicitly before closing our handle, even on an early return.
+#[derive(Debug)]
+pub(crate) struct LockedFile(File);
+
+impl LockedFile {
+	pub(crate) fn acquire(file: File) -> Result<Self, TryLockError> {
+		file.try_lock()?;
+		Ok(Self(file))
+	}
+}
+
+impl Drop for LockedFile {
+	fn drop(&mut self) {
+		let _ = self.0.unlock();
+	}
+}
+
 /// What a complete look at an item brings along when the item is meant to go.
 #[derive(Debug, Default)]
 struct Taking {
-	locks: Vec<File>,
+	locks: Vec<LockedFile>,
 	seen: Seen,
 }
 
@@ -156,9 +174,9 @@ pub(crate) struct Disposal {
 	pub bytes: u64,
 	pub kept: Vec<KeepReason>,
 	/// Locks around the item. A build started meanwhile waits until the removal is over.
-	pub build_locks: Vec<File>,
+	pub build_locks: Vec<LockedFile>,
 	/// The same for locks inside the item. A folder cannot be renamed while they are held.
-	pub inner_locks: Vec<File>,
+	pub inner_locks: Vec<LockedFile>,
 	pub seen: Seen,
 }
 
@@ -350,7 +368,7 @@ fn keep_whole_folders_together(target: &Path, depth: usize, cutoff_unix_secs: i6
 
 /// Makes sure that `source` may leave for another drive as a whole, and tells what is part of it. The returned locks keep
 /// builds waiting meanwhile.
-pub(crate) fn check_move(source: &Path, scanned: &Scanned) -> Result<(Vec<File>, Seen), String> {
+pub(crate) fn check_move(source: &Path, scanned: &Scanned) -> Result<(Vec<LockedFile>, Seen), String> {
 	if scanned.at_unix_secs <= 0 {
 		return Err(no_scan_time());
 	}
@@ -377,14 +395,14 @@ const BUILD_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-arti
 
 /// Takes one of Cargo's locks. `None` when it does not exist or the drive knows no locks. A lock that cannot be opened,
 /// for example one of another user, may be held, so the item stays.
-fn try_build_lock(lock: &Path) -> Result<Option<File>, KeepReason> {
+fn try_build_lock(lock: &Path) -> Result<Option<LockedFile>, KeepReason> {
 	let file = match File::options().read(true).write(true).open(lock) {
 		Ok(file) => file,
 		Err(_) if fs::symlink_metadata(lock).is_err_and(|e| e.kind() == ErrorKind::NotFound) => return Ok(None),
 		Err(_) => return Err(KeepReason::Unreadable(lock.to_path_buf())),
 	};
-	match file.try_lock() {
-		Ok(()) => Ok(Some(file)),
+	match LockedFile::acquire(file) {
+		Ok(guard) => Ok(Some(guard)),
 		Err(TryLockError::WouldBlock) => Err(KeepReason::BuildRunning(lock.parent().unwrap_or(lock).to_path_buf())),
 		// Drives without file locks cannot tell; Cargo builds there without them, too.
 		Err(TryLockError::Error(e)) if knows_no_locks(&e) => Ok(None),
@@ -403,7 +421,7 @@ fn knows_no_locks(e: &std::io::Error) -> bool {
 }
 
 /// Refuses `target` while Cargo builds around it. Locks further in are taken by [`inspect_taking`] on its way.
-fn hold_locks_around(target: &Path) -> Result<Vec<File>, KeepReason> {
+fn hold_locks_around(target: &Path) -> Result<Vec<LockedFile>, KeepReason> {
 	let mut held = Vec::new();
 	for dir in target.ancestors().skip(1) {
 		for name in BUILD_LOCKS {
@@ -538,7 +556,7 @@ fn inspect_entry(
 	meta: &fs::Metadata,
 	home: Option<u64>,
 	rule: Rule,
-	locks: Option<&Mutex<Vec<File>>>,
+	locks: Option<&Mutex<Vec<LockedFile>>>,
 	inside_checked: bool,
 ) -> Result<u64, KeepReason> {
 	if device(meta) != home {
@@ -816,6 +834,22 @@ mod tests {
 		fn drop(&mut self) {
 			let _ = fs::remove_dir_all(&self.0);
 		}
+	}
+
+	#[test]
+	#[cfg(target_os = "linux")]
+	fn lock_ends_with_the_guard_even_if_a_child_still_has_the_descriptor() {
+		let fx = Fixture::new("inherited");
+		let path = fx.0.join("lock");
+		let file = File::options().create_new(true).read(true).write(true).open(&path).unwrap();
+		let guard = LockedFile::acquire(file).unwrap();
+		let inherited = guard.0.try_clone().unwrap();
+		let other = File::open(&path).unwrap();
+		assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+		drop(guard);
+		other.try_lock().unwrap();
+		drop(inherited);
+		other.unlock().unwrap();
 	}
 
 	#[test]

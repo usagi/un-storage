@@ -17,7 +17,7 @@ use unuit_ui::i18n::Catalog;
 
 macro_rules! messages {
 	($($key:ident => ($path:literal, $en:literal, $ja:literal),)*) => {
-		#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+		#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 		pub enum Msg { $($key,)* }
 		const ITEMS: &[(Msg, &str, &str, &str)] = &[$((Msg::$key, $path, $en, $ja),)*];
 	};
@@ -180,6 +180,16 @@ messages! {
 
 	// Step 3 Workspace: Cleanup Basket & Liberation Studio (`③ お掃除バスケット`)
 	ConfirmTitleFmt => ("cfm.title_fmt", "Basket  ·  %{n} items  ·  Ready %{size}", "バスケット %{n} 件　実行可能 %{size}"),
+	GoalEdit => ("goal.edit", "Free space target", "目標空き容量"),
+	GoalApply => ("goal.apply", "Apply", "設定"),
+	GoalHint => ("goal.hint", "Target free space, e.g. 50 GiB or 500 MB. Leave blank to clear.", "目標の空き容量を入力（例 50 GiB、500 MB）。空欄で解除"),
+	GoalInvalid => ("goal.invalid", "Enter a positive whole number and unit within the drive size. The default is GiB.", "ドライブ容量以内の正の整数と単位を入力してください。単位の省略時は GiB です。"),
+	GoalLine => ("goal.line", "Target %{goal}   ·   Shortfall   ·   now %{now}   →   after cleanup %{after}   →   after release %{later}", "目標 %{goal}   ·   不足分　現在 %{now}　→　実行直後 %{after}　→　預かり解放後 %{later}"),
+	GoalMet => ("goal.met", "Target reached", "達成"),
+	ReviewLeft => ("report.left", "Review items", "残りを確認"),
+	RemainingItems => ("report.remaining", "%{n} items to check   ·   %{size} at scan time. Select a row for the reason.", "要確認 %{n} 件   ·   走査時の占有量 %{size}。行を選ぶと理由を確認できます。"),
+	RunStopped => ("report.stop", "Skipped because the operation was stopped.", "中断したため未処理です。"),
+	NoMeasurement => ("report.unknown", "Free space change unavailable", "空き容量の変化は測定できませんでした"),
 	GainTiming => ("basket.timing", "Est. now +%{now}   ·   After 7 days +%{later} more", "空きの見込み　実行直後 ＋%{now}　·　7 日後にさらに ＋%{later}"),
 	GuestSeparate => ("basket.guest", "   ·   WSL only %{size}", "　·　WSL 内のみ %{size}"),
 	FreeTimeline => ("basket.timeline", "Free space   %{free} now   →   %{after} immediately   →   %{later} after release", "空き容量　現在 %{free}　→　実行直後 %{after}　→　預かり解放後 %{later}"),
@@ -384,6 +394,29 @@ messages! {
 	ListFiles => ("list.files", "Largest Files", "大きいファイル"),
 	ListGone => ("list.gone", "What Went Away", "消えた物"),
 	ListTotalsFmt => ("list.totals", "%{root}   %{used} listed  ·  %{free} free", "%{root}   一覧の合計 %{used}  ·  空き %{free}"),
+	SortingRows => ("list.sorting", "Sorting results", "検索結果を並べ替えています"),
+	GroupFound => ("types.results", "%{n} files", "ファイル %{n} 件"),
+	GroupFooter => ("types.footer", "Select a row for details  ·  Ctrl+F to search  ·  Esc to go back", "行を選んで内訳を表示  ·  Ctrl+F で検索  ·  Esc で戻る"),
+	GoalAlreadyMet => ("goal.already", "Free space target of %{goal} reached", "目標の空き容量 %{goal} を達成しました"),
+	Types => ("list.types", "File types", "種類別の容量"),
+	KindGroup => ("types.kind", "Category", "種類"),
+	ExtGroup => ("types.ext", "Extension", "拡張子"),
+	TypeCount => ("types.count", "Files", "ファイル数"),
+	TypeChange => ("types.change", "Change", "前回比"),
+	NoExt => ("types.none", "No extension", "拡張子なし"),
+	KindImage => ("types.images", "Images", "画像"),
+	KindAudio => ("types.audio", "Audio", "音声"),
+	KindDocs => ("types.docs", "Documents", "文書"),
+	KindBuild => ("types.build", "Programs & libraries", "プログラム・ライブラリ"),
+	KindDisk => ("types.disk", "Disk images", "ディスクイメージ"),
+	KindOther => ("types.other", "Other", "その他"),
+	SearchHere => ("list.find_here", "Search here", "この中を検索"),
+	TypesTotal => ("types.total", "%{n} groups   ·   %{size} allocated", "%{n} 分類   ·   占有量 %{size}"),
+	TypesHint => ("types.hint", "Includes all visible files in this folder and its subfolders. Choose a row to see files, then search or add them to the Basket.", "下の階層も含め、表示できるファイルをすべて集計しています。行を選ぶと内訳を検索したり、バスケットに入れたりできます。"),
+	ScopeFiles => ("list.scope", "Largest files here", "この中の大きいファイル"),
+	ScopeBack => ("list.scope_back", "To folder", "フォルダーへ"),
+	ScopeEntireScan => ("list.scope_all", "Entire scan", "走査範囲全体へ"),
+	ScopeFilesFmt => ("list.scope_n", "Top %{n} files in", "大きいファイル 上位 %{n} 件"),
 	ListFilesFmt => ("list.files_n", "The %{n} largest files, wherever they are", "フォルダーをまたいで、大きいファイル %{n} 件"),
 	ListFoundFmt => ("list.found", "%{n} found for \"%{q}\"", "「%{q}」で %{n} 件見つかりました"),
 	ListGrewFmt => ("list.grew", "Change in %{age}", "%{age}の増減"),

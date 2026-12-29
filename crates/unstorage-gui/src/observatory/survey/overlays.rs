@@ -276,11 +276,13 @@ impl State {
 		let ready_count = plan.items.iter().filter(|i| i.is_executable()).count();
 		let (vol_total, free_now) = self.effective_volume_info(&d);
 
-		let hero = area(panel.x + 14., panel.y + 12., panel.w - 28., 78.);
+		let target = self.free_goal.filter(|_| vol_total > 0);
+		let extra = if target.is_some() { 22. } else { 0. };
+		let hero = area(panel.x + 14., panel.y + 12., panel.w - 28., 78. + extra);
 		let hero_radii = if tier >= 3 { [6., 24., 6., 6.] } else { [8.; 4] };
 		draw_glass_surface(c, hero, hero_radii, tier, true, eff_theme, p);
 		if tier >= 2 && ready_bytes > 0 {
-			let aura_a = if eff_theme == 2 { 0.10 } else { 0.16 };
+			let aura_a = if eff_theme == Theme::MidnightSun { 0.10 } else { 0.16 };
 			let _ = c.clipped(hero, |cv| {
 				cv.radial_gradient(hero.x + 140., hero.y + 38., 250., 76., p.mint, aura_a, p.panel, 0.);
 			});
@@ -294,11 +296,35 @@ impl State {
 
 		let estimate = recovery::Estimate::executable(&plan);
 		let (gain, later) = estimate.gains(direct_delete);
+		if vol_total > 0 && self.job.is_none() {
+			draw_button(
+				self,
+				c,
+				area(hero.right() - 168., hero.y + 24., 154., 28.),
+				Action::EditGoal,
+				i18n::msg(Msg::GoalEdit),
+				target.is_some(),
+				p,
+			);
+		}
+		if let Some(goal) = target {
+			let line = recovery::goal_line(goal, free_now, (gain, later));
+			text(
+				c,
+				hero.x + 16.,
+				hero.y + 52.,
+				hero.w - 32.,
+				12.,
+				if free_now >= goal { p.mint } else { p.accent },
+				line,
+				0.,
+			);
+		}
 		if !plan.items.is_empty() {
 			let timing = estimate.label(direct_delete);
-			text(c, hero.x + 16., hero.y + 30., hero.w - 32., 13.5, p.mint, timing, 0.);
+			text(c, hero.x + 16., hero.y + 30., hero.w - 196., 13.5, p.mint, timing, 0.);
 		}
-		if !plan.items.is_empty() && vol_total > 0 {
+		if vol_total > 0 {
 			let after = free_now.saturating_add(gain).min(vol_total);
 			let released = after.saturating_add(later).min(vol_total);
 			let timeline = i18n::fmt(
@@ -307,7 +333,7 @@ impl State {
 			);
 			text(c, hero.x + 360., hero.y + 8., hero.w - 376., 12., p.ink, timeline, 1.);
 			let grid = PixelGrid::new(c.geometry().2);
-			let raw_gauge = area(hero.x + 16., hero.y + 56., hero.w - 32., 12.);
+			let raw_gauge = area(hero.x + 16., hero.y + 56. + extra, hero.w - 32., 12.);
 			let gauge = grid.map_or(raw_gauge, |g| g.snap(raw_gauge));
 			c.rect(gauge, 6., p.bg, 0.);
 			let vtot = vol_total.max(1) as f32;
@@ -338,7 +364,7 @@ impl State {
 						radii,
 						if tier >= 3 { 5. } else { 3. },
 						p.mint,
-						if eff_theme == 2 { 0.16 } else { 0.28 },
+						if eff_theme == Theme::MidnightSun { 0.16 } else { 0.28 },
 					);
 					c.rect_radii_gradient(gain_r, radii, p.mint, mix_rgb(p.mint, 0x00ff_ffff, 0.22), 0., 1.);
 				}
@@ -372,7 +398,10 @@ impl State {
 
 			let mut deltas = Vec::new();
 			if let (Some(fb), Some(fa)) = (rep.free_before, rep.free_after) {
-				deltas.push(i18n::fmt(Msg::ReportFreeDeltaFmt, &[("before", &size(fb)), ("after", &size(fa))]));
+				let measurement = i18n::fmt(Msg::ReportFreeDeltaFmt, &[("before", &size(fb)), ("after", &size(fa))]);
+				deltas.push(format!("{measurement} ({})", super::draw::signed(i128::from(fa) - i128::from(fb))));
+			} else {
+				deltas.push(i18n::msg(Msg::NoMeasurement).to_owned());
 			}
 			if let (Some(vb), Some(va)) = (rep.vhdx_before, rep.vhdx_after) {
 				deltas.push(i18n::fmt(Msg::ReportVhdxDeltaFmt, &[("before", &size(vb)), ("after", &size(va))]));
@@ -416,6 +445,18 @@ impl State {
 					false,
 					p,
 				);
+				if has_fail && !self.last_exec_errors.is_empty() {
+					rx -= 116.;
+					draw_button(
+						self,
+						c,
+						area(rx, btn_y, 110., 30.),
+						Action::ReviewRemaining,
+						i18n::msg(Msg::ReviewLeft),
+						false,
+						p,
+					);
+				}
 				if rep.held_bytes > 0 {
 					rx -= 118.;
 					draw_button(
@@ -1420,6 +1461,9 @@ impl State {
 			items.push((Action::StageArchive(cm.node), i18n::msg(Msg::CtxMoveDrive), false));
 		}
 		if d.dir(cm.node) && d.t.first_child[cm.node.0 as usize].is_some() {
+			items.push((Action::Breakdown(cm.node, false), i18n::msg(Msg::Types), false));
+			items.push((Action::SearchHere(cm.node), i18n::msg(Msg::SearchHere), false));
+			items.push((Action::List(Listing::FilesIn(cm.node)), i18n::msg(Msg::ScopeFiles), false));
 			items.push((Action::DiscOpen(cm.node), i18n::msg(Msg::CtxOnDisc), false));
 		}
 		if d.is_unexpanded_vhdx(cm.node) {

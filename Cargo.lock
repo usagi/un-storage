@@ -1561,10 +1561,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "un-packagemanager"
-version = "2.2.0"
+name = "un-artdesign-theme"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "928447077a1b7561471046be483f8c16d3158a08e013feff1bb1c4d0bfed8a59"
+checksum = "b95ce7828b3009ff3e94e60010fbf1ef621d5ff36235f2eb46669368b2500a01"
+dependencies = [
+ "unuit",
+]
+
+[[package]]
+name = "un-packagemanager"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de008df3acb17ab214585744058c4ffe38065603dcbe52016912b76bca14880f"
 dependencies = [
  "serde_json",
  "sha2",
@@ -1590,7 +1599,7 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unstorage-cli"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "unstorage-core",
  "unstorage-gui",
@@ -1601,19 +1610,20 @@ dependencies = [
 
 [[package]]
 name = "unstorage-core"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "lz4_flex",
 ]
 
 [[package]]
 name = "unstorage-gui"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "arboard",
  "chrono",
  "serde_json",
  "softbuffer",
+ "un-artdesign-theme",
  "un-packagemanager",
  "unstorage-core",
  "unstorage-scan",
@@ -1625,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "unstorage-mcp"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "serde_json",
  "unstorage-core",
@@ -1634,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "unstorage-scan"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "serde_json",
  "unstorage-core",
@@ -1643,15 +1653,15 @@ dependencies = [
 
 [[package]]
 name = "unuit"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e4506cacf5857d5ff4f7ff3ef9a10a23513aae6cb20e8223c5c99007d6d1a26"
+checksum = "9780a281d80a919427962577a500dcccc60af88689c0d1c430c520ed566e23f1"
 
 [[package]]
 name = "unuit-canvas"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e51292cce5fb61dc44879a1dff793fec827688bfde6b1a3303aa0eb1b350472"
+checksum = "7182102bd95d49561c70154ee0ffb883b22a0b9e3c2064a91263967924fd6a70"
 dependencies = [
  "ab_glyph_rasterizer",
  "read-fonts",
@@ -1671,9 +1681,9 @@ dependencies = [
 
 [[package]]
 name = "unuit-ui"
-version = "4.0.0"
+version = "4.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88e4203c1378c7ba7170391649f601832d558260da7813d71d0ffa9983e2f22c"
+checksum = "77b138de148925a6c28e1e367d98c7830f572b08f919a33f915d179e077c0c10"
 dependencies = [
  "toml",
  "unuit",

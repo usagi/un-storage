@@ -2,6 +2,17 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.1.0] - 2026-12-29
+
+- **Explore a folder.** See its largest files across subfolders, group by type or extension, and compare counts, allocated space and changes. Search within the current scope and add selected files to the Basket.
+- **Set a free space target.** Check how much space you still need now, after cleanup and after custody ends. Setting a target never triggers deletion.
+- **Review the result.** Compare measured free space before and after cleanup. Inspect unfinished items and see why they stayed. Changed files no longer contribute stale estimates to the execution plan.
+- **Reliability.** Release custody and build locks explicitly when other processes are starting. Correct the Linux package launch entry and block startup during interrupted updates on both platforms.
+
+## [1.0.2] - 2026-12-29
+
+- Serialize restore and automatic release for each item in custody. Keep items that could not return to their original location. Cancel pending actions when the custody list changes.
+
 ## [1.0.1] - 2026-12-28
 
 - **Disk** now lets you put a selected file or folder in the Basket directly, even when there is no automatic suggestion. Use the button, Space or the context menu. Copy Path now follows the selection on the disc.

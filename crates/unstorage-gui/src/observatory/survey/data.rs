@@ -258,6 +258,7 @@ pub(in crate::observatory) struct Data {
 	/// See [`Record::allocated_bytes`].
 	pub estimated_total: u64,
 	pub vanished: Vec<(Id, String, u64)>,
+	pub removed: Arc<HashMap<(Id, String), u64>>,
 	pub denied: usize,
 	pub hidden: Vec<bool>,
 	pub earlier: Option<i64>,
@@ -307,6 +308,7 @@ impl Data {
 			before: vec![],
 			compared: None,
 			vanished: vec![],
+			removed: Arc::default(),
 			denied,
 			hidden,
 			earlier: None,
@@ -335,6 +337,7 @@ impl Data {
 			compared: self.compared.clone(),
 			estimated_total: self.estimated_total,
 			vanished: self.vanished.clone(),
+			removed: self.removed.clone(),
 			denied: self.denied,
 			hidden: self.hidden.clone(),
 			earlier: self.earlier,
@@ -351,6 +354,7 @@ impl Data {
 			compared: None,
 			estimated_total: self.estimated_total,
 			vanished: vec![],
+			removed: Arc::default(),
 			denied: self.denied,
 			hidden: self.hidden.clone(),
 			earlier: None,
@@ -386,6 +390,7 @@ impl Data {
 		prev[0] = Id(0);
 		let mut table = HashMap::new();
 		let mut unknown = Vec::new();
+		let mut removed = HashMap::new();
 		let mut uncertain = vec![false; t.len()];
 		m.phase(2, t.len());
 
@@ -418,6 +423,7 @@ impl Data {
 			for (name, v) in table.drain() {
 				if !old.flags[v.0 as usize].contains(Flags::IS_SENSITIVE_DIR) {
 					self.vanished.push((parent, name.to_owned(), was_bytes[v.0 as usize]));
+					super::breakdown::record_removed(&mut removed, old, &was_bytes, parent, v, m)?;
 				}
 			}
 			if table.capacity() > 8192 {
@@ -440,6 +446,7 @@ impl Data {
 				self.before[i] = now_bytes[i];
 			}
 		}
+		self.removed = Arc::new(removed);
 		self.vanished.sort_unstable_by_key(|item| std::cmp::Reverse(item.2));
 		Ok(())
 	}
@@ -447,6 +454,9 @@ impl Data {
 	pub fn name(&self, id: Id) -> &str {
 		if self.hidden[id.0 as usize] {
 			if i18n::is_ja() { "[非表示]" } else { "[Redacted]" }
+		} else if self.t.category[id.0 as usize] == ReclaimCategory::VirtualDiskSlack && self.t.node_name(id) == "[vhdx-unreclaimed-slack]"
+		{
+			i18n::msg(Msg::StateVhdxSlack)
 		} else {
 			self.t.node_name(id)
 		}
@@ -493,29 +503,45 @@ impl Data {
 	}
 
 	/// Everything whose name holds `q`, in the given order.
+	#[cfg(test)]
 	pub fn search(&self, q: &str, col: usize, desc: bool, m: &Meter) -> Result<Vec<Id>, String> {
+		self.search_in(q, col, desc, m, &super::breakdown::Scope::default())
+	}
+
+	pub(super) fn search_in(&self, q: &str, col: usize, desc: bool, m: &Meter, scope: &super::breakdown::Scope) -> Result<Vec<Id>, String> {
 		let t = &self.t;
 		let filters = super::filters::Filters::parse(q)?;
-		let mut hits = vec![false; t.segments.len()];
-		m.phase(3, t.segments.len() + t.len());
-		for (symbol, name) in t.segments.iter() {
-			if symbol.0 % 8192 == 0 {
-				m.done.store(symbol.0 as usize, Relaxed);
-				m.check()?;
+		let count = t.descendant_count[scope.root.0 as usize] as usize;
+		let matches_name = |name: &str| scope.accepts_name(name) && filters.matches_name(&name.to_lowercase());
+		let mut hits = Vec::new();
+		// A small folder must not pay for matching every name on the drive.
+		if count >= t.segments.len() {
+			hits.resize(t.segments.len(), false);
+			m.phase(3, hits.len() + count);
+			for (symbol, name) in t.segments.iter() {
+				if symbol.0 % 8192 == 0 {
+					m.done.store(symbol.0 as usize, Relaxed);
+					m.check()?;
+				}
+				hits[symbol.0 as usize] = matches_name(name);
 			}
-			hits[symbol.0 as usize] = filters.matches_name(&name.to_lowercase());
+		} else {
+			m.phase(3, count);
 		}
 		let mut out = Vec::new();
-		for (i, s) in t.name.iter().enumerate().skip(1) {
-			if i % 16384 == 0 {
+		for (step, n) in super::breakdown::descendants(t, scope.root).enumerate() {
+			let i = n.0 as usize;
+			let s = t.name[i];
+			if step % 16384 == 0 {
 				m.check()?;
-				m.done.store(i + t.segments.len(), Relaxed);
+				m.done.store(step + hits.len(), Relaxed);
 			}
 			if !self.hidden[i]
-				&& hits[s.0 as usize]
+				&& hits.get(s.0 as usize).copied().unwrap_or_else(|| matches_name(t.node_name(n)))
+				&& (!scope.grouped() || super::breakdown::is_file(self, n))
 				&& filters.matches(t.flags[i].contains(Flags::IS_DIR), t.allocated_bytes[i], t.mtime_unix_secs[i])
 			{
-				out.push(Id(u32::try_from(i).map_err(|e| e.to_string())?));
+				out.push(n);
 			}
 		}
 		m.check()?;

@@ -52,101 +52,49 @@ pub(super) struct Palette {
 }
 
 impl Palette {
-	pub const fn for_theme(theme: usize) -> Self {
-		match theme {
-			// Twilight plum
-			1 => Self {
-				bg: 0x0021_1831,
-				panel: 0x002a_2040,
-				raised: 0x0035_2950,
-				ink: 0x00ff_f3de,
-				dim: 0x00dd_d0e6,
-				accent: 0x00ff_ce46,
-				on: 0x0028_1622,
-				sel: 0x0041_3264,
-				edge: 0x005c_4a80,
-				edge_hi: 0x00ca_b0ea,
-				hairline: 0x00ea_c46d,
-				hatch: 0x008b_74aa,
-				star: 0x00ff_ce46,
-				glow_a: 0x003b_6a9c,
-				glow_b: 0x009c_4582,
-				glow_c: 0x0076_5638,
-				glow_strength: 72,
-				panel_alpha: 194,
-				gk_socket: 0x005e_2f24,
-				gk_top: 0x00ff_ecb3,
-				gk_bot: 0x00f4_ba58,
-				gk_spec: 0x00ff_f8de,
-				gk_bevel: 0x00c2_7728,
-				gk_tick: 0x008a_4718,
-				gk_ink: 0x0028_1622,
-				blue: 0x00c3_adff,
-				rose: 0x00ff_adbf,
-				mint: 0x0076_ecc4,
+	pub const fn for_theme(theme: Theme) -> Self {
+		let surface = theme.base();
+		let sky = theme.atmosphere();
+		let craft = theme.craft();
+		let key = theme.gold_key();
+		// Storage uses these colors for occupied space, warnings and reclaimable space.
+		let (blue, rose, mint) = match theme {
+			Theme::AnnularEclipse => (0x009c_b9f2, 0x00ff_8f8f, 0x006e_e7c8),
+			Theme::LunarEclipse => (0x00c3_adff, 0x00ff_adbf, 0x0076_ecc4),
+			Theme::MidnightSun => (0x003f_68a8, 0x00a6_2c4d, 0x0015_7a5e),
+		};
+		Self {
+			bg: sky.base,
+			panel: craft.panel,
+			raised: craft.panel_raised,
+			ink: surface.text,
+			dim: surface.secondary,
+			accent: craft.selection_bar,
+			on: match theme {
+				Theme::MidnightSun => craft.panel,
+				Theme::AnnularEclipse | Theme::LunarEclipse => key.ink,
 			},
-			// Pure daylight (zero purple cast)
-			2 => Self {
-				bg: 0x00fa_f3ea,
-				panel: 0x00ff_fbf4,
-				raised: 0x00f7_f2ea,
-				ink: 0x0016_1b33,
-				dim: 0x0053_506a,
-				accent: 0x009e_5610,
-				on: 0x00ff_fbf4,
-				sel: 0x00f8_ebda,
-				edge: 0x00d1_c3b0,
-				edge_hi: 0x00ff_ffff,
-				hairline: 0x00c4_8b47,
-				hatch: 0x009c_a8b8,
-				star: 0x009e_5610,
-				glow_a: 0x00ff_d7a3,
-				glow_b: 0x00bd_e0ff,
-				glow_c: 0x00ff_e8c2,
-				glow_strength: 86,
-				panel_alpha: 200,
-				gk_socket: 0x0069_3c11,
-				gk_top: 0x00ff_eaa4,
-				gk_bot: 0x00f2_b548,
-				gk_spec: 0x00ff_f8de,
-				gk_bevel: 0x007a_4a16,
-				gk_tick: 0x008f_4c16,
-				gk_ink: 0x0024_1409,
-				blue: 0x003f_68a8,
-				rose: 0x00a6_2c4d,
-				mint: 0x0015_7a5e,
-			},
-			// Deep observatory dark
-			_ => Self {
-				bg: 0x000b_1020,
-				panel: 0x0012_1a2e,
-				raised: 0x0019_243e,
-				ink: 0x00ff_f6e7,
-				dim: 0x00c1_c5db,
-				accent: 0x00ff_cf39,
-				on: 0x001d_1216,
-				sel: 0x001d_2b48,
-				edge: 0x0031_4568,
-				edge_hi: 0x0082_9ec9,
-				hairline: 0x00d9_ad54,
-				hatch: 0x0056_6b92,
-				star: 0x00ff_cf39,
-				glow_a: 0x0016_4d73,
-				glow_b: 0x001f_3668,
-				glow_c: 0x006b_4f1f,
-				glow_strength: 54,
-				panel_alpha: 194,
-				gk_socket: 0x005e_3015,
-				gk_top: 0x00ff_e8ac,
-				gk_bot: 0x00f2_b54d,
-				gk_spec: 0x00ff_f6d7,
-				gk_bevel: 0x00b8_6d22,
-				gk_tick: 0x008f_4c16,
-				gk_ink: 0x001d_1216,
-				blue: 0x009c_b9f2,
-				rose: 0x00ff_8f8f,
-				mint: 0x006e_e7c8,
-			},
+			sel: craft.selection_fill,
+			edge: craft.edge,
+			edge_hi: craft.edge_highlight,
+			hairline: sky.header_hairline,
+			hatch: sky.hatch,
+			star: sky.star,
+			glow_a: sky.glow_a,
+			glow_b: sky.glow_b,
+			glow_c: sky.glow_c,
+			glow_strength: sky.glow_strength,
+			panel_alpha: craft.panel_alpha,
+			gk_socket: key.socket,
+			gk_top: key.face_top,
+			gk_bot: key.face_bottom,
+			gk_spec: key.specular,
+			gk_bevel: key.bevel,
+			gk_tick: key.tick,
+			gk_ink: key.ink,
+			blue,
+			rose,
+			mint,
 		}
 	}
 }
@@ -183,7 +131,7 @@ pub(super) fn paint_atmosphere_layer(c: &mut Canvas<'_>, w: f32, h: f32, tier: u
 	c.radial_gradient(w * 0.62, h * 0.88, w * 0.60, h * 0.54, p.glow_c, base_a * 0.95, p.bg, 0.);
 }
 
-pub(super) fn draw_glass_surface(c: &mut Canvas<'_>, r: Bounds, radii: [f32; 4], tier: u8, hero: bool, theme: usize, p: Palette) {
+pub(super) fn draw_glass_surface(c: &mut Canvas<'_>, r: Bounds, radii: [f32; 4], tier: u8, hero: bool, theme: Theme, p: Palette) {
 	if tier <= 1 {
 		c.rect(r, radii[0], p.panel, 0.);
 		c.rect(r, radii[0], p.edge, 1.);
@@ -193,7 +141,7 @@ pub(super) fn draw_glass_surface(c: &mut Canvas<'_>, r: Bounds, radii: [f32; 4],
 	c.rect_radii_alpha(r, radii, p.panel, alpha, 0.);
 	// Only apply per-pixel 135-deg sheen gradient on focal Hero/Dock cards to keep giant container panels fast on CPU.
 	if hero && tier >= 3 {
-		let sheen_a = if theme == 2 { 0.16 } else { 0.085 };
+		let sheen_a = if theme == Theme::MidnightSun { 0.16 } else { 0.085 };
 		c.rect_radii_gradient(r, radii, p.edge_hi, p.panel, 135., sheen_a);
 	}
 	c.rect_radii_alpha(r, radii, p.edge, if tier >= 3 { 0.92 } else { 0.85 }, 1.);
@@ -225,8 +173,12 @@ pub(super) fn draw_glass_surface(c: &mut Canvas<'_>, r: Bounds, radii: [f32; 4],
 	}
 }
 
-pub(super) fn draw_scrim(c: &mut Canvas<'_>, w: f32, h: f32, theme: usize) {
-	let px = [if theme == 2 { 0x001b_142e_u32 } else { 0x0006_0914_u32 }];
+pub(super) fn draw_scrim(c: &mut Canvas<'_>, w: f32, h: f32, theme: Theme) {
+	let px = [if theme == Theme::MidnightSun {
+		0x001b_142e_u32
+	} else {
+		0x0006_0914_u32
+	}];
 	if let Ok(rgb) = Rgb::new(&px, 1, 1, 1) {
 		let _ = c.blit(rgb, area(0., 0., w, h), 174);
 	}
@@ -402,7 +354,7 @@ pub(super) fn draw_button(s: &mut State, c: &mut Canvas<'_>, r: Bounds, a: Actio
 				area(draw_r.x + 2., draw_r.y + 1., (draw_r.w - 4.).max(1.), 1.),
 				[radius * 0.4, radius * 0.4, 0., 0.],
 				0x00ff_ffff,
-				if s.effective_theme() == 2 { 0.24 } else { 0.34 },
+				if s.effective_theme() == Theme::MidnightSun { 0.24 } else { 0.34 },
 				0.,
 			);
 		}
@@ -555,7 +507,7 @@ pub(super) fn draw_mint_cta(s: &mut State, c: &mut Canvas<'_>, r: Bounds, a: Act
 				[rad; 4],
 				if hot { 6. } else { 3.5 },
 				p.gk_bot,
-				if s.effective_theme() == 2 { 0.14 } else { 0.24 },
+				if s.effective_theme() == Theme::MidnightSun { 0.14 } else { 0.24 },
 			);
 			c.rect_radii_alpha(socket, [rad; 4], p.gk_socket, 0.95, 0.);
 		}
@@ -600,14 +552,14 @@ pub(super) fn draw_mint_cta(s: &mut State, c: &mut Canvas<'_>, r: Bounds, a: Act
 	);
 }
 
-fn draw_brand_icon(c: &mut Canvas<'_>, r: Bounds, theme: usize, tier: u8, p: Palette) {
+fn draw_brand_icon(c: &mut Canvas<'_>, r: Bounds, theme: Theme, tier: u8, p: Palette) {
 	if tier >= 2 {
 		c.glow_radii(
 			r,
 			[7.; 4],
 			if tier >= 3 { 5. } else { 3.5 },
 			p.hairline,
-			if theme == 2 { 0.16 } else { 0.24 },
+			if theme == Theme::MidnightSun { 0.16 } else { 0.24 },
 		);
 	}
 	let _ = c.blit_rgba(APP_ICON_64_RGBA, 64, 64, r, 255);
@@ -732,6 +684,7 @@ impl State {
 				Find => (i18n::msg(Msg::EditFindBtn), i18n::msg(Msg::EditFindHint)),
 				Save => (i18n::msg(Msg::EditSaveBtn), i18n::msg(Msg::EditSaveHint)),
 				Compare => (i18n::msg(Msg::EditDiffBtn), i18n::msg(Msg::EditDiffHint)),
+				Action::EditGoal => (i18n::msg(Msg::GoalApply), i18n::msg(Msg::GoalHint)),
 				EditArchiveDest => (i18n::msg(Msg::EditArchiveBtn), i18n::msg(Msg::EditArchiveHint)),
 				_ => (i18n::msg(Msg::EditLoadBtn), i18n::msg(Msg::EditLoadHint)),
 			};
@@ -941,7 +894,8 @@ impl State {
 			i18n::msg(Msg::FooterHintDisc)
 		} else if self.active_tab == WorkspaceTab::Explorer {
 			i18n::msg(match self.listing {
-				Listing::Folders | Listing::Files => Msg::FooterHintList,
+				Listing::Folders | Listing::Files | Listing::FilesIn(_) | Listing::Remaining => Msg::FooterHintList,
+				Listing::Groups => Msg::GroupFooter,
 				Listing::Search => Msg::FooterHintSearch,
 				Listing::Gone => Msg::FooterHintMissing,
 			})
@@ -1024,7 +978,7 @@ impl State {
 										radii,
 										if tier >= 3 { 4.5 } else { 3. },
 										p.mint,
-										if eff_theme == 2 { 0.16 } else { 0.28 },
+										if eff_theme == Theme::MidnightSun { 0.16 } else { 0.28 },
 									);
 									c.rect_radii_gradient(gain_r, radii, p.mint, mix_rgb(p.mint, 0x00ff_ffff, 0.22), 0., 1.);
 								}
@@ -1089,6 +1043,10 @@ impl State {
 		// After the tabs, because each of them starts by discarding what can be clicked below the top bar.
 		self.draw_refresh_status(c, w, status_y, p);
 
+		if self.editing == Some(Action::EditGoal) {
+			self.hits.retain(|(_, a)| matches!(a, Submit | Close));
+			self.track = None;
+		}
 		if self.editing == Some(Find) {
 			self.hits.retain(|(_, a)| matches!(a, Submit | Close));
 			self.track = None;
@@ -1105,7 +1063,23 @@ impl State {
 				draw_button(self, c, area(x, 58., width, 30.), Action::FilterPreset(preset), label, false, p);
 				x += width + 10.;
 			}
-			text(c, 18., 94., w - 36., 12., p.ink, i18n::msg(Msg::FilterHint), 0.);
+			if let Some(d) = &self.data
+				&& self.find_scope != breakdown::Scope::default()
+			{
+				let caption = fit_path_middle(c, &self.find_scope.label(d), 12., w - 230.);
+				text(c, 18., 94., w - 230., 12., p.accent, caption, 0.);
+				draw_button(
+					self,
+					c,
+					area(w - 184., 90., 166., 28.),
+					Action::SearchAll,
+					i18n::msg(Msg::ScopeEntireScan),
+					false,
+					p,
+				);
+			} else {
+				text(c, 18., 94., w - 36., 12., p.ink, i18n::msg(Msg::FilterHint), 0.);
+			}
 		}
 
 		// ── Floating Right-Click Context Menu ──

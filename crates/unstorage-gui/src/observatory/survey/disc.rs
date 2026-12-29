@@ -92,7 +92,7 @@ pub(super) struct Disc {
 	generation: u64,
 }
 
-type LayerKey = (usize, usize, u64, Option<Id>, Option<Id>);
+type LayerKey = (usize, Theme, u64, Option<Id>, Option<Id>);
 
 impl Disc {
 	pub(super) fn root(&self) -> Id {
@@ -419,23 +419,23 @@ struct Paint {
 }
 
 impl Paint {
-	const fn for_theme(theme: usize, p: Palette) -> Self {
+	const fn for_theme(theme: Theme, p: Palette) -> Self {
 		let (hues, system, quiet, gold, hole) = match theme {
-			1 => (
+			Theme::LunarEclipse => (
 				[0x00cf_a5ec, 0x00a9_9df0, 0x00e3_a9d8, 0x009a_b0ee],
 				0x0066_5a86,
 				0x0049_3d68,
 				[0x00ff_e9a8, 0x00f3_ae42],
 				0x0030_2450,
 			),
-			2 => (
+			Theme::MidnightSun => (
 				[0x00b3_a4ea, 0x009f_b2ea, 0x00cf_ade6, 0x0095_c0e4],
 				0x00b4_adbf,
 				0x00d5_ccc6,
 				[0x00ff_e19a, 0x00ee_a93c],
 				0x00ff_fbf4,
 			),
-			_ => (
+			Theme::AnnularEclipse => (
 				[0x00a9_9be8, 0x008f_9ae6, 0x00bb_a6ee, 0x0083_a5e2],
 				0x004a_5378,
 				0x0030_3a60,
@@ -902,7 +902,11 @@ impl State {
 		}
 		let hole = radius * HOLE * 2. - 26.;
 		let line = |c: &mut Canvas<'_>, dy: f32, pt: f32, ink: u32, s: &str| text(c, cx - hole / 2., cy + dy, hole, pt, ink, s, 0.5);
-		let gold = if self.effective_theme() == 2 { p.accent } else { 0x00ff_e0a0 };
+		let gold = if self.effective_theme() == Theme::MidnightSun {
+			p.accent
+		} else {
+			0x00ff_e0a0
+		};
 		let k = (radius / 320.).clamp(0.72, 1.15);
 		if let Some(free) = disc.model.slices.first().filter(|s| s.part == Part::Free) {
 			line(c, -52. * k, 13. * k, p.dim, i18n::msg(Msg::DiscFree));
@@ -1180,7 +1184,11 @@ impl State {
 			at += self.draw_growth_step(c, area(at, y, (tw * 0.40).clamp(180., 220.), 38.), d, index, !calm, p);
 		}
 		if review {
-			let bw = (tw * 0.46).clamp(190., 236.);
+			let bw = if can_open {
+				(tw - 336.).clamp(166., 236.)
+			} else {
+				(tw * 0.46).clamp(190., 236.)
+			};
 			let r = area(at, y, bw, 38.);
 			if calm {
 				draw_button(self, c, r, Action::DiscReview(n), i18n::msg(Msg::DiscReviewBtn), false, p);
@@ -1190,18 +1198,30 @@ impl State {
 			at += bw + 10.;
 		}
 		if can_open {
-			let area_open = area(at, y, 112., 38.);
+			let area_open = area(at, y, 98., 38.);
 			if review || offer.is_some() || calm {
 				draw_button(self, c, area_open, Action::DiscOpen(n), i18n::msg(Msg::DiscOpenBtn), false, p);
 			} else {
 				draw_mint_cta(self, c, area_open, Action::DiscOpen(n), i18n::msg(Msg::DiscOpenBtn), p);
 			}
-			at += 122.;
+			at += 108.;
+		}
+		if can_open && card.right() - 20. - at >= 218. {
+			draw_quiet_button(
+				self,
+				c,
+				area(at, y + 3., 126., 32.),
+				Action::List(Listing::FilesIn(n)),
+				i18n::msg(Msg::ListFiles),
+				false,
+				p,
+			);
+			at += 136.;
 		}
 		draw_quiet_button(
 			self,
 			c,
-			area(at, y + 3., 104., 32.),
+			area(at, y + 3., 82., 32.),
 			Action::DiscList(n),
 			i18n::msg(Msg::DiscListBtn),
 			false,

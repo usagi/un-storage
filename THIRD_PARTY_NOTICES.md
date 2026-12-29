@@ -97,18 +97,19 @@ SOFTWARE.
 | cargo | tracing | 0.1.45 | MIT |
 | cargo | tracing-core | 0.1.37 | MIT |
 | cargo | typenum | 1.20.1 | MIT OR Apache-2.0 |
-| cargo | un-packagemanager | 2.2.0 | MIT |
+| cargo | un-artdesign-theme | 0.4.0 | MIT |
+| cargo | un-packagemanager | 2.3.0 | MIT |
 | cargo | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | cargo | unicode-linebreak | 0.1.5 | Apache-2.0 |
 | cargo | unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 |
-| cargo | unstorage-core | 1.0.2 | MIT |
-| cargo | unstorage-gui | 1.0.2 | MIT |
-| cargo | unstorage-mcp | 1.0.2 | MIT |
-| cargo | unstorage-scan | 1.0.2 | MIT |
-| cargo | unuit | 2.0.0 | MIT |
-| cargo | unuit-canvas | 3.0.0 | MIT |
+| cargo | unstorage-core | 1.1.0 | MIT |
+| cargo | unstorage-gui | 1.1.0 | MIT |
+| cargo | unstorage-mcp | 1.1.0 | MIT |
+| cargo | unstorage-scan | 1.1.0 | MIT |
+| cargo | unuit | 2.1.0 | MIT |
+| cargo | unuit-canvas | 3.1.0 | MIT |
 | cargo | unuit-line | 2.1.0 | MIT |
-| cargo | unuit-ui | 4.0.0 | MIT |
+| cargo | unuit-ui | 4.3.0 | MIT |
 | cargo | winapi-util | 0.1.11 | Unlicense OR MIT |
 | cargo | windows-link | 0.2.1 | MIT OR Apache-2.0 |
 | cargo | windows-sys | 0.52.0 | MIT OR Apache-2.0 |
@@ -13433,7 +13434,56 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### un-packagemanager 2.2.0 (cargo)
+### un-artdesign-theme 0.4.0 (cargo)
+
+License: MIT
+
+MIT License
+
+Copyright (c) 2026 usagi / USAGI.NETWORK
+Copyright (c) 2026 USAGI.NETWORK contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+MIT License
+
+Copyright (c) 2026 usagi / USAGI.NETWORK
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+### un-packagemanager 2.3.0 (cargo)
 
 License: MIT
 
@@ -14142,7 +14192,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### unstorage-core 1.0.2 (cargo)
+### unstorage-core 1.1.0 (cargo)
 
 License: MIT
 
@@ -14168,7 +14218,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-gui 1.0.2 (cargo)
+### unstorage-gui 1.1.0 (cargo)
 
 License: MIT
 
@@ -14194,7 +14244,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-mcp 1.0.2 (cargo)
+### unstorage-mcp 1.1.0 (cargo)
 
 License: MIT
 
@@ -14220,7 +14270,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-scan 1.0.2 (cargo)
+### unstorage-scan 1.1.0 (cargo)
 
 License: MIT
 
@@ -14246,7 +14296,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unuit 2.0.0 (cargo)
+### unuit 2.1.0 (cargo)
 
 License: MIT
 
@@ -14272,7 +14322,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unuit-canvas 3.0.0 (cargo)
+### unuit-canvas 3.1.0 (cargo)
 
 License: MIT
 
@@ -14324,7 +14374,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unuit-ui 4.0.0 (cargo)
+### unuit-ui 4.3.0 (cargo)
 
 License: MIT
 
