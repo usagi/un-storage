@@ -721,6 +721,17 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 	}
 	s.custody = store.entries();
 	assert_eq!(s.custody.len(), 2);
+	let mut pending = State {
+		active_tab: WorkspaceTab::Custody,
+		custody: s.custody.clone(),
+		press: Some(Action::RestoreHeld(0)),
+		..State::default()
+	};
+	pending.set_custody(s.custody[1..].to_vec());
+	assert!(pending.press.is_none());
+	pending.modal = ModalKind::ConfirmRelease(Some(0));
+	pending.set_custody(Vec::new());
+	assert_eq!(pending.modal, ModalKind::None);
 	let _ = std::fs::remove_dir_all(&held_dir);
 
 	let d = s.data.clone().unwrap();

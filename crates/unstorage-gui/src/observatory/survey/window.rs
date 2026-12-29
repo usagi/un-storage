@@ -317,9 +317,8 @@ impl ApplicationHandler<Answer> for App {
 		std::thread::spawn(move || {
 			if let Some(store) = CustodyStore::for_user() {
 				let report = store.release_due(super::current_unix_secs());
-				if !report.released.is_empty() {
-					let _ = due_bus.send_event(Ok(Output::CustodyDue(report)));
-				}
+				// A changed item can become kept even when nothing was released.
+				let _ = due_bus.send_event(Ok(Output::CustodyDue(report)));
 			}
 		});
 

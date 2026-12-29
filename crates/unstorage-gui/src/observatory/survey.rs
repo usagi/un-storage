@@ -775,7 +775,22 @@ impl State {
 	}
 
 	pub(super) fn refresh_custody(&mut self) {
-		self.custody = CustodyStore::for_user().map_or_else(Vec::new, |store| store.entries());
+		self.set_custody(CustodyStore::for_user().map_or_else(Vec::new, |store| store.entries()));
+	}
+
+	fn set_custody(&mut self, entries: Vec<CustodyEntry>) {
+		// Row actions refer to indices in the last frame. Expiry can shift them before pointer-up.
+		if self.custody != entries {
+			if self.active_tab == WorkspaceTab::Custody {
+				self.press = None;
+				self.hover = None;
+				self.hits.clear();
+			}
+			if matches!(self.modal, ModalKind::ConfirmRelease(_)) {
+				self.modal = ModalKind::None;
+			}
+			self.custody = entries;
+		}
 	}
 
 	pub(super) fn custody_total_bytes(&self) -> u64 {
@@ -1343,8 +1358,11 @@ impl State {
 			return;
 		}
 		if let Ok(Output::CustodyDue(report)) = &out {
-			self.log_release(report, &[], None, None);
 			self.refresh_custody();
+			if report.released.is_empty() {
+				return;
+			}
+			self.log_release(report, &[], None, None);
 			if self.notice.is_empty() {
 				self.notice = i18n::fmt(
 					Msg::NoticeCustodyDueFmt,
@@ -1679,6 +1697,9 @@ impl State {
 				self.notice = i18n::msg(Msg::JobCancelledKeep).into();
 			}
 			Err(e) => {
+				if self.active_tab == WorkspaceTab::Custody {
+					self.refresh_custody();
+				}
 				self.phase = if self.data.is_some() { AppPhase::Ready } else { AppPhase::Launcher };
 				self.notice = e;
 			}

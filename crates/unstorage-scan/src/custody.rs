@@ -20,6 +20,7 @@ use crate::executor::{is_symlink_or_reparse, refuse_protected_path};
 use crate::scanned::Scanned;
 
 pub const CUSTODY_DAYS: i64 = 7;
+const LOCK_FILE: &str = "custody.lock";
 const RECORD_FILE: &str = "custody.json";
 const ROOTS_FILE: &str = "custody-roots.txt";
 
@@ -174,12 +175,12 @@ impl CustodyEntry {
 		Some(held)
 	}
 
-	fn keep(&mut self) {
+	fn keep(&mut self) -> Result<(), String> {
 		if !self.kept {
 			self.kept = true;
-			// Without a record of it, the next start checks again.
-			let _ = write_record(self);
+			write_record(self)?;
 		}
+		Ok(())
 	}
 
 	/// Slots that still hold something, as `(slot, stored path, original path)`.
@@ -268,8 +269,9 @@ impl CustodyStore {
 			kept: false,
 			seal: None,
 		};
+		let guard = lock_folder(&entry.dir)?;
 		if let Err(e) = write_record(&entry).and_then(|()| self.remember_root(&root)) {
-			discard_empty_entry(&entry);
+			discard_empty_entry(&entry, guard);
 			return Err(e);
 		}
 
@@ -291,7 +293,7 @@ impl CustodyStore {
 			}
 		}
 		if locked_count == entry.units.len() {
-			discard_empty_entry(&entry);
+			discard_empty_entry(&entry, guard);
 			return Err(say!(
 				"`{}` は使用中のため預かれませんでした: {}",
 				"`{}` is in use and could not be put in custody: {}",
@@ -340,11 +342,10 @@ impl CustodyStore {
 	/// # Errors
 	/// Returns a reason when at least one part could not go back; that part stays in custody and is no longer released on its own.
 	pub fn restore(&self, entry: &CustodyEntry) -> Result<(), String> {
-		self.ensure_owned(entry)?;
+		let guard = self.lock_current(entry)?;
+		// Persist the user's decision before the first move, even if restoration is interrupted.
+		entry.clone().keep()?;
 		let parts = entry.present();
-		if parts.is_empty() {
-			return Err(say!("預かった物が見つかりません", "the item in custody was not found"));
-		}
 		let mut problems = Vec::new();
 		for (i, stored, original) in parts {
 			if fs::symlink_metadata(original).is_ok() {
@@ -371,10 +372,9 @@ impl CustodyStore {
 			}
 		}
 		if entry.present().is_empty() {
-			discard_empty_entry(entry);
+			discard_empty_entry(entry, guard);
 		}
 		if let Some(first) = problems.first() {
-			entry.clone().keep();
 			return Err(if problems.len() > 1 {
 				say!("{first} ほか {} 件", "{first}, and {} more", problems.len() - 1)
 			} else {
@@ -389,6 +389,7 @@ impl CustodyStore {
 	/// # Errors
 	/// Returns a reason when the entry does not belong to this store, or when it cannot be read completely.
 	pub fn release(&self, entry: &CustodyEntry) -> Result<ReleaseReport, String> {
+		let guard = self.lock_current(entry)?;
 		let now = entry.look(None).ok_or_else(|| {
 			say!(
 				"`{}` の中に読めない物があるため、消していません",
@@ -396,12 +397,11 @@ impl CustodyStore {
 				entry.original.display()
 			)
 		})?;
-		self.release_seen(entry, &now.seen)
+		Ok(Self::release_seen(entry, &now.seen, guard))
 	}
 
 	/// Only what was `seen` goes; anything that came since then stays.
-	fn release_seen(&self, entry: &CustodyEntry, seen: &Seen) -> Result<ReleaseReport, String> {
-		self.ensure_owned(entry)?;
+	fn release_seen(entry: &CustodyEntry, seen: &Seen, guard: fs::File) -> ReleaseReport {
 		let mut report = ReleaseReport::default();
 		for (i, stored, _) in entry.present() {
 			let (freed, left) = remove_unit(&stored, seen);
@@ -410,7 +410,7 @@ impl CustodyStore {
 			let _ = fs::remove_dir(entry.slot(i));
 		}
 		if entry.present().is_empty() {
-			discard_empty_entry(entry);
+			discard_empty_entry(entry, guard);
 			report.released.push(entry.original.clone());
 		} else {
 			let mut rest = entry.clone();
@@ -420,25 +420,44 @@ impl CustodyStore {
 			rest.seal = now.map(|now| now.seal);
 			let _ = write_record(&rest);
 		}
-		Ok(report)
+		report
 	}
 
 	/// Releases every entry whose seven days are over, except items that changed in custody. Those stay from now on.
 	#[must_use]
 	pub fn release_due(&self, now_unix_secs: i64) -> ReleaseReport {
+		self.release_candidates(self.entries(), now_unix_secs)
+	}
+
+	fn release_candidates(&self, candidates: Vec<CustodyEntry>, now_unix_secs: i64) -> ReleaseReport {
 		let mut total = ReleaseReport::default();
-		for mut entry in self.entries().into_iter().filter(|e| e.is_due(now_unix_secs)) {
-			let Some(seen) = entry.unchanged() else {
-				entry.keep();
+		for mut entry in candidates.into_iter().filter(|e| e.is_due(now_unix_secs)) {
+			// A restore may have finished or marked this entry kept since enumeration.
+			let Ok(guard) = self.lock_current(&entry) else {
 				continue;
 			};
-			if let Ok(one) = self.release_seen(&entry, &seen) {
-				total.freed_bytes = total.freed_bytes.saturating_add(one.freed_bytes);
-				total.in_use_count += one.in_use_count;
-				total.released.extend(one.released);
-			}
+			let Some(seen) = entry.unchanged() else {
+				let _ = entry.keep();
+				continue;
+			};
+			let one = Self::release_seen(&entry, &seen, guard);
+			total.freed_bytes = total.freed_bytes.saturating_add(one.freed_bytes);
+			total.in_use_count += one.in_use_count;
+			total.released.extend(one.released);
 		}
 		total
+	}
+
+	fn lock_current(&self, entry: &CustodyEntry) -> Result<fs::File, String> {
+		self.ensure_owned(entry)?;
+		let guard = lock_folder(&entry.dir)?;
+		if read_record(&entry.dir).as_ref() != Some(entry) || entry.present().is_empty() {
+			return Err(say!(
+				"預かり内容が変わりました。一覧を確認してください",
+				"the item changed; check the custody list"
+			));
+		}
+		Ok(guard)
 	}
 
 	fn home_root(&self) -> PathBuf {
@@ -593,14 +612,32 @@ fn create_entry_dir(root: &Path, now: i64) -> Result<PathBuf, String> {
 	))
 }
 
+// Separate handles coordinate threads and processes. The record itself is replaced on every write.
+fn lock_folder(dir: &Path) -> Result<fs::File, String> {
+	let file = fs::File::options()
+		.read(true)
+		.write(true)
+		.create(true)
+		.truncate(false)
+		.open(dir.join(LOCK_FILE))
+		.map_err(|e| say!("預かり項目を開けません: {e}", "cannot open the custody item: {e}"))?;
+	file.try_lock().map_err(|e| match e {
+		fs::TryLockError::WouldBlock => say!("この預かり項目は処理中です", "this custody item is already being processed"),
+		fs::TryLockError::Error(e) => say!("預かり項目をロックできません: {e}", "cannot lock the custody item: {e}"),
+	})?;
+	Ok(file)
+}
+
 /// Removes the record and the now empty folders. Non-recursive on purpose: anything unexpected keeps its folder.
-fn discard_empty_entry(entry: &CustodyEntry) {
+fn discard_empty_entry(entry: &CustodyEntry, guard: fs::File) {
 	for i in 0..entry.units.len() {
 		let _ = fs::remove_dir(entry.slot(i));
 	}
 	let _ = fs::remove_dir(entry.dir.join("payload"));
 	if !entry.dir.join("payload").exists() {
 		let _ = fs::remove_file(entry.dir.join(RECORD_FILE));
+		drop(guard);
+		let _ = fs::remove_file(entry.dir.join(LOCK_FILE));
 		let _ = fs::remove_dir(&entry.dir);
 	}
 }
@@ -724,6 +761,59 @@ mod tests {
 	}
 
 	#[test]
+	fn restore_and_expiry_have_only_one_winner() {
+		let fx = Fixture::new("race");
+		let entry = fx.hold();
+		let other = CustodyStore::at(fx.base.join("home"));
+		let candidates = other.entries();
+		let start = std::sync::Barrier::new(2);
+		let (restored, report) = std::thread::scope(|scope| {
+			let expiry = scope.spawn(|| {
+				start.wait();
+				other.release_candidates(candidates, i64::MAX)
+			});
+			start.wait();
+			(fx.store.restore(&entry).is_ok(), expiry.join().unwrap())
+		});
+		if restored {
+			assert_eq!(report, ReleaseReport::default());
+			assert_eq!(fs::read(fx.cache().join("deep/a.bin")).unwrap(), b"12345");
+		} else {
+			assert_eq!(report.released, vec![entry.original]);
+			assert!(!fx.cache().exists());
+		}
+		assert_eq!(fx.store.entries(), Vec::<CustodyEntry>::new());
+	}
+
+	#[test]
+	fn busy_items_are_skipped_until_the_lock_is_released() {
+		let fx = Fixture::new("busy");
+		let entry = fx.hold();
+		let other = CustodyStore::at(fx.base.join("home"));
+		let guard = fx.store.lock_current(&entry).unwrap();
+		assert!(other.restore(&entry).is_err());
+		assert!(other.release(&entry).is_err());
+		assert_eq!(other.release_due(i64::MAX), ReleaseReport::default());
+		assert_eq!(other.entries(), vec![entry.clone()]);
+		drop(guard);
+		assert_eq!(other.release_due(i64::MAX).released, vec![entry.original.clone()]);
+		assert!(fx.store.restore(&entry).is_err());
+		assert!(fx.store.release(&entry).is_err());
+	}
+
+	#[test]
+	fn stale_expiry_list_respects_a_failed_restore() {
+		let fx = Fixture::new("stale-expiry");
+		let entry = fx.hold();
+		let candidates = fx.store.entries();
+		fs::create_dir(fx.cache()).unwrap();
+		assert!(fx.store.restore(&entry).is_err());
+		assert!(fx.store.entries()[0].kept);
+		assert_eq!(fx.store.release_candidates(candidates, i64::MAX), ReleaseReport::default());
+		assert_eq!(fs::read(entry.stored(0).unwrap().join("deep/a.bin")).unwrap(), b"12345");
+	}
+
+	#[test]
 	fn restore_never_replaces_something_new() {
 		let fx = Fixture::new("conflict");
 		let entry = fx.hold();
@@ -824,7 +914,7 @@ mod tests {
 		let late = entry.present()[0].1.join("deep").join("late.txt");
 		fs::write(&late, "mine").unwrap();
 		assert!(!seen.covers_all_of(&entry.look(None).unwrap().seen));
-		let report = fx.store.release_seen(&entry, &seen).unwrap();
+		let report = CustodyStore::release_seen(&entry, &seen, fx.store.lock_current(&entry).unwrap());
 		assert!(report.in_use_count > 0 && report.released.is_empty());
 		assert_eq!(fs::read_to_string(&late).unwrap(), "mine");
 		assert!(fx.store.entries()[0].kept);
