@@ -2,6 +2,11 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.6.1] - 2026-12-31
+
+- Protect recognized Unity game data when scanning folders or opening saved scans. Numbered folders could be mistaken for older versions and selected together for removal. They no longer count toward reclaimable space or provide a batch cleanup action based on numbering alone.
+- Require the standard VRChat location before identifying WindowsPlayer caches as VRChat downloads. Ask for review before cleanup.
+
 ## [1.6.0] - 2026-12-30
 
 - Switch between a disc and an area-weighted treemap. Compare file type, age and changes in allocated size. Resize the split view, expand the disk chart or plot filtered files.

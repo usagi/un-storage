@@ -362,7 +362,7 @@ pub(crate) fn may_hold_user_files(tree: &ArenaTree, node: NodeId) -> bool {
 	let child_names = || tree.children_of(node).map(|c| tree.node_name(c));
 	match tree.evidence[node.0 as usize] {
 		ClassificationEvidence::BuildToolCache => child_names().any(|n| n == "CMakeCache.txt"),
-		ClassificationEvidence::NodeModulesStandalone => true,
+		ClassificationEvidence::NodeModulesStandalone | ClassificationEvidence::VrchatDownloadCache => true,
 		ClassificationEvidence::PythonVirtualEnv => child_names().any(|n| {
 			!matches!(
 				n.to_ascii_lowercase().as_str(),
@@ -395,7 +395,8 @@ fn walk_discovery(
 ) {
 	let idx = node.0 as usize;
 	let flags = tree.flags[idx];
-	if flags.contains(NodeFlags::ACCESS_DENIED) || flags.contains(NodeFlags::IS_SENSITIVE_DIR) {
+	if flags.contains(NodeFlags::IS_PLAYER_DATA) || flags.contains(NodeFlags::ACCESS_DENIED) || flags.contains(NodeFlags::IS_SENSITIVE_DIR)
+	{
 		return;
 	}
 
@@ -1093,7 +1094,9 @@ fn walk_discovery(
 				suggested_action: action,
 			});
 		} else {
-			let title = if is_vhdx_guest {
+			let title = if ev == ClassificationEvidence::VrchatDownloadCache {
+				say!("VRChat のダウンロードデータ ({subject})", "VRChat downloads ({subject})")
+			} else if is_vhdx_guest {
 				say!(
 					"WSL2 内のビルド・アプリキャッシュ ({subject})",
 					"Build or app cache inside WSL2 ({subject})"
@@ -1101,7 +1104,12 @@ fn walk_discovery(
 			} else {
 				say!("再生成できるキャッシュ ({subject})", "Cache that can be made again ({subject})")
 			};
-			let action = if is_wsl_sys_path {
+			let action = if ev == ClassificationEvidence::VrchatDownloadCache {
+				say!(
+					"削除すると再ダウンロードが必要になる場合があります。",
+					"Removing these files may require downloading them again."
+				)
+			} else if is_wsl_sys_path {
 				say!(
 					"WSL2 システム領域内のキャッシュです（必要に応じて WSL 内のパッケージ管理コマンドで整理できます）",
 					"A cache in the system area of WSL2 (clear it with the package manager inside WSL if needed)"
@@ -1457,6 +1465,9 @@ fn inspect_directory_patterns(tree: &ArenaTree, dir_node: NodeId, opts: Discover
 
 	for child in tree.children_of(dir_node) {
 		let c_idx = child.0 as usize;
+		if tree.flags[c_idx].contains(NodeFlags::IS_PLAYER_DATA) {
+			continue;
+		}
 		let cname = tree.node_name(child);
 		let cbytes = tree.allocated_bytes[c_idx];
 		let is_dir = tree.flags[c_idx].contains(NodeFlags::IS_DIR);
@@ -1548,25 +1559,25 @@ fn inspect_directory_patterns(tree: &ArenaTree, dir_node: NodeId, opts: Discover
 				rule_id: "series.sequential_runs",
 				tier: TrustTier::HumanReviewTray,
 				kind: InsightKind::SequentialRunSeries,
-				node: Some(dir_node),
+				node: None,
 				path: tree.node_path(dir_node),
 				allocated_bytes: sum_bytes,
-				reclaimable_bytes: sum_bytes,
-				is_estimated: true,
+				reclaimable_bytes: 0,
+				is_estimated: false,
 				item_count: count_u32,
-				target_nodes: nodes,
+				target_nodes: Vec::new(),
 				excluded_nodes: Vec::new(),
 				factual_title: say!(
-					"連番・世代シリーズフォルダ群 (`{prefix}*` · {count}世代)",
-					"Series of numbered folders (`{prefix}*` · {count} generations)"
+					"連番フォルダー (`{prefix}*` · {count}件)",
+					"Series of numbered folders (`{prefix}*` · {count} folders)"
 				),
 				detection_recipe: say!(
 					"検出根拠: 同一親フォルダ内に共通接頭辞＋連番を持つサブディレクトリが複数並んでいる構造のみ",
 					"Found by: several folders side by side with the same beginning and a number"
 				),
 				suggested_action: say!(
-					"見直しトレイ: 最新の数世代を手元に残し、過去の世代をまとめて別ドライブへアーカイブ移動するのに適しています",
-					"Review Tray: keep the latest few here and move the older ones to another drive together"
+					"連番だけでは新旧や重複は判断できません。アプリの動作に必要な場合があります。",
+					"Numbers alone do not indicate age or duplication. An application may need all these folders."
 				),
 			});
 		}
@@ -1618,6 +1629,83 @@ fn numbered_series_prefix(name: &str) -> Option<String> {
 mod tests {
 	use super::*;
 	use crate::ColdDataPolicy;
+
+	#[test]
+	fn numbered_player_bundles_are_not_cleanup_targets() {
+		for base in [
+			"D:/Games/Sample",
+			"D:/Games/Sample/Sample_Data",
+			"D:/Games/Sample/Sample_Data/PersistentData/Bundles/scenes/obt/roguelike",
+			"D:/workspace",
+		] {
+			let mut tree = ArenaTree::with_capacity(24);
+			tree.root_path = base.into();
+			tree.scanned_at_unix_secs = 1_800_000_000;
+			let root = tree.add_node(NodeId::NONE, base.rsplit('/').next().unwrap(), 0, 0, 1, NodeFlags::IS_DIR);
+			let mut dir = root;
+			if base.ends_with("Sample") {
+				tree.add_node(root, "UnityPlayer.dll", 1, 1, 1, NodeFlags::default());
+				dir = tree.add_node(root, "Sample_Data", 0, 0, 1, NodeFlags::IS_DIR);
+			}
+			if tree.node_name(dir) == "Sample_Data" {
+				for part in ["PersistentData", "Bundles", "scenes", "obt", "roguelike"] {
+					dir = tree.add_node(dir, part, 0, 0, 1, NodeFlags::IS_DIR);
+				}
+			}
+			for i in 1..=6 {
+				let sub = tree.add_node(dir, &format!("ro{i}"), 0, 0, 1, NodeFlags::IS_DIR);
+				tree.add_node(sub, "resource.bundle", 256 << 20, 256 << 20, 1, NodeFlags::default());
+			}
+			tree.rollup_subtree_sizes();
+			let mut data = vec![];
+			crate::save_unsnap(&tree, &mut data).unwrap();
+			tree.refine_semantic_categories(tree.scanned_at_unix_secs, ColdDataPolicy::default());
+			for t in [&tree, &crate::load_unsnap(&data[..]).unwrap()] {
+				assert_eq!(t.allocated_bytes[dir.0 as usize], 1536 << 20);
+				let hits = discover_insights(t, DiscoveryOptions::default());
+				if base == "D:/workspace" {
+					let hit = hits.iter().find(|h| h.kind == InsightKind::SequentialRunSeries).unwrap();
+					assert!(hit.node.is_none() && hit.target_nodes.is_empty() && hit.reclaimable_bytes == 0);
+				} else {
+					assert!(hits.is_empty(), "{base}: {hits:?}");
+					assert!(t.children_of(dir).all(|n| crate::basket::check_whole(t, n).is_err()));
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn player_cache_requires_verified_owner_even_in_older_records() {
+		for name in ["Cache-WindowsPlayer", "HTTPCache-WindowsPlayer", "TextureCache-WindowsPlayer"] {
+			for (base, owned) in [
+				("D:/Games/Sample", false),
+				("C:/workspace/AppData/LocalLow/Publisher/Game", false),
+				("C:/workspace/AppData/LocalLow/VRChat/VRChat", true),
+				("D:/Other/VRChat", false),
+			] {
+				let mut tree = ArenaTree::with_capacity(4);
+				tree.root_path = base.into();
+				tree.scanned_at_unix_secs = 1_800_000_000;
+				let root = tree.add_node(NodeId::NONE, "root", 0, 0, 1, NodeFlags::IS_DIR);
+				let cache = tree.add_node(root, name, 0, 0, 1, NodeFlags::IS_DIR);
+				tree.add_node(cache, "assets.bundle", 128 << 20, 128 << 20, 1, NodeFlags::default());
+				tree.rollup_subtree_sizes();
+				tree.refine_semantic_categories(tree.scanned_at_unix_secs, ColdDataPolicy::default());
+				let check = |tree: &ArenaTree| {
+					let hits = discover_insights(tree, DiscoveryOptions::default());
+					assert_eq!(hits.iter().any(|h| h.node == Some(cache)), owned, "{base}/{name}");
+					assert_eq!(tree.evidence[1] == ClassificationEvidence::VrchatDownloadCache, owned);
+					assert!(!hits.iter().any(|h| h.node == Some(cache) && h.tier == TrustTier::DirectBasketSafe));
+				};
+				check(&tree);
+				tree.category[1] = ReclaimCategory::RegenerableCache;
+				tree.evidence[1] = ClassificationEvidence::VrchatDownloadCache;
+				let mut data = vec![];
+				crate::save_unsnap(&tree, &mut data).unwrap();
+				check(&crate::load_unsnap(&data[..]).unwrap());
+			}
+		}
+	}
 
 	#[test]
 	fn surgical_rust_target_conda_handoff_and_review_trays_discovery() {

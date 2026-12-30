@@ -229,6 +229,7 @@ pub fn load_unsnap<R: Read>(mut reader: R) -> Result<ArenaTree, SnapshotError> {
 	}
 
 	let mut tree = decode_unsnap_payload(&raw, scanned_at_unix_secs, node_count, symbol_count)?;
+	tree.guard_player_data();
 	tree.measured_sizes = flags & FLAG_MEASURED_SIZES != 0;
 	Ok(tree)
 }

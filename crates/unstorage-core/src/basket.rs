@@ -297,6 +297,13 @@ impl CleanupBasket {
 /// # Errors
 /// Returns why it has to stay.
 pub fn check_whole(tree: &ArenaTree, node: NodeId) -> Result<(), &'static str> {
+	if tree
+		.flags
+		.get(node.0 as usize)
+		.is_some_and(|f| f.contains(NodeFlags::IS_PLAYER_DATA))
+	{
+		return Err("Refusing: game data may be required to run the application.");
+	}
 	if tree.is_virtual_guest_node(node) {
 		return Ok(());
 	}

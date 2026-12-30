@@ -66,9 +66,6 @@ pub fn relief_options(tree: &ArenaTree, insights: &[DiscoveryInsight], skip: imp
 			ClassificationEvidence::PythonToolCache => intermediates.push(node),
 			ClassificationEvidence::GpuOrAppDerivedCache if in_app_data(tree, node) => intermediates.push(node),
 			ClassificationEvidence::UnrealEngineCache if age > i64::from(IDLE_DAYS) * 86_400 => idle.push(node),
-			ClassificationEvidence::VrchatDownloadCache if age > i64::from(IDLE_DAYS) * 86_400 && in_app_data(tree, node) => {
-				idle.push(node);
-			}
 			// The rest is known by its name alone. That is enough to hold it for a week, not to delete it for good.
 			_ => {}
 		}

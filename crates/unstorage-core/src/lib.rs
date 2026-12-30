@@ -478,9 +478,6 @@ pub fn classify_segment_with_evidence(name: &str, is_dir: bool) -> (ReclaimCateg
 			"Program Files" | "Program Files (x86)" | "WindowsApps" | "steamapps" => {
 				(ReclaimCategory::RegularContent, ClassificationEvidence::ManagedAppOrSdkBoundary)
 			}
-			"Cache-WindowsPlayer" | "HTTPCache-WindowsPlayer" | "TextureCache-WindowsPlayer" => {
-				(ReclaimCategory::RegenerableCache, ClassificationEvidence::VrchatDownloadCache)
-			}
 			"DXCache"
 			| "D3DSCache"
 			| "GLCache"
@@ -548,6 +545,7 @@ bitflags_lite! {
 		const IS_SPARSE = 1 << 6;
 		const IS_SENSITIVE_DIR = 1 << 7;
 		const IS_MANAGED_APP_BOUNDARY = 1 << 8;
+		const IS_PLAYER_DATA = 1 << 9;
 	}
 }
 
@@ -640,6 +638,89 @@ pub struct ArenaTree {
 }
 
 impl ArenaTree {
+	// Run on both fresh scans and snapshots whose stored evidence predates these checks.
+	fn guard_player_data(&mut self) {
+		fn data_dir(name: &str) -> bool {
+			name.get(name.len().saturating_sub(5)..)
+				.is_some_and(|s| s.eq_ignore_ascii_case("_Data"))
+		}
+		fn resources(parent: &str, child: &str) -> bool {
+			(data_dir(parent) && (child.eq_ignore_ascii_case("PersistentData") || child.eq_ignore_ascii_case("StreamingAssets")))
+				|| (parent.eq_ignore_ascii_case("PersistentData") && child.eq_ignore_ascii_case("Bundles"))
+		}
+		let parts = place::parts(&self.root_path);
+		let inside = parts.windows(2).any(|p| resources(p[0], p[1]));
+		let mut protected = inside;
+		for idx in 0..self.len() {
+			if !self.flags[idx].contains(NodeFlags::IS_DIR) {
+				continue;
+			}
+			let node = NodeId(u32::try_from(idx).expect("arena exceeded u32::MAX nodes"));
+			let name = if idx == 0 {
+				parts.last().copied().unwrap_or_default()
+			} else {
+				self.node_name(node)
+			};
+			let mut anchor = idx;
+			if idx == 0 && inside {
+				// A focused scan can start several levels below the installation.
+				self.flags[idx] = self.flags[idx].union(NodeFlags::IS_PLAYER_DATA);
+				break;
+			}
+			if data_dir(name) || name.eq_ignore_ascii_case("PersistentData") {
+				let parent = self.parent[idx];
+				if data_dir(name)
+					&& parent.is_some()
+					&& self
+						.children_of(parent)
+						.any(|s| self.node_name(s).eq_ignore_ascii_case("UnityPlayer.dll"))
+				{
+					anchor = parent.0 as usize;
+				} else if !self
+					.children_of(node)
+					.any(|s| self.flags[s.0 as usize].contains(NodeFlags::IS_DIR) && resources(name, self.node_name(s)))
+				{
+					continue;
+				}
+			} else if matches!(
+				name,
+				"Cache-WindowsPlayer" | "HTTPCache-WindowsPlayer" | "TextureCache-WindowsPlayer"
+			) {
+				let path = self.node_path(node).replace('\\', "/").to_ascii_lowercase();
+				if path
+					.rsplit_once('/')
+					.is_some_and(|(p, _)| p.ends_with("/appdata/locallow/vrchat/vrchat"))
+					&& !self.flags[idx].contains(NodeFlags::ACCESS_DENIED)
+				{
+					self.category[idx] = ReclaimCategory::RegenerableCache;
+					self.evidence[idx] = ClassificationEvidence::VrchatDownloadCache;
+					continue;
+				}
+			} else {
+				continue;
+			}
+			self.flags[anchor] = self.flags[anchor].union(NodeFlags::IS_PLAYER_DATA);
+			protected = true;
+		}
+		if !protected {
+			return;
+		}
+		for idx in 0..self.len() {
+			let p = self.parent[idx];
+			if self.flags[idx].contains(NodeFlags::IS_PLAYER_DATA)
+				|| (p.is_some() && self.flags[p.0 as usize].contains(NodeFlags::IS_PLAYER_DATA))
+			{
+				self.flags[idx] = self.flags[idx]
+					.union(NodeFlags::IS_PLAYER_DATA)
+					.union(NodeFlags::IS_MANAGED_APP_BOUNDARY);
+				if !self.flags[idx].contains(NodeFlags::ACCESS_DENIED) && self.category[idx] != ReclaimCategory::ProtectedSystemOrVcs {
+					self.category[idx] = ReclaimCategory::RegularContent;
+					self.evidence[idx] = ClassificationEvidence::ManagedAppOrSdkBoundary;
+				}
+			}
+		}
+	}
+
 	#[must_use]
 	pub fn with_capacity(cap: usize) -> Self {
 		Self {
@@ -1167,6 +1248,7 @@ impl ArenaTree {
 			}
 		}
 
+		self.guard_player_data();
 		// Cold archive candidate pass on large untouched regular user files (explicitly excluding managed apps/SDKs and protected dot-dirs!).
 		if now_unix_secs > 0 {
 			for idx in 1..node_count {

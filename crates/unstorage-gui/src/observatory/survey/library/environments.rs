@@ -37,6 +37,7 @@ fn identify(d: &Data, n: Id) -> Option<Entry> {
 		E::PythonVirtualEnv => ("Python · venv", Review),
 		E::NodeModulesWithPackageJson => ("Node.js · packages", Download),
 		E::NodeModulesStandalone => ("Node.js", Review),
+		E::VrchatDownloadCache => ("VRChat", Review),
 		E::UnityProjectCache => ("Unity", Local),
 		E::UnrealEngineCache => ("Unreal Engine", Local),
 		_ => match name {
@@ -109,7 +110,6 @@ fn identify(d: &Data, n: Id) -> Option<Entry> {
 			"JetBrains" if matches!(host, "Local" | ".cache") => ("JetBrains", Review),
 			"Cache" | "Code Cache" | "GPUCache" if matches!(host, "Code" | "discord" | "Default" | "Teams") => ("Desktop · Web", Review),
 			"steamapps" => ("Steam", Review),
-			"Cache-WindowsPlayer" if host == "VRChat" => ("VRChat", Review),
 			"Media Cache Files" | "Media Cache" if host == "Common" => ("Adobe", Review),
 			"CacheClip" | "ProxyMedia" => ("DaVinci Resolve", Review),
 			"Audio Files" | "Recorded" if has(&["ProjectInfo", "Ableton Project Info"]) => ("DAW", Review),
