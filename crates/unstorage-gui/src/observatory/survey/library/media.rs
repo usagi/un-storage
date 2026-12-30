@@ -271,6 +271,10 @@ pub(super) fn build(d: &Data, t: &mut Table, lens: Lens, m: &Meter) -> Result<()
 }
 
 impl Files {
+	pub(in crate::observatory::survey) fn comparison(&self) -> Option<&[Id]> {
+		let ids = &self.current.board.compare;
+		(!ids.is_empty()).then_some(ids.as_slice())
+	}
 	pub(in crate::observatory::survey) fn receive_media(&mut self, Loaded(token, n, preview): Loaded) {
 		self.loading = false;
 		let b = &mut self.current.board;

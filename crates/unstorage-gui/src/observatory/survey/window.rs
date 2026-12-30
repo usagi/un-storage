@@ -284,18 +284,26 @@ impl App {
 				}
 			}
 			Key::Named(key) if !s.rows.is_empty() => {
-				let i = s.selected.and_then(|n| s.rows.iter().position(|&v| v == n)).unwrap_or(0);
+				let comparison = if s.browsing() { s.files.comparison() } else { None };
+				let rows = comparison.unwrap_or(&s.rows);
+				let i = s.selected.and_then(|n| rows.iter().position(|&v| v == n)).unwrap_or(0);
 				let j = match key {
 					NamedKey::ArrowUp => i.saturating_sub(1),
-					NamedKey::ArrowDown if s.selected.is_none() => s.offset,
+					NamedKey::ArrowDown if s.selected.is_none() => {
+						if comparison.is_some() {
+							0
+						} else {
+							s.offset
+						}
+					}
 					NamedKey::ArrowDown => i + 1,
 					NamedKey::PageDown => i + s.page,
 					NamedKey::PageUp => i.saturating_sub(s.page),
 					NamedKey::Home => 0,
-					NamedKey::End => s.rows.len() - 1,
+					NamedKey::End => rows.len() - 1,
 					_ => return,
 				};
-				let id = s.rows[j.min(s.rows.len() - 1)];
+				let id = rows[j.min(rows.len() - 1)];
 				if self.mods.shift_key() && s.job.is_none() {
 					s.select_row(id, self.mods.control_key(), true);
 				} else {

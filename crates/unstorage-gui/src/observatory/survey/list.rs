@@ -775,6 +775,11 @@ impl State {
 		if self.browsing() {
 			self.files.focus_photo(n);
 		}
+		let rows = if self.browsing() {
+			self.files.comparison().unwrap_or(&self.rows)
+		} else {
+			&self.rows
+		};
 		let mut focus = Some(n);
 		let selection = &mut self.selection;
 		if shift {
@@ -782,8 +787,8 @@ impl State {
 			if !ctrl {
 				selection.many.clear();
 			}
-			if let (Some(a), Some(b)) = (self.rows.iter().position(|&r| r == anchor), self.rows.iter().position(|&r| r == n)) {
-				selection.many.extend(&self.rows[a.min(b)..=a.max(b)]);
+			if let (Some(a), Some(b)) = (rows.iter().position(|&r| r == anchor), rows.iter().position(|&r| r == n)) {
+				selection.many.extend(&rows[a.min(b)..=a.max(b)]);
 			}
 		} else if ctrl {
 			selection.anchor = Some(n);
@@ -792,7 +797,7 @@ impl State {
 			}
 			if !selection.many.insert(n) {
 				selection.many.remove(&n);
-				focus = self.rows.iter().find(|r| selection.many.contains(r)).copied();
+				focus = rows.iter().find(|r| selection.many.contains(r)).copied();
 			}
 		} else {
 			selection.many.clear();

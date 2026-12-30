@@ -563,3 +563,20 @@ fn downloads_for_layout(d: &Data, m: &Meter) -> Table {
 	)
 	.unwrap()
 }
+
+#[test]
+fn compare_range_excludes_hidden_files() {
+	let mut s = State {
+		active_tab: WorkspaceTab::Explorer,
+		listing: Listing::Library,
+		rows: vec![Id(1), Id(2), Id(3)],
+		..State::default()
+	};
+	s.files.current.view.mode = Mode::Media(media::Lens::All);
+	s.select_row(Id(1), false, false);
+	s.select_row(Id(3), true, false);
+	s.board_action(Cmd::Inspect);
+	s.select_row(Id(3), true, false);
+	s.select_row(Id(1), false, true);
+	assert_eq!(s.selection.many, HashSet::from([Id(1), Id(3)]));
+}

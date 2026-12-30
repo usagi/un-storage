@@ -2,6 +2,10 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.5.1] - 2026-12-30
+
+- Limit range selection and keyboard navigation to the items shown in a media comparison. Files between the chosen items in the full gallery could otherwise be selected without appearing in the comparison.
+
 ## [1.5.0] - 2026-12-30
 
 - Browse photos and videos by date. Compare two to four previews at shared zoom, review visually similar shots, bursts and recording sessions, and find long videos with an optional local decoder.
