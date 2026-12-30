@@ -1683,6 +1683,22 @@ mod tests {
 	}
 
 	#[test]
+	fn focused_player_subtrees_stay_protected() {
+		for name in ["Cache-WindowsPlayer", "httpcache-windowsplayer", "TextureCache-WindowsPlayer"] {
+			let mut tree = ArenaTree::with_capacity(4);
+			tree.root_path = format!("D:/Games/Sample/{name}/resources");
+			let root = tree.add_node(NodeId::NONE, "resources", 0, 0, 1, NodeFlags::IS_DIR);
+			tree.add_node(root, "package.json", 16, 16, 1, NodeFlags::default());
+			let cache = tree.add_node(root, "node_modules", 0, 0, 1, NodeFlags::IS_DIR);
+			tree.add_node(cache, "bundle", 65 << 20, 65 << 20, 1, NodeFlags::default());
+			tree.rollup_subtree_sizes();
+			tree.refine_semantic_categories(1_800_000_000, ColdDataPolicy::default());
+			assert!(tree.flags.iter().all(|f| f.contains(NodeFlags::IS_PLAYER_DATA)));
+			assert_eq!(discover_insights(&tree, DiscoveryOptions::default()).len(), 0);
+		}
+	}
+
+	#[test]
 	fn player_cache_requires_verified_owner_even_in_older_records() {
 		for name in ["Cache-WindowsPlayer", "HTTPCache-WindowsPlayer", "TextureCache-WindowsPlayer"] {
 			for (base, owned) in [

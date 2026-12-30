@@ -649,6 +649,11 @@ impl NodeFlags {
 impl ArenaTree {
 	// Run on both fresh scans and snapshots whose stored evidence predates these checks.
 	fn guard_player_data(&mut self) {
+		fn player_cache(name: &str) -> bool {
+			["Cache-WindowsPlayer", "HTTPCache-WindowsPlayer", "TextureCache-WindowsPlayer"]
+				.iter()
+				.any(|s| name.eq_ignore_ascii_case(s))
+		}
 		fn data_dir(name: &str) -> bool {
 			name.get(name.len().saturating_sub(5)..)
 				.is_some_and(|s| s.eq_ignore_ascii_case("_Data"))
@@ -658,7 +663,8 @@ impl ArenaTree {
 				|| (parent.eq_ignore_ascii_case("PersistentData") && child.eq_ignore_ascii_case("Bundles"))
 		}
 		let parts = place::parts(&self.root_path);
-		let inside = parts.windows(2).any(|p| resources(p[0], p[1]));
+		let inside = parts.windows(2).any(|p| resources(p[0], p[1]))
+			|| parts.iter().take(parts.len().saturating_sub(1)).any(|part| player_cache(part));
 		let mut protected = inside;
 		for f in &mut self.flags {
 			f.0 &= !NodeFlags::CONTAINS_PLAYER_DATA.0;
@@ -695,10 +701,7 @@ impl ArenaTree {
 				{
 					continue;
 				}
-			} else if matches!(
-				name,
-				"Cache-WindowsPlayer" | "HTTPCache-WindowsPlayer" | "TextureCache-WindowsPlayer"
-			) {
+			} else if player_cache(name) {
 				let path = self.node_path(node).replace('\\', "/").to_ascii_lowercase();
 				if path
 					.rsplit_once('/')

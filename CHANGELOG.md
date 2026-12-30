@@ -2,6 +2,10 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.6.3] - 2026-12-31
+
+- Preserve game cache protection when scanning a subfolder directly or opening a saved scan of it. Recognize case variations of the three supported player cache names.
+
 ## [1.6.2] - 2026-12-31
 
 - Prevent whole-folder cleanup from including recognized game data through a parent folder. Other files alongside it remain selectable.
