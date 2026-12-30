@@ -546,6 +546,7 @@ bitflags_lite! {
 		const IS_SENSITIVE_DIR = 1 << 7;
 		const IS_MANAGED_APP_BOUNDARY = 1 << 8;
 		const IS_PLAYER_DATA = 1 << 9;
+		const CONTAINS_PLAYER_DATA = 1 << 10;
 	}
 }
 
@@ -637,6 +638,14 @@ pub struct ArenaTree {
 	pub evidence: Vec<ClassificationEvidence>,
 }
 
+impl NodeFlags {
+	/// Whole-folder actions also cover every descendant. Siblings remain selectable.
+	#[must_use]
+	pub const fn covers_player_data(self) -> bool {
+		self.contains(Self::IS_PLAYER_DATA) || self.contains(Self::CONTAINS_PLAYER_DATA)
+	}
+}
+
 impl ArenaTree {
 	// Run on both fresh scans and snapshots whose stored evidence predates these checks.
 	fn guard_player_data(&mut self) {
@@ -651,6 +660,10 @@ impl ArenaTree {
 		let parts = place::parts(&self.root_path);
 		let inside = parts.windows(2).any(|p| resources(p[0], p[1]));
 		let mut protected = inside;
+		for f in &mut self.flags {
+			f.0 &= !NodeFlags::CONTAINS_PLAYER_DATA.0;
+			protected |= f.contains(NodeFlags::IS_PLAYER_DATA);
+		}
 		for idx in 0..self.len() {
 			if !self.flags[idx].contains(NodeFlags::IS_DIR) {
 				continue;
@@ -717,6 +730,13 @@ impl ArenaTree {
 					self.category[idx] = ReclaimCategory::RegularContent;
 					self.evidence[idx] = ClassificationEvidence::ManagedAppOrSdkBoundary;
 				}
+			}
+		}
+		for idx in (0..self.len()).rev() {
+			let p = self.parent[idx];
+			if p.is_some() && self.flags[idx].covers_player_data() {
+				let f = &mut self.flags[p.0 as usize];
+				*f = f.union(NodeFlags::CONTAINS_PLAYER_DATA);
 			}
 		}
 	}

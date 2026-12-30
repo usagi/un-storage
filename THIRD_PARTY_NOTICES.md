@@ -123,10 +123,10 @@ SOFTWARE.
 | cargo | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | cargo | unicode-linebreak | 0.1.5 | Apache-2.0 |
 | cargo | unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 |
-| cargo | unstorage-core | 1.6.1 | MIT |
-| cargo | unstorage-gui | 1.6.1 | MIT |
-| cargo | unstorage-mcp | 1.6.1 | MIT |
-| cargo | unstorage-scan | 1.6.1 | MIT |
+| cargo | unstorage-core | 1.6.2 | MIT |
+| cargo | unstorage-gui | 1.6.2 | MIT |
+| cargo | unstorage-mcp | 1.6.2 | MIT |
+| cargo | unstorage-scan | 1.6.2 | MIT |
 | cargo | unuit | 2.1.0 | MIT |
 | cargo | unuit-canvas | 3.1.0 | MIT |
 | cargo | unuit-line | 2.1.0 | MIT |
@@ -18563,7 +18563,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### unstorage-core 1.6.1 (cargo)
+### unstorage-core 1.6.2 (cargo)
 
 License: MIT
 
@@ -18589,7 +18589,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-gui 1.6.1 (cargo)
+### unstorage-gui 1.6.2 (cargo)
 
 License: MIT
 
@@ -18615,7 +18615,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-mcp 1.6.1 (cargo)
+### unstorage-mcp 1.6.2 (cargo)
 
 License: MIT
 
@@ -18641,7 +18641,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-scan 1.6.1 (cargo)
+### unstorage-scan 1.6.2 (cargo)
 
 License: MIT
 

@@ -319,6 +319,14 @@ pub fn discover_insights(tree: &ArenaTree, options: DiscoveryOptions) -> Vec<Dis
 	walk_discovery(tree, root, false, false, opts, &mut out);
 	// Temporary files count only as far as nobody uses them.
 	out.retain_mut(|insight| {
+		if insight.target_nodes.iter().any(|n| tree.flags[n.0 as usize].covers_player_data())
+			|| (insight.target_nodes.is_empty()
+				&& insight
+					.node
+					.is_some_and(|n| tree.flags[n.0 as usize].covers_player_data() && insight.reclaimable_bytes > 0))
+		{
+			return false;
+		}
 		let Some(node) = insight.node.filter(|&n| idle_temp_parts(tree, n).is_some()) else {
 			return true;
 		};
@@ -1352,8 +1360,8 @@ fn inspect_downloads_folder(tree: &ArenaTree, downloads_node: NodeId, out: &mut 
 				"Found by: a folder of the same name next to the archive (archives not read)"
 			),
 			suggested_action: say!(
-				"見直しトレイ: 展開後のフォルダと重複している元アーカイブを確認して整理できます",
-				"Review Tray: check the archives that repeat what is in the unpacked folder"
+				"見直しトレイ: 同名のフォルダーがあります。中身が同じかは未確認です。",
+				"Review Tray: a folder has the same name. The contents have not been compared."
 			),
 		});
 	}
@@ -1465,7 +1473,7 @@ fn inspect_directory_patterns(tree: &ArenaTree, dir_node: NodeId, opts: Discover
 
 	for child in tree.children_of(dir_node) {
 		let c_idx = child.0 as usize;
-		if tree.flags[c_idx].contains(NodeFlags::IS_PLAYER_DATA) {
+		if tree.flags[c_idx].covers_player_data() {
 			continue;
 		}
 		let cname = tree.node_name(child);

@@ -7,6 +7,25 @@ use super::super::persistence::{
 use super::*;
 use unstorage_core::ColdDataPolicy;
 
+#[test]
+fn game_media_review_does_not_offer_trash() {
+	let mut t = ArenaTree::with_capacity(5);
+	t.root_path = "C:/workspace".into();
+	let root = t.add_node(Id::NONE, "workspace", 0, 0, 1, Flags::IS_DIR);
+	let docs = t.add_node(root, "Documents", 0, 0, 1, Flags::IS_DIR);
+	let media = t.add_node(docs, "Screenshots", 0, 0, 1, Flags::IS_DIR);
+	t.add_node(media, "photo.png", 128 << 20, 128 << 20, 1, Flags::default());
+	t.rollup_subtree_sizes();
+	t.refine_semantic_categories(10, ColdDataPolicy::default());
+	let d = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d.clone())));
+	let ins = d.insights.iter().find(|i| i.rule_id == "documents.game_media").unwrap();
+	assert!(!s.insight_can_be_checked(&d, ins));
+	assert!(s.capabilities(&d, media).can_stage_archive);
+	assert!(s.insight_can_be_archived(&d, ins));
+}
+
 fn build_sample_state() -> (State, Id, Id, Id, Id, Id, Id, Id) {
 	let now = 1_800_000_000_i64;
 	let mut t = ArenaTree::with_capacity(24);

@@ -92,6 +92,7 @@ impl FileMark {
 			|| t.stamp[i] == 0
 			|| t.first_child[i].is_some()
 			|| t.is_virtual_guest_node(id)
+			|| t.flags[id.0 as usize].covers_player_data()
 			|| t.is_protected_or_inside_protected(id)
 			|| [
 				F::IS_CLOUD_PLACEHOLDER,

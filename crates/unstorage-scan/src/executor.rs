@@ -152,6 +152,16 @@ fn preflight(tree: &ArenaTree, basket: &CleanupBasket, check: &ChangeCheck) -> V
 		let is_dir = tree.flags.get(idx).is_some_and(|f| f.contains(NodeFlags::IS_DIR));
 		let mut issues = Vec::new();
 
+		if tree.flags.get(idx).is_some_and(|f| f.covers_player_data()) {
+			issues.push(PlanIssue {
+				severity: PlanIssueSeverity::Blocker,
+				kind: PlanIssueKind::ProtectedSubtree,
+				message: say!(
+					"ゲームの動作に必要なデータを含むため残します。",
+					"Kept because the selection includes game data."
+				),
+			});
+		}
 		if tree.is_protected_or_inside_protected(cand.node) {
 			issues.push(PlanIssue {
 				severity: PlanIssueSeverity::Blocker,

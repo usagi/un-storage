@@ -33,7 +33,7 @@ enum Line {
 	Scope(usize, usize),
 	/// Where the open row is, why it is listed, and what else can be done with it.
 	Facts(usize),
-	Content(Id),
+	Content(Id, bool),
 }
 
 impl Line {
@@ -43,7 +43,7 @@ impl Line {
 			Self::Row(_) | Self::Steam(_) => 54.,
 			Self::Scope(..) => SCOPE_H,
 			Self::Facts(_) => 70.,
-			Self::Content(_) => 30.,
+			Self::Content(..) => 30.,
 		}
 	}
 }
@@ -272,9 +272,25 @@ impl State {
 	}
 
 	pub(super) fn insight_can_be_checked(&self, d: &Data, ins: &DiscoveryInsight) -> bool {
-		section_of(d, ins) != Section::Special
+		section_of(d, ins) == Section::Remake
 			&& ins.reclaimable_bytes > 0
 			&& Self::insight_effective_targets(d, ins).iter().any(|&n| self.can_check_node(d, n))
+	}
+
+	pub(super) fn insight_can_be_archived(&self, d: &Data, ins: &DiscoveryInsight) -> bool {
+		section_of(d, ins) == Section::Own
+			&& ins.reclaimable_bytes > 0
+			&& matches!(
+				ins.kind,
+				InsightKind::GameMediaInDocuments
+					| InsightKind::ModelWeightsCluster
+					| InsightKind::DownloadsInstallers
+					| InsightKind::DownloadsExtractedArchive
+					| InsightKind::DownloadsLargeFiles
+			)
+			&& Self::insight_effective_targets(d, ins)
+				.iter()
+				.any(|&n| self.capabilities(d, n).can_stage_archive)
 	}
 
 	/// Used within the last days, so that taking it now would only make the user wait for it to come back.
@@ -370,7 +386,8 @@ impl State {
 					lines.push(Line::Facts(i));
 				} else {
 					lines.push(Line::Facts(i));
-					lines.extend(Self::insight_inline_children(d, ins).into_iter().map(Line::Content));
+					let allow = self.insight_can_be_checked(d, ins);
+					lines.extend(Self::insight_inline_children(d, ins).into_iter().map(|n| Line::Content(n, allow)));
 				}
 			}
 		}
@@ -455,7 +472,7 @@ impl State {
 					}
 				}
 				Line::Facts(i) => self.draw_facts(c, area(r.x + 44., r.y, r.w - 56., r.h), &d, i, p),
-				Line::Content(node) => self.draw_content_row(c, area(r.x + 38., r.y, r.w - 38., r.h), &d, node, p),
+				Line::Content(node, allow) => self.draw_content_row(c, area(r.x + 38., r.y, r.w - 38., r.h), &d, node, allow, p),
 			}
 			y += line.height();
 		}
@@ -509,7 +526,7 @@ impl State {
 		c.rect(area(r.x, r.bottom() - 1., r.w, 1.), 0., p.edge, 0.);
 
 		let text_x = r.x + 44.;
-		if chosen > 0 || (!pending && self.job.is_none() && self.insight_can_be_checked(d, ins)) {
+		if !pending && self.job.is_none() && self.insight_can_be_checked(d, ins) {
 			let hit = area(r.x + 4., r.y + 8., 36., 38.);
 			let mark = area(r.x + 13., r.y + 18., 18., 18.);
 			draw_checkbox(self, c, hit, mark, Action::ToggleCheckInsight(i), checked, partial, p);
@@ -641,7 +658,7 @@ impl State {
 				buttons.push((Action::CopyVhdxCompactCmd(node), Msg::InspVhdxCompactCmd, 118.));
 			} else if d.t.is_virtual_guest_node(node) {
 				buttons.push((Action::CopyWslInspectCmd(node), Msg::InspWslCopyCmd, 118.));
-			} else if section_of(d, ins) == Section::Own && self.insight_can_be_checked(d, ins) {
+			} else if self.insight_can_be_archived(d, ins) {
 				buttons.push((Action::StageArchiveInsight(i), Msg::ItemMoveDriveBtn, 150.));
 			}
 			for (action, label, width) in buttons {
@@ -660,10 +677,10 @@ impl State {
 		text(c, r.x, r.y + 36., text_w, 11.5, p.dim, why, 0.);
 	}
 
-	fn draw_content_row(&mut self, c: &mut Canvas<'_>, r: Bounds, d: &Data, node: Id, p: Palette) {
+	fn draw_content_row(&mut self, c: &mut Canvas<'_>, r: Bounds, d: &Data, node: Id, allow: bool, p: Palette) {
 		let caps = self.capabilities(d, node);
 		c.rect(area(r.x, r.bottom() - 1., r.w, 1.), 0., p.edge, 0.);
-		if (caps.can_stage_delete || caps.is_staged) && !caps.is_cleaned {
+		if allow && (caps.can_stage_delete || caps.is_staged) && !caps.is_cleaned {
 			let hit = area(r.x, r.y + 1., 28., 28.);
 			let mark = area(r.x + 6., r.y + 7., 16., 16.);
 			draw_checkbox(self, c, hit, mark, Action::ToggleCheck(node), caps.is_staged, caps.is_partial, p);

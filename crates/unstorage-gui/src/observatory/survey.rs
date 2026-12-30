@@ -1105,6 +1105,7 @@ impl State {
 		if id == Id(0)
 			|| d.hidden[idx]
 			|| d.t.flags[idx].contains(Flags::ACCESS_DENIED)
+			|| d.t.flags[idx].covers_player_data()
 			|| d.t.flags[idx].contains(Flags::IS_MANAGED_APP_BOUNDARY)
 			|| d.t.is_protected_or_inside_protected(id)
 		{
@@ -2092,6 +2093,9 @@ impl State {
 		let Some(ins) = d.insights.get(ins_idx).cloned() else {
 			return;
 		};
+		if !self.insight_can_be_archived(&d, &ins) {
+			return;
+		}
 		let targets = Self::insight_effective_targets(&d, &ins);
 		let dest_str = dest.to_string_lossy().into_owned();
 		let mut added = 0_u64;
@@ -2945,6 +2949,9 @@ impl State {
 				let Some(ins) = d.insights.get(ins_idx).cloned() else {
 					return;
 				};
+				if !self.insight_can_be_checked(&d, &ins) {
+					return;
+				}
 				let targets = Self::insight_effective_targets(&d, &ins);
 				if targets.is_empty() {
 					return;

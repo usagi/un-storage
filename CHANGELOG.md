@@ -2,6 +2,12 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.6.2] - 2026-12-31
+
+- Prevent whole-folder cleanup from including recognized game data through a parent folder. Other files alongside it remain selectable.
+- Remove deletion checkboxes from review suggestions and their expanded contents. Use the move button for eligible groups or select individual files in Disk.
+- Clarify that a matching folder name does not prove an archive was extracted.
+
 ## [1.6.1] - 2026-12-31
 
 - Protect recognized Unity game data when scanning folders or opening saved scans. Numbered folders could be mistaken for older versions and selected together for removal. They no longer count toward reclaimable space or provide a batch cleanup action based on numbering alone.

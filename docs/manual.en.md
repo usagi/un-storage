@@ -161,6 +161,8 @@ A WSL disk (`.vhdx`) does not go into the Basket with Space or the button, becau
 <details>
 <summary>The Tidy Up List and How Far to Clean Rust target/</summary>
 
+Items under **Check these yourself** have no deletion checkbox. Inspect the contents and choose a destination when a move button is available. To select individual files, use Disk. A folder containing recognized game data cannot be moved or removed as a whole.
+
 The list has three parts, each sorted by how much could go at most. The button on the right of a row shows its choices or contents, and why it is listed.
 
 - **Apps create these again**: temporary files, GPU shader caches, Rust `target/`, and package/build caches. **Pick What Apps Create Again** takes each row as it is shown. For a `target/` built within the last 7 days that means old versions only, or the incremental caches if there are none; built programs stay. Other caches used within the last 7 days are left out, and the line at the bottom says how many.

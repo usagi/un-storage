@@ -297,11 +297,7 @@ impl CleanupBasket {
 /// # Errors
 /// Returns why it has to stay.
 pub fn check_whole(tree: &ArenaTree, node: NodeId) -> Result<(), &'static str> {
-	if tree
-		.flags
-		.get(node.0 as usize)
-		.is_some_and(|f| f.contains(NodeFlags::IS_PLAYER_DATA))
-	{
+	if tree.flags.get(node.0 as usize).is_some_and(|f| f.covers_player_data()) {
 		return Err("Refusing: game data may be required to run the application.");
 	}
 	if tree.is_virtual_guest_node(node) {
@@ -356,7 +352,10 @@ pub fn check_external_proposal(tree: &ArenaTree, node: NodeId, action: &PlannedA
 	if tree.is_protected_or_inside_protected(node) {
 		return Err("Refusing to stage protected system or VCS (.git) node.");
 	}
-	if tree.flags[idx].contains(NodeFlags::ACCESS_DENIED) || tree.flags[idx].contains(NodeFlags::IS_MANAGED_APP_BOUNDARY) {
+	if tree.flags[idx].covers_player_data()
+		|| tree.flags[idx].contains(NodeFlags::ACCESS_DENIED)
+		|| tree.flags[idx].contains(NodeFlags::IS_MANAGED_APP_BOUNDARY)
+	{
 		return Err("Refusing: unreadable, or managed by an installed application.");
 	}
 
@@ -421,6 +420,31 @@ mod tests {
 				proposed_by_mcp: true,
 			},
 		)
+	}
+
+	#[test]
+	fn game_parent_is_not_a_cleanup_target() {
+		let mut t = ArenaTree::with_capacity(10);
+		t.root_path = "D:/workspace".into();
+		let root = t.add_node(NodeId::NONE, "workspace", 0, 0, 1, NodeFlags::IS_DIR);
+		let parent = t.add_node(root, "node_modules", 0, 0, 1, NodeFlags::IS_DIR);
+		let game = t.add_node(parent, "game", 0, 0, 1, NodeFlags::IS_DIR);
+		let data = t.add_node(game, "Game_Data", 0, 0, 1, NodeFlags::IS_DIR);
+		let assets = t.add_node(data, "StreamingAssets", 0, 0, 1, NodeFlags::IS_DIR);
+		let other = t.add_node(parent, "other.txt", 128, 128, 1, NodeFlags::default());
+		t.add_node(assets, "pack", 1 << 30, 1 << 30, 1, NodeFlags::default());
+		t.rollup_subtree_sizes();
+		t.refine_semantic_categories(10, crate::ColdDataPolicy::default());
+		for node in [parent, game, data, assets] {
+			assert!(check_whole(&t, node).is_err(), "{node:?}");
+			assert!(check_external_proposal(&t, node, &PlannedAction::MoveToTrash).is_err());
+		}
+		assert!(check_whole(&t, other).is_ok());
+		assert!(
+			!crate::discover_insights(&t, crate::DiscoveryOptions::default())
+				.iter()
+				.any(|i| i.node == Some(parent))
+		);
 	}
 
 	#[test]
