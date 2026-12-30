@@ -99,7 +99,7 @@ pub(super) fn find(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
 	groups.sort_unstable_by_key(|(_, v)| (std::cmp::Reverse(len(v[0]).saturating_mul((v.len() - 1) as u64)), v[0].0));
 	for (index, (digest, mut group)) in groups.into_iter().enumerate() {
 		m.check()?;
-		order(d, &t.view, &mut group);
+		order(d, &t.view, &mut group, m)?;
 		t.checked.push(Arc::new(Group {
 			external: None,
 			digest,
@@ -313,6 +313,7 @@ impl State {
 			)
 		};
 		let mut keep = HashMap::new();
+		self.selection.bytes = None;
 		self.selection.many.clear();
 		for (&n, &group) in &self.files.current.copies {
 			if self.is_node_staged(n) {

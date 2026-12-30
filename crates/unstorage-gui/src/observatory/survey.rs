@@ -18,11 +18,13 @@
 	clippy::wildcard_imports
 )]
 
+mod atlas;
 mod breakdown;
 pub(super) mod data;
 mod disc;
 mod draw;
 mod filters;
+mod finder;
 mod growth;
 mod library;
 mod list;
@@ -165,6 +167,13 @@ enum Action {
 	Track,
 	List(Listing),
 	ToggleSplit,
+	Map,
+	MapColor,
+	ResizeMap,
+	CopyNames,
+	CopyDetails,
+	Invert,
+	ExpandMap,
 	Batch(bool),
 	ClearSelection,
 	Breakdown(Id, bool),
@@ -172,6 +181,9 @@ enum Action {
 	SortGroups(usize),
 	SearchHere(Id),
 	SearchAll,
+	Across,
+	RecordHit(usize),
+	RecordPage(bool),
 	EditGoal,
 	Space(planner::Command),
 	ReviewRemaining,
@@ -245,6 +257,9 @@ enum Action {
 }
 
 enum Output {
+	Partial(Arc<Data>),
+	Live(Arc<Meter>, String),
+	Across(String, Vec<finder::Hit>),
 	Plans(Box<planner::Options>),
 	Photos(library::Photos),
 	Media(library::Loaded),
@@ -344,6 +359,7 @@ pub(super) struct State {
 	click: Option<(Id, Instant, f32, f32)>,
 	disc: disc::Disc,
 	tree_disc: disc::Disc,
+	atlas: atlas::Atlas,
 	relief: relief::Relief,
 
 	data: Option<Arc<Data>>,
@@ -366,6 +382,7 @@ pub(super) struct State {
 	desc: bool,
 	query: String,
 	search_scope: breakdown::Scope,
+	finder: finder::Finder,
 	find_scope: breakdown::Scope,
 	summary: breakdown::Summary,
 	free_goal: Option<u64>,
@@ -482,6 +499,7 @@ impl Default for State {
 			desc: true,
 			query: String::new(),
 			search_scope: breakdown::Scope::default(),
+			finder: finder::Finder::default(),
 			find_scope: breakdown::Scope::default(),
 			summary: breakdown::Summary::default(),
 			free_goal: None,
@@ -511,6 +529,7 @@ impl Default for State {
 			phase: AppPhase::Launcher,
 			disc: disc::Disc::default(),
 			tree_disc: disc::Disc::default(),
+			atlas: atlas::Atlas::default(),
 			relief: relief::Relief::default(),
 			active_tab: WorkspaceTab::Disk,
 			modal: ModalKind::None,
@@ -754,6 +773,10 @@ impl State {
 		self.exclude_dot_dirs = settings.exclude_dot_dirs;
 		self.keep_records = settings.keep_records;
 		self.fast_drive_scan = settings.fast_drive_scan;
+		self.split = settings.layout.0;
+		self.atlas.map = settings.layout.1;
+		self.atlas.color = settings.layout.2.min(2);
+		self.atlas.width = f32::from(settings.layout.3);
 		self.win_geometry = (settings.win_width, settings.win_height, settings.win_x, settings.win_y);
 	}
 
@@ -767,6 +790,7 @@ impl State {
 			exclude_dot_dirs: self.exclude_dot_dirs,
 			keep_records: self.keep_records,
 			fast_drive_scan: self.fast_drive_scan,
+			layout: (self.split, self.atlas.map, self.atlas.color, self.atlas.width as u16),
 			win_width: self.win_geometry.0,
 			win_height: self.win_geometry.1,
 			win_x: self.win_geometry.2,
@@ -1400,6 +1424,12 @@ impl State {
 	}
 
 	fn finish(&mut self, out: Answer) {
+		if let Ok(Output::Live(m, label)) = out {
+			if self.finder.meter.as_ref().is_some_and(|a| Arc::ptr_eq(a, &m)) {
+				self.finder.label = label;
+			}
+			return;
+		}
 		if let Ok(Output::Media(preview)) = out {
 			self.files.receive_media(preview);
 			return;
@@ -1452,11 +1482,27 @@ impl State {
 		self.hover = None;
 
 		match out {
+			Ok(Output::Partial(data)) => {
+				self.phase = AppPhase::Ready;
+				if !cancelled {
+					self.fresh = Some((data, secs));
+					self.adopt_fresh();
+				}
+			}
+			Ok(Output::Across(q, hits)) => {
+				self.phase = AppPhase::Ready;
+				if !cancelled {
+					self.editing = Some(Action::Find);
+					self.set_input_text(&q);
+					self.finder.records = Some((q, hits, 0));
+				}
+			}
 			Ok(Output::Plans(options)) => self.accept_options(*options, cancelled),
 			Ok(Output::Files(result)) => self.accept_files(*result),
 			Ok(Output::QuickFiles(data, table)) => self.open_tree_with_files(data, secs, Some(*table)),
 			Ok(
 				Output::Media(_)
+				| Output::Live(..)
 				| Output::Photos(_)
 				| Output::ActivateWindow
 				| Output::CustodyDue(_)
@@ -1901,6 +1947,8 @@ impl State {
 		self.desc = true;
 		self.disc = disc::Disc::default();
 		self.tree_disc = disc::Disc::default();
+		self.atlas.key = None;
+		self.atlas.full = false;
 		self.click = None;
 		self.since = None;
 		self.selected = None;
@@ -2014,8 +2062,11 @@ impl State {
 		}
 		if self.context_menu.is_none() && self.modal == ModalKind::None && self.editing.is_none() && self.data.is_some() {
 			match self.active_tab {
-				WorkspaceTab::Disk => return self.disc.hit(x, y),
-				WorkspaceTab::Explorer if self.split && self.listing == Listing::Folders => return self.tree_disc.hit(x, y),
+				WorkspaceTab::Explorer if self.browsing() || self.listing == Listing::Search => return self.ring_hit(x, y),
+				WorkspaceTab::Disk if !self.atlas.map => return self.disc.hit(x, y),
+				WorkspaceTab::Explorer if !self.atlas.map && self.split && self.listing == Listing::Folders => {
+					return self.tree_disc.hit(x, y);
+				}
 				_ => {}
 			}
 		}
@@ -2374,7 +2425,25 @@ impl State {
 	}
 
 	/// Moves on with background scans whenever nothing the user is doing would be interrupted.
+	fn refresh_branch(&mut self, bus: &EventLoopProxy<Answer>) {
+		if self.refresh.is_some() || self.fresh.is_some() {
+			self.notice = i18n::msg(Msg::RefreshBusyWait).into();
+			return;
+		}
+		let Some(d) = self.data.clone() else { return };
+		let n = if self.active_tab == WorkspaceTab::Disk {
+			self.disc.picked().unwrap_or(self.disc.root())
+		} else {
+			self.selected.unwrap_or(Id(0))
+		};
+		let target = if d.dir(n) { n } else { d.t.parent[n.0 as usize] };
+		let exclude = self.exclude_dot_dirs;
+		self.start(bus, d.path(target), move |m| {
+			library::refresh(&d, target, m, exclude).map(|(fresh, _)| Output::Partial(fresh))
+		});
+	}
 	fn settle(&mut self, bus: &EventLoopProxy<Answer>) {
+		self.preview_query(bus);
 		self.hand_over_refresh();
 		if self.job.is_some() {
 			return;
@@ -2541,7 +2610,9 @@ impl State {
 			dropped += usize::from(!kept);
 		}
 
+		let tabs = self.files.remap_tabs(&old, &new);
 		self.open_tree(new.clone(), secs);
+		self.files.restore_tabs(tabs);
 		self.basket = basket;
 		self.insight_scope_choice = scopes;
 		self.active_tab = tab;
@@ -2552,7 +2623,11 @@ impl State {
 		self.selected = selected;
 		self.show_listing(Listing::Folders);
 		if many.len() > 1 {
-			self.selection.many = many;
+			let mut visible = HashSet::new();
+			visible.extend(self.rows.iter().copied().filter(|n| many.contains(n)));
+			if visible.len() > 1 {
+				self.selection.many = visible;
+			}
 		}
 		self.offset = row;
 		self.disc.open(disc_root);
@@ -3035,7 +3110,21 @@ impl State {
 				self.selection = list::Selection::default();
 				self.selected = None;
 			}
-			Action::ToggleSplit => self.split = !self.split,
+			Action::ToggleSplit => {
+				self.split = !self.split;
+				self.persist_settings();
+			}
+			Action::Map => {
+				self.atlas.map = !self.atlas.map;
+				self.persist_settings();
+			}
+			Action::MapColor => {
+				self.atlas.map = true;
+				self.atlas.color = (self.atlas.color + 1) % 3;
+				self.persist_settings();
+			}
+
+			Action::ExpandMap => self.atlas.full = !self.atlas.full,
 			Action::Space(cmd) => self.space_command(cmd, bus),
 			Action::EditGoal => {
 				self.editing = Some(a);
@@ -3075,6 +3164,17 @@ impl State {
 				self.editing = Some(Find);
 				self.set_input_text("");
 			}
+			Action::Across => self.search_records(bus),
+			Action::RecordHit(i) => self.open_hit(i, bus),
+			Action::RecordPage(next) => {
+				if let Some((_, hits, start)) = &mut self.finder.records {
+					if next && *start + 6 < hits.len() {
+						*start += 6;
+					} else if !next {
+						*start = start.saturating_sub(6);
+					}
+				}
+			}
 			Action::SearchAll => self.find_scope = breakdown::Scope::default(),
 			Action::FilterPreset(key) => self.filter_preset(key),
 			Up => {
@@ -3085,14 +3185,28 @@ impl State {
 				}
 				self.leave_list();
 			}
-			Copy => {
+			Copy | Action::CopyDetails | Action::CopyNames => {
 				let selected = if self.active_tab == WorkspaceTab::Disk {
 					self.disc.picked()
 				} else {
 					self.selected
 				};
 				if let (Some(d), Some(id)) = (&self.data, selected) {
-					self.notice = match arboard::Clipboard::new().and_then(|mut c| c.set_text(d.path(id))) {
+					let format_row = |n: Id| match a {
+						Action::CopyNames => d.name(n).to_string(),
+						Action::CopyDetails => format!("{}\t{}", d.t.allocated_bytes[n.0 as usize], d.path(n)),
+						_ => d.path(n),
+					};
+					let value = if !self.selection.many.is_empty() && self.active_tab == WorkspaceTab::Explorer {
+						self.visible_selection()
+							.filter(|n| self.selection.many.contains(n))
+							.map(format_row)
+							.collect::<Vec<_>>()
+							.join("\n")
+					} else {
+						format_row(id)
+					};
+					self.notice = match arboard::Clipboard::new().and_then(|mut c| c.set_text(value)) {
 						Ok(()) => i18n::msg(Msg::NoticeCopiedPath).into(),
 						Err(e) => e.to_string(),
 					};
@@ -3263,7 +3377,7 @@ impl State {
 						self.start(bus, i18n::msg(Msg::SortingRows).into(), move |m| {
 							m.phase(4, rows.len());
 							m.check()?;
-							d.order(&mut rows, i, desc);
+							d.order_checked(&mut rows, i, desc, m)?;
 							m.check()?;
 							Ok(Output::Sorted(rows, i, desc))
 						});
@@ -3280,7 +3394,8 @@ impl State {
 					self.reveal = true;
 				}
 			}
-			Track => {}
+			Action::Invert => self.invert_visible(),
+			Track | Action::ResizeMap => {}
 		}
 	}
 

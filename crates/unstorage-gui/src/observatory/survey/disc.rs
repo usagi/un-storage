@@ -700,23 +700,67 @@ impl State {
 		};
 		let (vol_total, free) = self.effective_volume_info(&d);
 		let mut disc = std::mem::take(&mut self.disc);
+		let picked = disc
+			.picked
+			.filter(|id| self.atlas.map && d.t.parent.get(id.0 as usize) == Some(&disc.root()));
 		disc.refresh_model(&d, vol_total.saturating_sub(free), free);
+		if let Some(id) = picked {
+			disc.pick(id);
+		}
 		self.draw_disc_heading(c, w, &d, &disc, p);
 
 		let top = 128.;
 		let bottom = h - 42.;
 		let diameter = (bottom - top).min(w * 0.5).max(200.);
-		disc.place = Place {
-			cx: 26. + diameter / 2.,
-			cy: f32::midpoint(top, bottom),
-			radius: diameter / 2.,
-		};
 		let theme = self.effective_theme();
 		let paint = Paint::for_theme(theme, p);
-		self.paint_disc(c, &d, &mut disc, &paint, p);
 		self.disc = disc;
+		self.map_buttons(c, area(26., top, 226., 28.), p);
+		draw_step_button(
+			self,
+			c,
+			area(262., top, 116., 28.),
+			Action::ExpandMap,
+			if self.atlas.full {
+				library::tr("戻す", "Restore")
+			} else {
+				library::tr("最大化", "Expand")
+			},
+			self.atlas.full,
+			p,
+		);
+		draw_step_button(
+			self,
+			c,
+			area(388., top, 114., 28.),
+			Action::EditGoal,
+			library::tr("空きの目標", "Set goal"),
+			false,
+			p,
+		);
+		let plot = area(
+			26.,
+			top + 36.,
+			if self.atlas.full { w - 52. } else { (w * 0.49).max(diameter) },
+			bottom - top - 36.,
+		);
+		if self.atlas.map {
+			self.paint_map(c, plot, &d, self.disc.root(), false, p);
+		} else {
+			let mut disc = std::mem::take(&mut self.disc);
+			disc.place = Place {
+				cx: plot.x + plot.w / 2.,
+				cy: plot.y + plot.h / 2.,
+				radius: plot.w.min(plot.h) / 2.,
+			};
+			self.paint_disc(c, &d, &mut disc, &paint, p);
+			self.disc = disc;
+		}
+		if self.atlas.full {
+			return;
+		}
 
-		let left = 26. + diameter + 34.;
+		let left = plot.right() + 24.;
 		let mut side = area(left, top, w - left - 26., bottom - top);
 		if self.needs_room(&d) {
 			self.draw_relief_card(c, area(side.x, side.y, side.w, relief::CARD_H), &d, p);
@@ -1366,6 +1410,90 @@ fn draw_disc_labels(c: &mut Canvas<'_>, d: &Data, disc: &Disc, paint: &Paint) {
 				let (x, y) = middle;
 				text(c, x - name_w / 2. - 2., y - 10., name_w + 4., 11., paint.ink, name, 0.5);
 			}
+		}
+	}
+}
+
+impl State {
+	pub(super) fn ring_hit(&self, x: f32, y: f32) -> Option<Action> {
+		let (cx, cy, r) = self.atlas.ring?;
+		let radius = (x - cx).hypot(y - cy);
+		if radius < r * 0.42 || radius > r {
+			return None;
+		}
+		let total = self.atlas.items.iter().map(|t| t.weight as f64).sum::<f64>();
+		let mut rest = f64::from(angle(x - cx, y - cy) / std::f32::consts::TAU) * total;
+		for tile in &self.atlas.items {
+			rest -= tile.weight as f64;
+			if rest < 0. {
+				return tile.id.map(Action::Row);
+			}
+		}
+		None
+	}
+	pub(super) fn draw_result_ring(&mut self, c: &mut Canvas<'_>, r: Bounds, d: &Data, p: Palette) {
+		let radius = (r.w.min(r.h - 42.) * 0.48).max(1.);
+		let cx = r.x + r.w * 0.5;
+		let cy = r.y + (r.h - 42.) * 0.5;
+		self.atlas.ring = Some((cx, cy, radius));
+		let scale = c.scale();
+		let side = (radius * 2. * scale).ceil() as usize + 4;
+		let key = (side, self.effective_theme(), self.selected, self.hover);
+		let total = self.atlas.items.iter().map(|t| t.weight as f64).sum::<f64>();
+		if self.atlas.ring_key != Some(key) {
+			let mut sum = 0.;
+			let mut from = 0.;
+			let arcs = self
+				.atlas
+				.items
+				.iter()
+				.enumerate()
+				.map(|(i, t)| {
+					sum += t.weight as f64;
+					let to = (sum / total) as f32 * std::f32::consts::TAU;
+					let hot = t.id.is_some_and(|n| self.selected == Some(n) || self.hover == Some(Action::Row(n)));
+					let color = if hot {
+						p.accent
+					} else if t.id.is_none() {
+						p.dim
+					} else {
+						[p.mint, p.blue, p.rose][i % 3]
+					};
+					let arc = Arc2 {
+						from,
+						to,
+						r0: radius * scale * 0.42,
+						r1: radius * scale,
+						color,
+						alpha: if hot { 1. } else { 0.8 },
+						rim: None,
+					};
+					from = to;
+					arc
+				})
+				.collect::<Vec<_>>();
+			self.atlas.layer = rasterize(side, radius * scale, &arcs, None, scale);
+			self.atlas.ring_key = Some(key);
+		}
+		blend_layer(
+			c,
+			&self.atlas.layer,
+			side,
+			(cx * scale - side as f32 / 2.).round() as isize,
+			(cy * scale - side as f32 / 2.).round() as isize,
+		);
+		text(c, cx - radius * 0.42, cy - 10., radius * 0.84, 13., p.ink, size(total as u64), 0.5);
+		if let Some(Action::Row(n)) = self.hover {
+			text(
+				c,
+				r.x,
+				r.bottom() - 32.,
+				r.w,
+				12.,
+				p.ink,
+				format!("{}  {}", size(d.t.allocated_bytes[n.0 as usize]), d.name(n)),
+				0.5,
+			);
 		}
 	}
 }

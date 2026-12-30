@@ -328,6 +328,7 @@ fn persistence_round_trip_and_unknown_keys() {
 		exclude_dot_dirs: false,
 		keep_records: false,
 		fast_drive_scan: false,
+		layout: (false, true, 2, 332),
 		win_width: Some(1500.0),
 		win_height: Some(900.0),
 		win_x: Some(40),
@@ -342,6 +343,7 @@ fn persistence_round_trip_and_unknown_keys() {
 	std::fs::write(&settings_path, raw).unwrap();
 
 	let loaded = load_settings_from(&settings_path);
+	assert_eq!(loaded.layout, cfg.layout);
 	assert_eq!(loaded.theme, 3);
 	assert_eq!(loaded.visual_tier, 2);
 	assert_eq!(loaded.archive_dest, Some(PathBuf::from("D:/Archive")));
@@ -1934,4 +1936,75 @@ fn archive_changes_keep_unrelated_items_and_cancel_drops_the_request() {
 			destination_root: "E:/Archive".into()
 		})
 	);
+}
+
+#[test]
+fn alternatives_keep_size_and_name_together() {
+	let (s, ..) = build_sample_state();
+	let d = s.data.unwrap();
+	let m = Meter::default();
+	let rows = d.search("ext:exe min:1GiB || ext:toml max:10KiB", 1, true, &m).unwrap();
+	assert_eq!(rows.len(), 1);
+	assert_eq!(d.name(rows[0]), "Cargo.toml");
+	assert!(filters::Filters::parse("kana:あぷり and:版").unwrap().matches_name("アプリ新版"));
+	assert!(!filters::Filters::parse("kana:あぷり and:版").unwrap().matches_name("アプリ"));
+}
+#[test]
+fn invert_stays_in_the_table() {
+	let (mut s, bin, obj, target, ..) = build_sample_state();
+	s.active_tab = WorkspaceTab::Explorer;
+	s.listing = Listing::Folders;
+	s.rows = vec![bin, obj, target];
+	s.selected = Some(obj);
+	s.invert_visible();
+	assert_eq!(s.selection.many, HashSet::from([bin, target]));
+	s.invert_visible();
+	assert_eq!(s.selected, Some(obj));
+	assert!(s.selection.many.is_empty());
+}
+
+#[test]
+fn merged_sort_matches_single_sort_and_stops_when_cancelled() {
+	let mut rows: Vec<_> = (0..400_003u32).map(|i| Id(i.wrapping_mul(97_213) % 431_011)).collect();
+	let mut expected = rows.clone();
+	expected.sort_unstable_by_key(|id| id.0);
+	let m = Meter::default();
+	data::sort_checked(&mut rows, &m, |a, b| a.0.cmp(&b.0)).unwrap();
+	assert_eq!(rows, expected);
+	m.scan.cancelled.store(true, Relaxed);
+	assert!(data::sort_checked(&mut rows, &m, |a, b| a.0.cmp(&b.0)).is_err());
+}
+
+#[test]
+fn map_and_search_controls_fit_compact_window() {
+	let (mut s, ..) = build_sample_state();
+	let Ok(mut fonts) = Fonts::system() else { return };
+	let mut pixels = vec![0; 1080 * 620];
+	let mut check = |s: &mut State| {
+		let mut c = Canvas::new(&mut pixels, 1080, 1., &mut fonts).unwrap();
+		s.draw(&mut c, 1080., 620., 1.);
+		assert_hits_valid(s, 1080., 620., 1., "map");
+	};
+	s.active_tab = WorkspaceTab::Disk;
+	s.atlas.map = true;
+	check(&mut s);
+	assert!(s.hits.iter().any(|(_, a)| matches!(a, Action::DiscPick(_))));
+	s.atlas.full = true;
+	check(&mut s);
+	s.active_tab = WorkspaceTab::Explorer;
+	s.split = true;
+	s.show_listing(Listing::Folders);
+	check(&mut s);
+	let table = library::record_results(s.data.as_ref().unwrap(), "ext:bin,exe,toml".into(), &Meter::default()).unwrap();
+	s.accept_quick_files(table);
+	s.atlas.results = true;
+	check(&mut s);
+	assert!(s.hits.iter().any(|(b, a)| b.x < 300. && matches!(a, Action::Row(_))));
+	s.atlas.map = false;
+	check(&mut s);
+	let (x, y, r) = s.atlas.ring.unwrap();
+	assert!(matches!(s.hit(x + r * 0.7, y), Some(Action::Row(_))));
+	s.editing = Some(Action::Find);
+	check(&mut s);
+	assert!(s.hits.iter().any(|(_, a)| *a == Action::Across));
 }

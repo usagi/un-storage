@@ -635,6 +635,7 @@ impl State {
 		let eff_theme = self.effective_theme();
 		let p = Palette::for_theme(eff_theme);
 		let tier = self.visual_tier;
+		self.atlas.ring = None;
 		self.hits.clear();
 		self.ime_spot = None;
 		self.track = None;
@@ -1105,10 +1106,19 @@ impl State {
 				draw_button(self, c, area(x, 58., width, 30.), Action::FilterPreset(preset), label, false, p);
 				x += width + 10.;
 			}
+			draw_button(
+				self,
+				c,
+				area(x, 58., 140., 30.),
+				Action::Across,
+				library::tr("全記録を検索", "All records"),
+				false,
+				p,
+			);
 			if let Some(d) = &self.data
 				&& self.find_scope != breakdown::Scope::default()
 			{
-				let caption = fit_path_middle(c, &self.find_scope.label(d), 12., w - 230.);
+				let caption = fit_path_middle(c, &format!("{}   {}", self.finder.label, self.find_scope.label(d)), 12., w - 230.);
 				text(c, 18., 94., w - 230., 12., p.accent, caption, 0.);
 				draw_button(
 					self,
@@ -1120,7 +1130,70 @@ impl State {
 					p,
 				);
 			} else {
-				text(c, 18., 94., w - 36., 12., p.ink, i18n::msg(Msg::FilterHint), 0.);
+				text(
+					c,
+					18.,
+					94.,
+					w - 36.,
+					12.,
+					p.ink,
+					if self.finder.label.is_empty() {
+						i18n::msg(Msg::FilterHint).to_owned()
+					} else {
+						format!("{}     and:…   not:…   kana:…   ||   ext:…", self.finder.label)
+					},
+					0.,
+				);
+			}
+			if let Some((_, hits, start)) = &self.finder.records {
+				let blocked = self.blocks_record_switch();
+				let y = 126.;
+				c.rect(area(0., y, w, 248.), 0., p.panel, 0.);
+				let label = if blocked {
+					library::tr(
+						"切替前にバスケットと更新を確認してください",
+						"Resolve Basket and refresh before switching",
+					)
+				} else {
+					library::tr("場所ごとの最新記録 · ファイルのみ", "Latest record per location · files only")
+				};
+				text(c, 18., y, w - 210., 13., p.ink, format!("{label}  ({})", hits.len()), 0.);
+				self.hits.retain(|(b, _)| b.y < y);
+				for (i, item) in hits.iter().enumerate().skip(*start).take(6) {
+					let b = area(18., y + 33. + (i - *start) as f32 * 34., w - 36., 31.);
+					if !blocked && item.available {
+						self.hits.push((b, Action::RecordHit(i)));
+					}
+					c.rect(
+						b,
+						5.,
+						if self.hover == Some(Action::RecordHit(i)) {
+							p.sel
+						} else {
+							p.raised
+						},
+						0.,
+					);
+					let line = fit_path_middle(c, &item.label, 13., b.w - 18.);
+					text(
+						c,
+						26.,
+						b.y + 6.,
+						b.w - 18.,
+						13.,
+						if item.available { p.ink } else { p.rose },
+						line,
+						0.,
+					);
+				}
+				let prev = *start > 0;
+				let next = *start + 6 < hits.len();
+				if prev {
+					draw_button(self, c, area(w - 164., y, 66., 27.), Action::RecordPage(false), "←", false, p);
+				}
+				if next {
+					draw_button(self, c, area(w - 88., y, 66., 27.), Action::RecordPage(true), "→", false, p);
+				}
 			}
 		}
 

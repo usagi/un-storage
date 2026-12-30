@@ -54,6 +54,7 @@ fn width_of(c: &mut Canvas<'_>, s: &str, pt: f32) -> f32 {
 
 #[derive(Default)]
 pub(super) struct Selection {
+	pub bytes: Option<u64>,
 	pub anchor: Option<Id>,
 	pub many: HashSet<Id>,
 }
@@ -116,6 +117,7 @@ impl State {
 	}
 
 	pub(super) fn refill(&mut self) {
+		self.atlas.key = None;
 		let Some(d) = self.growth_data().or_else(|| self.data.clone()) else {
 			return;
 		};
@@ -285,9 +287,31 @@ impl State {
 		// The dock of the Basket takes the place below as soon as something is in it.
 		let bottom = if self.basket_exact.is_empty() { footer + 62. } else { footer - 6. };
 		let card = area(12., bottom - CARD_H, w - 24., CARD_H);
-		let side = if self.split && self.listing == Listing::Folders {
-			let width = (w * 0.30).min(card.y - 64.);
-			self.draw_tree_disc(c, area(12., 54., width, card.y - 60.), &d, p);
+		let side = if self.split && matches!(self.listing, Listing::Folders | Listing::Search) {
+			let width = (if self.atlas.width > 0. { self.atlas.width } else { w * 0.30 }).clamp(230., (w - 744.).max(230.));
+			self.map_buttons(c, area(12., 57., width, 28.), p);
+			let pane = area(12., 93., width, card.y - 99.);
+			if self.listing == Listing::Search {
+				self.paint_map(c, pane, &d, self.search_scope.root, true, p);
+			} else if self.atlas.map {
+				let picked = self.selected.unwrap_or(Id(0));
+				let root = if picked == Id(0) || self.expanded.contains(&picked) {
+					picked
+				} else {
+					d.t.parent[picked.0 as usize]
+				};
+				self.paint_map(c, pane, &d, root, false, p);
+			} else {
+				self.draw_tree_disc(c, pane, &d, p);
+			}
+			let grip = area(width + 13., 56., 8., card.y - 66.);
+			self.hits.push((grip, Action::ResizeMap));
+			c.rect(
+				area(grip.x + 2., grip.y + grip.h / 2. - 27., 4., 54.),
+				2.,
+				if self.hover == Some(Action::ResizeMap) { p.accent } else { p.edge },
+				0.,
+			);
 			width + 10.
 		} else {
 			0.
@@ -425,13 +449,17 @@ impl State {
 				}
 			}
 		};
-		if self.listing == Listing::Folders {
+		if matches!(self.listing, Listing::Folders | Listing::Search) {
 			draw_step_button(
 				self,
 				c,
 				area(x, y, 126., 28.),
 				Action::ToggleSplit,
-				i18n::msg(Msg::Split),
+				if self.listing == Listing::Search {
+					library::tr("ファイル図", "File plot")
+				} else {
+					i18n::msg(Msg::Split)
+				},
 				self.split,
 				p,
 			);
@@ -697,7 +725,40 @@ impl State {
 		if !self.selection.many.is_empty() {
 			let count = i18n::fmt(Msg::BatchCount, &[("n", &self.selection.many.len().to_string())]);
 			text(c, x, card.y + 13., card.w - 630., 15., p.ink, count, 0.);
-			text(c, x, card.y + 49., card.w - 36., 12., p.dim, i18n::msg(Msg::BatchHint), 0.);
+			let bytes = self.selection.bytes.unwrap_or_else(|| {
+				self.selection
+					.many
+					.iter()
+					.filter(|&&n| {
+						let mut at = d.t.parent[n.0 as usize];
+						while at.is_some() {
+							if self.selection.many.contains(&at) {
+								return false;
+							}
+							at = d.t.parent[at.0 as usize];
+						}
+						true
+					})
+					.map(|n| d.t.allocated_bytes[n.0 as usize])
+					.fold(0u64, u64::saturating_add)
+			});
+			self.selection.bytes = Some(bytes);
+			text(
+				c,
+				x,
+				card.y + 49.,
+				card.w - 36.,
+				12.,
+				p.dim,
+				format!(
+					"{}  ·  {}  ·  Ctrl+I {}  ·  Ctrl+Shift+C {}",
+					size(bytes),
+					i18n::msg(Msg::BatchHint),
+					library::tr("反転", "Invert"),
+					library::tr("容量とパス", "Bytes and path")
+				),
+				0.,
+			);
 			if self.job.is_none() {
 				let mut right = card.right() - 18.;
 				for (a, label, width) in [
@@ -771,6 +832,39 @@ impl State {
 }
 
 impl State {
+	pub(super) fn visible_selection(&self) -> impl Iterator<Item = Id> + '_ {
+		let rows = if self.browsing() {
+			self.files.comparison().unwrap_or(&self.rows)
+		} else {
+			&self.rows
+		};
+		rows.iter().copied()
+	}
+	pub(super) fn invert_visible(&mut self) {
+		if self.modal != ModalKind::None
+			|| self.context_menu.is_some()
+			|| self.active_tab != WorkspaceTab::Explorer
+			|| matches!(self.listing, Listing::Gone | Listing::Groups)
+			|| self.browsing() && (self.files.preview() || self.files.panel.is_some())
+		{
+			return;
+		}
+		let mut ids = self
+			.visible_selection()
+			.filter(|n| !self.selection.many.contains(n) && Some(*n) != self.selected);
+		let next = ids.next();
+		let mut many: HashSet<_> = ids.collect();
+		if !many.is_empty() {
+			many.extend(next);
+		}
+		self.selected = next;
+		self.selection = Selection {
+			bytes: None,
+			many,
+			anchor: next,
+		};
+		self.reveal = true;
+	}
 	pub(super) fn select_row(&mut self, n: Id, ctrl: bool, shift: bool) {
 		if self.browsing() {
 			self.files.focus_photo(n);
@@ -780,6 +874,7 @@ impl State {
 		} else {
 			&self.rows
 		};
+		self.selection.bytes = None;
 		let mut focus = Some(n);
 		let selection = &mut self.selection;
 		if shift {

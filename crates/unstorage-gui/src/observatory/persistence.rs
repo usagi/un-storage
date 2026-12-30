@@ -28,6 +28,7 @@ pub(super) struct AppSettings {
 	pub keep_records: bool,
 	/// Ask for administrator approval to read whole NTFS drives from their file table.
 	pub fast_drive_scan: bool,
+	pub layout: (bool, bool, u8, u16),
 	pub win_width: Option<f32>,
 	pub win_height: Option<f32>,
 	pub win_x: Option<i32>,
@@ -48,6 +49,7 @@ impl Default for AppSettings {
 			exclude_dot_dirs: true,
 			keep_records: true,
 			fast_drive_scan: true,
+			layout: (true, false, 0, 0),
 			win_width: None,
 			win_height: None,
 			win_x: None,
@@ -163,6 +165,9 @@ pub(super) fn load_settings_from(path: &Path) -> AppSettings {
 			s.prefer_direct_delete = v;
 		}
 	}
+	if let Some(layout) = val.get("explorer_layout").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+		s.layout = layout;
+	}
 	if let Some(v) = val.get("fast_drive_scan").and_then(Value::as_bool) {
 		s.fast_drive_scan = v;
 	}
@@ -212,6 +217,7 @@ pub(super) fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<()
 	map.insert("removal_defaults".to_owned(), Value::from(REMOVAL_DEFAULTS_REVISION));
 	map.insert("auto_compact_vhdx".to_owned(), Value::from(settings.auto_compact_vhdx));
 	map.insert("prefer_direct_delete".to_owned(), Value::from(settings.prefer_direct_delete));
+	map.insert("explorer_layout".to_owned(), serde_json::json!(settings.layout));
 	map.insert("fast_drive_scan".to_owned(), Value::from(settings.fast_drive_scan));
 	map.insert("keep_records".to_owned(), Value::from(settings.keep_records));
 	map.insert("exclude_dot_dirs".to_owned(), Value::from(settings.exclude_dot_dirs));

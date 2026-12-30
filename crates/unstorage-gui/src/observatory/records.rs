@@ -57,6 +57,32 @@ impl RecordStore {
 		found
 	}
 
+	pub(super) fn latest_per_root(&self) -> std::io::Result<Vec<Record>> {
+		let mut records = Vec::new();
+		if !self.dir.try_exists()? {
+			return Ok(records);
+		}
+		for folder in fs::read_dir(&self.dir)? {
+			let folder = folder?;
+			if !folder.file_type()?.is_dir() {
+				continue;
+			}
+			let mut items = Vec::new();
+			for item in fs::read_dir(folder.path())? {
+				let item = item?;
+				if item.file_type()?.is_file()
+					&& let Some(r) = parse(item.path())
+				{
+					items.push(r);
+				}
+			}
+			if let Some(r) = items.into_iter().max_by_key(|r| r.scanned_at) {
+				records.push(r);
+			}
+		}
+		records.sort_unstable_by_key(|r| std::cmp::Reverse(r.scanned_at));
+		Ok(records)
+	}
 	/// The newest record of any scan root.
 	pub(super) fn latest(&self) -> Option<Record> {
 		fs::read_dir(&self.dir)
@@ -226,6 +252,10 @@ mod tests {
 		store.keep(&tree("C:/other", now)).unwrap();
 		fs::write(store.folder("C:/work").join("notes.unsnap"), "mine").unwrap();
 		store.keep(&tree("C:/work", now)).unwrap();
+		let latest = store.latest_per_root().unwrap();
+		assert_eq!(latest.len(), 2);
+		assert!(latest.iter().all(|r| r.scanned_at == now));
+		assert_ne!(latest[0].path, latest[1].path);
 		let listed = store.list(r"c:\WORK\");
 		assert_eq!(listed.iter().map(|r| now - r.scanned_at).collect::<Vec<_>>(), [0, 2]);
 		assert_eq!(listed[0].allocated_bytes, 4096);

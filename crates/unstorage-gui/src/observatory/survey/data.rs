@@ -553,25 +553,30 @@ impl Data {
 			}
 			if !self.hidden[i]
 				&& hits.get(s.0 as usize).copied().unwrap_or_else(|| matches_name(t.node_name(n)))
-				&& filters.matches_path(|| self.path(n))
 				&& (!scope.grouped() || super::breakdown::is_file(self, n))
-				&& filters.matches(t.flags[i].contains(Flags::IS_DIR), t.allocated_bytes[i], t.mtime_unix_secs[i])
+				&& filters.accepts(self, n)
 			{
 				out.push(n);
 			}
 		}
 		m.check()?;
 		m.phase(4, out.len());
-		self.order(&mut out, col, desc);
+		self.order_checked(&mut out, col, desc, m)?;
 		m.check()?;
 		Ok(out)
 	}
 
 	/// Sorts by name, size, date or growth. Upper and lower case count as the same.
 	pub fn order(&self, v: &mut [Id], col: usize, desc: bool) {
+		v.sort_unstable_by(self.comparator(col, desc));
+	}
+	pub(super) fn order_checked(&self, v: &mut [Id], col: usize, desc: bool, m: &Meter) -> Result<(), String> {
+		sort_checked(v, m, self.comparator(col, desc))
+	}
+	fn comparator(&self, col: usize, desc: bool) -> impl Fn(&Id, &Id) -> std::cmp::Ordering {
 		let t = &self.t;
 		let lower = |n: Id| self.name(n).chars().flat_map(char::to_lowercase);
-		v.sort_unstable_by(|&a, &b| {
+		move |&a, &b| {
 			let (i, j) = (a.0 as usize, b.0 as usize);
 			let cmp = match col {
 				0 => lower(a).cmp(lower(b)),
@@ -580,6 +585,42 @@ impl Data {
 				_ => t.allocated_bytes[i].cmp(&t.allocated_bytes[j]),
 			};
 			(if desc { cmp.reverse() } else { cmp }).then(i.cmp(&j))
-		});
+		}
 	}
+}
+
+/// Limit the delay between cancellation checks without changing comparisons mid-sort.
+pub(super) fn sort_checked(ids: &mut [Id], m: &Meter, compare: impl Fn(&Id, &Id) -> std::cmp::Ordering) -> Result<(), String> {
+	let mut span = 131_072;
+	for chunk in ids.chunks_mut(span) {
+		m.check()?;
+		chunk.sort_unstable_by(&compare);
+	}
+	let mut buffer = Vec::new();
+	while span < ids.len() {
+		for run in ids.chunks_mut(span * 2) {
+			m.check()?;
+			if run.len() <= span || !compare(&run[span - 1], &run[span]).is_gt() {
+				continue;
+			}
+			buffer.clear();
+			buffer.extend_from_slice(&run[..span]);
+			let (mut i, mut j) = (0, span);
+			while i < span {
+				let k = i + j - span;
+				if k % 16384 == 0 {
+					m.check()?;
+				}
+				if j == run.len() || !compare(&buffer[i], &run[j]).is_gt() {
+					run[k] = buffer[i];
+					i += 1;
+				} else {
+					run[k] = run[j];
+					j += 1;
+				}
+			}
+		}
+		span *= 2;
+	}
+	m.check()
 }

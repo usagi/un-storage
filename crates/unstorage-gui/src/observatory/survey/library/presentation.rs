@@ -288,6 +288,24 @@ impl State {
 			draw_quiet_button(self, c, area(x, 62., 36., 28.), Action::Files(cmd), label, false, p);
 			x += 39.;
 		}
+		if matches!(mode, Mode::Folder | Mode::All) {
+			let pinned = self
+				.files
+				.tabs
+				.iter()
+				.any(|v| v.mode == mode && v.root == root && v.query == self.files.current.view.query);
+			if pinned || self.files.tabs.len() < 3 {
+				self.tool(c, area(x, 62., 52., 28.), Cmd::Pin, if pinned { "−" } else { "+ Tab" }, pinned, p);
+			}
+			x += 55.;
+			for i in 0..self.files.tabs.len() {
+				let tab = &self.files.tabs[i];
+				let label = if tab.query.is_empty() { d.name(tab.root) } else { &tab.query }.to_owned();
+				let active = tab.mode == mode && tab.root == root && tab.query == self.files.current.view.query;
+				self.tool(c, area(x, 62., 80., 28.), Cmd::Tab(i), &label, active, p);
+				x += 83.;
+			}
+		}
 		let mut crumbs = vec![];
 		let mut id = root;
 		while id.is_some() {
@@ -306,7 +324,12 @@ impl State {
 			} else {
 				d.name(*n)
 			};
-			let width = ((w - 620.) / 4.).clamp(84., 165.);
+			let width = ((w - 620. - self.files.tabs.len() as f32 * 83.) / 4.)
+				.clamp(45., 165.)
+				.min(w - 405. - x);
+			if width < 38. {
+				break;
+			}
 			draw_quiet_button(
 				self,
 				c,
@@ -425,6 +448,10 @@ impl State {
 			self.tool(c, area(x, 98., 140., 30.), Cmd::Policies, tr("残す条件", "Choose copies"), false, p);
 			x += 146.;
 		}
+		if mode == Mode::All {
+			self.tool(c, area(x, 98., 80., 30.), Cmd::Plot, tr("図", "Plot"), self.atlas.results, p);
+			x += 86.;
+		}
 		if !self.files.current.view.query.is_empty() && !preview {
 			self.tool(c, area(x, 98., 82., 30.), Cmd::SaveQuery, tr("保存", "Save"), false, p);
 			x += 90.;
@@ -458,8 +485,18 @@ impl State {
 			0.
 		};
 		let card = area(12., bottom - 88., w - 24., 84.);
-		let left = 26.;
-		let usable = w - 66.;
+		let side = if mode == Mode::All && self.atlas.results {
+			let width = (if self.atlas.width > 0. { self.atlas.width } else { w * 0.29 }).clamp(230., (w - 744.).max(230.));
+			self.map_buttons(c, area(20., 133., width, 28.), p);
+			self.paint_map(c, area(20., top, width, card.y - top - 5.), d, root, true, p);
+			self.hits.push((area(width + 21., 134., 9., card.y - 138.), Action::ResizeMap));
+			c.rect(area(width + 24., f32::midpoint(card.y, 134.) - 25., 3., 50.), 1., p.edge, 0.);
+			width + 12.
+		} else {
+			0.
+		};
+		let left = 26. + side;
+		let usable = w - 66. - side;
 		if let Mode::Media(lens) = mode {
 			self.draw_board(c, w, card.y, d, lens, p);
 		} else {
@@ -699,6 +736,8 @@ impl State {
 				self.hits.push((track, Action::Track));
 			}
 		}
+		let left = 26.;
+		let usable = w - 66.;
 		c.rect(card, 8., p.raised, 0.);
 		if environments {
 			self.environment_card(c, card, d, p);

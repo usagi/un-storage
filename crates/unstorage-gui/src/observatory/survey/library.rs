@@ -59,6 +59,9 @@ pub(super) struct View {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Cmd {
 	Open(Id, Mode),
+	Plot,
+	Pin,
+	Tab(usize),
 	Older,
 	Dismiss,
 	Pair(isize),
@@ -133,6 +136,7 @@ pub(super) struct Files {
 	pub(super) checks: duplicates::Checks,
 	loading: bool,
 	token: Arc<()>,
+	tabs: Vec<View>,
 	back: Vec<View>,
 	forward: Vec<View>,
 	widths: [f32; 7],
@@ -157,6 +161,7 @@ impl Default for Files {
 			checks: duplicates::Checks::default(),
 			loading: false,
 			token: Arc::new(()),
+			tabs: vec![],
 			back: vec![],
 			forward: vec![],
 			widths: [225., 108., 96., 150., 82., 200., 96.],
@@ -194,8 +199,27 @@ impl Files {
 	pub fn query(&self) -> String {
 		self.current.view.query.clone()
 	}
+	pub(super) fn remap_tabs(&self, old: &Data, new: &Data) -> Vec<View> {
+		self.tabs
+			.iter()
+			.filter_map(|v| {
+				let root = new.t.resolve_subpath(&old.path(v.root))?;
+				if !new.dir(root) || new.hidden[root.0 as usize] {
+					return None;
+				}
+				let mut next = v.clone();
+				next.root = root;
+				next.selected = v.selected.and_then(|n| new.t.resolve_subpath(&old.path(n)));
+				Some(next)
+			})
+			.collect()
+	}
+	pub(super) fn restore_tabs(&mut self, tabs: Vec<View>) {
+		self.tabs = tabs;
+	}
 	pub fn reset(&mut self) {
 		self.current = Table::default();
+		self.tabs.clear();
 		self.back.clear();
 		self.forward.clear();
 		self.panel = None;
@@ -302,13 +326,16 @@ fn compare(d: &Data, a: Id, b: Id, col: usize, places: &[usize]) -> std::cmp::Or
 	}
 }
 
-fn order(d: &Data, view: &View, ids: &mut [Id]) {
+fn order(d: &Data, view: &View, ids: &mut [Id], m: &Meter) -> Result<(), String> {
 	// Resolve each parent once, even when millions of files share a handful of folders.
 	let mut places = Vec::new();
 	if view.sort.iter().any(|s| s.0 == 5) {
 		places.resize(d.t.len(), 0);
 		let mut parents = Vec::new();
-		for &id in ids.iter() {
+		for (i, &id) in ids.iter().enumerate() {
+			if i % 8192 == 0 {
+				m.check()?;
+			}
 			let folder = parent(d, id);
 			if places[folder.0 as usize] == 0 {
 				places[folder.0 as usize] = 1;
@@ -335,7 +362,7 @@ fn order(d: &Data, view: &View, ids: &mut [Id]) {
 		}
 	}
 	let rank = |n: Id| names[d.t.name[n.0 as usize].0 as usize];
-	ids.sort_unstable_by(|&a, &b| {
+	data::sort_checked(ids, m, |&a, &b| {
 		if view.mode == Mode::Folder {
 			let c = d.dir(b).cmp(&d.dir(a));
 			if !c.is_eq() {
@@ -353,9 +380,21 @@ fn order(d: &Data, view: &View, ids: &mut [Id]) {
 			}
 		}
 		a.0.cmp(&b.0)
-	});
+	})
 }
 
+pub(super) fn record_results(d: &Data, query: String, m: &Meter) -> Result<Table, String> {
+	build(
+		d,
+		View {
+			mode: Mode::All,
+			query,
+			..View::default()
+		},
+		&[],
+		m,
+	)
+}
 fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, String> {
 	let mut t = Table { view, ..Table::default() };
 	let root = t.view.root;
@@ -413,9 +452,7 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 			continue;
 		}
 		if !(t.view.query.is_empty()
-			|| (filters.matches(d.dir(n), d.t.allocated_bytes[j], d.t.mtime_unix_secs[j])
-				&& hits.get(d.t.name[j].0 as usize).copied().unwrap_or_else(|| matches_name(d.name(n)))
-				&& filters.matches_path(|| d.path(n))))
+			|| (hits.get(d.t.name[j].0 as usize).copied().unwrap_or_else(|| matches_name(d.name(n))) && filters.accepts(d, n)))
 		{
 			continue;
 		}
@@ -458,7 +495,7 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 	}
 	m.check()?;
 	m.phase(4, t.rows.len());
-	order(d, &t.view, &mut t.rows);
+	order(d, &t.view, &mut t.rows, m)?;
 	m.check()?;
 	Ok(t)
 }
@@ -565,7 +602,7 @@ fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<Are
 	Ok(tree)
 }
 
-fn refresh(d: &Data, root: Id, m: &Meter, exclude: bool) -> Result<(Arc<Data>, Id), String> {
+pub(super) fn refresh(d: &Data, root: Id, m: &Meter, exclude: bool) -> Result<(Arc<Data>, Id), String> {
 	let name = d.path(root);
 	let path = Path::new(&name);
 	plain_folder(path)?;
@@ -635,6 +672,14 @@ impl State {
 			self.adopt_fresh();
 		} else if self.browsing() && r.table.is_some() {
 			let now = self.view_now();
+			if let Some(tab) = self
+				.files
+				.tabs
+				.iter_mut()
+				.find(|v| v.mode == now.mode && v.root == now.root && v.query == now.query)
+			{
+				tab.clone_from(&now);
+			}
 			match r.direction {
 				-1 => {
 					self.files.back.pop();
@@ -663,6 +708,7 @@ impl State {
 			self.modal = ModalKind::None;
 			self.listing = Listing::Library;
 			self.offset = t.view.offset;
+			self.atlas.key = None;
 			self.rows = std::mem::take(&mut t.rows);
 			self.clamp();
 			self.selected = t.view.selected.filter(|n| self.rows.contains(n));
@@ -724,6 +770,29 @@ impl State {
 		let root = view.root;
 		let mut direction = 0;
 		match cmd {
+			Cmd::Plot => {
+				self.atlas.results = !self.atlas.results;
+				return;
+			}
+			Cmd::Pin => {
+				if matches!(view.mode, Mode::All | Mode::Folder) {
+					if let Some(i) = self
+						.files
+						.tabs
+						.iter()
+						.position(|v| v.mode == view.mode && v.root == view.root && v.query == view.query)
+					{
+						self.files.tabs.remove(i);
+					} else if self.files.tabs.len() < 3 {
+						self.files.tabs.push(view);
+					}
+				}
+				return;
+			}
+			Cmd::Tab(i) => {
+				let Some(tab) = self.files.tabs.get(i) else { return };
+				view = tab.clone();
+			}
 			Cmd::Idle | Cmd::Shared | Cmd::Projects => {
 				match cmd {
 					Cmd::Idle => view.idle = !view.idle,

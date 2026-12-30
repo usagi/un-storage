@@ -6,6 +6,9 @@ use regex::{Regex, RegexBuilder};
 #[derive(Default)]
 pub(super) struct Filters {
 	pub name: String,
+	branches: Vec<Self>,
+	terms: Vec<String>,
+	kana: Vec<String>,
 	pattern: Option<Regex>,
 	paths: Vec<(Regex, bool)>,
 	exclude: Vec<Regex>,
@@ -38,9 +41,35 @@ fn date(s: &str) -> Option<i64> {
 	Some(Local.from_local_datetime(&day.and_hms_opt(0, 0, 0)?).earliest()?.timestamp())
 }
 
+fn fold_kana(s: &str) -> String {
+	s.chars()
+		.map(|c| match c {
+			'ァ'..='ヶ' => char::from_u32(u32::from(c) - 0x60).unwrap_or(c),
+			_ => c,
+		})
+		.collect()
+}
 impl Filters {
+	pub fn accepts(&self, d: &super::Data, n: super::Id) -> bool {
+		let j = n.0 as usize;
+		if self.branches.is_empty() {
+			return self.matches(d.dir(n), d.t.allocated_bytes[j], d.t.mtime_unix_secs[j]) && self.matches_path(|| d.path(n));
+		}
+		let lower = d.name(n).to_lowercase();
+		self.branches.iter().any(|f| f.matches_name(&lower) && f.accepts(d, n))
+	}
+
 	pub fn parse(q: &str) -> Result<Self, String> {
 		let mut f = Self::default();
+		if q.contains(" || ") {
+			for part in q.split(" || ") {
+				if part.trim().is_empty() || f.branches.len() >= 16 {
+					return Err(i18n::fmt(Msg::FilterError, &[("term", q)]));
+				}
+				f.branches.push(Self::parse(part.trim())?);
+			}
+			return Ok(f);
+		}
 		let mut words = Vec::new();
 		let glob = |value: &str, full: bool| {
 			let value = value.replace('\\', "/");
@@ -54,6 +83,16 @@ impl Filters {
 			let (key, value) = lower.split_once(':').unwrap_or(("", ""));
 			let error = || i18n::fmt(Msg::FilterError, &[("term", term)]);
 			match key {
+				"and" | "kana" => {
+					if value.is_empty() {
+						return Err(error());
+					}
+					if key == "and" {
+						f.terms.push(value.to_owned());
+					} else {
+						f.kana.push(fold_kana(value));
+					}
+				}
 				"re" => {
 					if value.is_empty() || f.pattern.is_some() {
 						return Err(error());
@@ -126,6 +165,15 @@ impl Filters {
 	}
 
 	pub fn matches_name(&self, lower: &str) -> bool {
+		if !self.terms.iter().all(|term| lower.contains(term)) {
+			return false;
+		}
+		if !self.kana.is_empty() {
+			let folded = fold_kana(lower);
+			if !self.kana.iter().all(|term| folded.contains(term)) {
+				return false;
+			}
+		}
 		if !self.extensions.is_empty() && !self.extensions.iter().any(|ext| lower.ends_with(ext)) {
 			return false;
 		}
@@ -156,12 +204,18 @@ impl super::State {
 		};
 		let key = token.split_once(':').unwrap().0;
 		let current = self.input.value();
-		let mut terms: Vec<_> = current
+		let (prefix, tail) = current
+			.rsplit_once(" || ")
+			.map_or((String::new(), current), |(a, b)| (format!("{a} || "), b));
+		let enabled = tail.split_whitespace().any(|s| s.eq_ignore_ascii_case(&token));
+		let mut terms: Vec<_> = tail
 			.split_whitespace()
 			.filter(|s| !s.split_once(':').is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)))
 			.collect();
-		terms.push(&token);
-		let joined = terms.join(" ");
+		if !enabled {
+			terms.push(&token);
+		}
+		let joined = prefix + &terms.join(" ");
 		self.input.clear();
 		let _ = self.input.insert(&joined);
 	}

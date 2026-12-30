@@ -72,6 +72,21 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 ## Detailed Guide
 
 <details>
+<summary>Explore a treemap and stage items in the Basket</summary>
+
+1. Choose **Map** on Disk or in the split tree view. Each rectangle represents the allocated size of an immediate child. Small items may be grouped together. Use the list to select them individually. Click **Type** to cycle through age, change and type. Change needs an earlier scan.
+2. Select a tile to locate it in the list. Drag the divider to resize the chart. Choose **All files → Plot** in Organize to chart filtered files. Search charts omit folders to avoid counting their contents twice.
+3. Drag from the chart or list to the Basket at the top. Dropping stages a plan for review. Protected items and items requiring extra checks retain their usual restrictions.
+
+**Search** with Ctrl+F to preview counts and allocated file size. Try `kana:さくら and:旅行 ext:jpg || ext:mp4 min:1GiB` for JPGs whose names contain さくら or サクラ plus 旅行, or MP4s of at least 1 GiB. Put spaces around `||`. Click an active preset again to remove it.
+
+**All records** searches files in the latest saved scan of each location. Check the date and location before opening a result. Overlapping locations appear separately. Use F5 to check for changes since the scan. In Disk and the tree, F5 scans the selected folder or the parent of a selected file. Without a selection it may scan the whole location.
+
+**Pin views** with **+ Tab** in Folder or All files. Keep up to three views within a scan and unpin with **−**. Ctrl+I inverts the list selection. Ctrl+C copies paths, Ctrl+Alt+C copies names and Ctrl+Shift+C copies allocated bytes and paths.
+
+</details>
+
+<details>
 <summary>Find, compare and move files with Organize</summary>
 
 1. **Folder** shows direct children. **All files** includes subfolders. Before selecting a row, use **Recently modified** or choose a type such as Documents or Pictures. Click a folder in the path or use the Back and Forward buttons on screen or on your mouse.

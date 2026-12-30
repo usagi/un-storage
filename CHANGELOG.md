@@ -2,6 +2,13 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.6.0] - 2026-12-30
+
+- Switch between a disc and an area-weighted treemap. Compare file type, age and changes in allocated size. Resize the split view, expand the disk chart or plot filtered files.
+- Preview search counts and allocated file size while typing. Combine alternatives with ` || `, add required words with `and:`, match hiragana and katakana with `kana:` and search the latest saved record for each location.
+- Pin up to three folder or search views within a scan. Invert a selection, copy multiple paths or names, and drag items onto the Basket for review.
+- Refresh a selected branch with F5 from the disk or tree. Check cancellation during large result sorts.
+
 ## [1.5.1] - 2026-12-30
 
 - Limit range selection and keyboard navigation to the items shown in a media comparison. Files between the chosen items in the full gallery could otherwise be selected without appearing in the comparison.

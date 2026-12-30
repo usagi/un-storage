@@ -165,6 +165,9 @@ impl App {
 			let [letter] = ch.as_bytes() else { return };
 			// Opening a snapshot and choosing a scan location are specific to this workspace.
 			let a = match letter.to_ascii_lowercase() {
+				b'i' => Action::Invert,
+				b'c' if self.mods.shift_key() => Action::CopyDetails,
+				b'c' if self.mods.alt_key() => Action::CopyNames,
 				b'o' => Load,
 				b'l' => ShowLocations,
 				key => match STANDARD.act(Input::main(char::from(key))) {
@@ -192,6 +195,13 @@ impl App {
 			return;
 		}
 
+		if matches!(k, Key::Named(NamedKey::F5))
+			&& s.job.is_none()
+			&& (s.active_tab == WorkspaceTab::Disk || s.active_tab == WorkspaceTab::Explorer && s.listing == Listing::Folders)
+		{
+			s.refresh_branch(&self.proxy);
+			return;
+		}
 		if s.browsing() {
 			if s.files.panel.is_some() {
 				if matches!(k, Key::Named(NamedKey::Escape)) {
@@ -459,6 +469,7 @@ impl ApplicationHandler<Answer> for App {
 			WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
 			WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
 				let s = &mut self.state;
+				s.atlas.drag_offset = None;
 				s.drag = None;
 				s.press = None;
 				s.click = None;
@@ -469,7 +480,9 @@ impl ApplicationHandler<Answer> for App {
 				let new = (position.x as f32 / scale, position.y as f32 / scale);
 				self.mouse = new;
 				let s = &mut self.state;
-				if let Some(off) = s.drag {
+				if let Some(dx) = s.atlas.drag_offset {
+					s.atlas.width = (new.0 - dx).clamp(230., (w.inner_size().width as f32 / scale - 744.).max(230.));
+				} else if let Some(off) = s.drag {
 					s.drag_to(new.1 - off);
 				} else {
 					let hot = s.hit(new.0, new.1);
@@ -488,6 +501,7 @@ impl ApplicationHandler<Answer> for App {
 				let hit = s.hit(x, y);
 				if state == ElementState::Pressed {
 					s.press = hit;
+					s.atlas.drag_offset = (hit == Some(Action::ResizeMap)).then_some(if s.browsing() { 25. } else { 16. });
 					if hit == Some(Action::Track)
 						&& let Some((r, h)) = s.track
 					{
@@ -498,15 +512,35 @@ impl ApplicationHandler<Answer> for App {
 					}
 				} else {
 					s.drag = None;
-					if let Some(a) = s.press.take()
+					if s.atlas.drag_offset.take().is_some() {
+						s.persist_settings();
+					}
+					let pressed = s.press.take();
+					if let Some(Action::Row(n) | Action::DiscPick(n)) = pressed
+						&& hit == Some(Action::ShowBasket)
+						&& s.job.is_none()
+					{
+						s.click = None;
+						if s.active_tab == WorkspaceTab::Explorer && s.selection.many.contains(&n) {
+							s.act(Action::Batch(true), &self.proxy);
+						} else if !s.is_target_or_branch_checked(n)
+							&& s.data
+								.as_ref()
+								.is_some_and(|d| s.may_check(d, n) && !State::is_recycle_bin_node(d, n) && !State::is_vhdx_slack_node(d, n))
+						{
+							s.act(Action::ToggleCheck(n), &self.proxy);
+						}
+					} else if let Some(a) = pressed
 						&& Some(a) == hit
 					{
 						if let Action::Files(library::Cmd::Order(col, false)) = a
 							&& self.mods.shift_key()
 						{
 							s.act(Action::Files(library::Cmd::Order(col, true)), &self.proxy);
-						} else if let Action::Row(n) = a
+						} else if let Action::Row(n) | Action::DiscPick(n) = a
+							&& s.active_tab == WorkspaceTab::Explorer
 							&& (self.mods.control_key() || self.mods.shift_key())
+							&& (matches!(a, Action::Row(_)) || s.rows.contains(&n))
 							&& s.job.is_none()
 						{
 							s.click = None;
