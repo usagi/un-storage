@@ -565,3 +565,31 @@ pub(super) fn format_timestamp_compact(unix_secs: i64) -> String {
 		|at| at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
 	)
 }
+
+/// Settings and records only. Custody payloads are accounted for separately.
+pub(super) fn local_usage() -> Option<u64> {
+	let mut pending = vec![app_config_dir()?, app_data_dir()?];
+	if pending[0] == pending[1] {
+		pending.pop();
+	}
+	let mut total = 0u64;
+	let mut budget = 4096usize;
+	while let Some(path) = pending.pop() {
+		let entries = match fs::read_dir(&path) {
+			Ok(entries) => entries,
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+			Err(_) => return None,
+		};
+		for entry in entries {
+			budget = budget.checked_sub(1)?;
+			let entry = entry.ok()?;
+			let ty = entry.file_type().ok()?;
+			if ty.is_file() {
+				total = total.saturating_add(entry.metadata().ok()?.len());
+			} else if ty.is_dir() && entry.file_name() == "runs" {
+				pending.push(entry.path());
+			}
+		}
+	}
+	Some(total)
+}

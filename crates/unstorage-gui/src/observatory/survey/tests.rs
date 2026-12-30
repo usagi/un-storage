@@ -973,7 +973,7 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 	i18n::set_pref_for_test(0);
 }
 
-fn assert_hits_valid(s: &State, win_w: f32, win_h: f32, dpi: f32, ctx: &str) {
+pub(super) fn assert_hits_valid(s: &State, win_w: f32, win_h: f32, dpi: f32, ctx: &str) {
 	for (b, a) in &s.hits {
 		assert!(
 			b.x >= -0.1 && b.y >= -0.1 && b.right() <= win_w + 0.2 && b.bottom() <= win_h + 0.2,

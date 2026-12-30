@@ -1,12 +1,16 @@
 //! File views operate on node IDs. Only visible rows need formatted paths and dates.
 mod advice;
+mod daily;
 mod duplicates;
 mod environments;
 pub(super) use duplicates::Checks;
 mod journal;
+mod media;
 mod organize;
 mod periods;
 mod photos;
+mod video;
+pub(super) use media::Loaded;
 mod rules;
 use rules::Recipe;
 mod presentation;
@@ -29,6 +33,7 @@ pub(super) enum Mode {
 	Folder,
 	All,
 	Duplicates,
+	Media(media::Lens),
 	Environments,
 	Arrange,
 	Period(Basis),
@@ -40,6 +45,7 @@ pub(super) struct View {
 	pub root: Id,
 	pub mode: Mode,
 	pub query: String,
+	batch: Vec<String>,
 	rule: rules::Rule,
 	reference: Option<PathBuf>,
 	idle: bool,
@@ -56,6 +62,12 @@ pub(super) enum Cmd {
 	Older,
 	Dismiss,
 	Pair(isize),
+	Tree(usize),
+	Group(isize),
+	Page(isize),
+	Scale,
+	Inspect,
+	Zoom,
 	ShiftPeriod(isize),
 	Recent,
 	Kind(usize),
@@ -107,9 +119,12 @@ pub(super) struct Table {
 	advice: advice::Advice,
 	periods: periods::Periods,
 	gallery: photos::Gallery,
+	board: media::Board,
 	copies: HashMap<Id, usize>,
 	checked: Vec<Arc<duplicates::Group>>,
 	moves: HashMap<Id, Transfer>,
+	impact: String,
+	branches: Vec<Id>,
 	conflicts: HashMap<Id, Option<bool>>,
 	skipped: usize,
 }
@@ -305,6 +320,21 @@ fn order(d: &Data, view: &View, ids: &mut [Id]) {
 			places[folder.0 as usize] = i;
 		}
 	}
+	// Repeated names in large results need only one case-insensitive comparison per symbol pair.
+	let mut names = Vec::new();
+	let count = d.t.segments.len();
+	if count <= 250_000 && ids.len() >= count.saturating_mul(4) && view.sort.iter().any(|s| s.0 == 0) {
+		let mut sorted: Vec<_> = d.t.segments.iter().collect();
+		let cmp = |a: &str, b: &str| a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase));
+		sorted.sort_unstable_by(|a, b| cmp(a.1, b.1));
+		names.resize(count, 0u32);
+		for (rank, group) in (0u32..).zip(sorted.chunk_by(|a, b| cmp(a.1, b.1).is_eq())) {
+			for (id, _) in group {
+				names[id.0 as usize] = rank;
+			}
+		}
+	}
+	let rank = |n: Id| names[d.t.name[n.0 as usize].0 as usize];
 	ids.sort_unstable_by(|&a, &b| {
 		if view.mode == Mode::Folder {
 			let c = d.dir(b).cmp(&d.dir(a));
@@ -313,7 +343,11 @@ fn order(d: &Data, view: &View, ids: &mut [Id]) {
 			}
 		}
 		for &(col, desc) in &view.sort {
-			let cmp = compare(d, a, b, col, &places);
+			let cmp = if col == 0 && !names.is_empty() {
+				rank(a).cmp(&rank(b))
+			} else {
+				compare(d, a, b, col, &places)
+			};
 			if !cmp.is_eq() {
 				return if desc { cmp.reverse() } else { cmp };
 			}
@@ -385,7 +419,14 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 		{
 			continue;
 		}
-		if mode == Mode::Arrange {
+		if let Mode::Media(lens) = mode
+			&& (!media::media(d, n)
+				|| matches!(lens, media::Lens::Videos | media::Lens::Sessions | media::Lens::Long) && !media::movie(d, n)
+				|| lens == media::Lens::Burst && media::movie(d, n))
+		{
+			continue;
+		}
+		if mode == Mode::Arrange && !t.view.rule.recipe.daily() {
 			let Some(item) = rules::plan_rule(d, n, &t.view.rule, &mut used) else {
 				t.skipped += 1;
 				continue;
@@ -397,8 +438,16 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 		}
 		t.rows.push(n);
 	}
+	if mode == Mode::Arrange && t.view.rule.recipe.daily() {
+		daily::propose(d, &mut t, m)?;
+		return Ok(t);
+	}
 	if let Mode::Period(basis) = mode {
 		periods::build_periods(d, &mut t, basis, m)?;
+		return Ok(t);
+	}
+	if let Mode::Media(lens) = mode {
+		media::build(d, &mut t, lens, m)?;
 		return Ok(t);
 	}
 	if mode == Mode::Duplicates {
@@ -420,6 +469,7 @@ impl Default for View {
 			root: Id(0),
 			mode: Mode::Folder,
 			query: String::new(),
+			batch: vec![],
 			rule: rules::Rule::default(),
 			reference: None,
 			idle: false,
@@ -631,6 +681,7 @@ impl State {
 				self.files.checks = Checks::default();
 			}
 			self.files.current = t;
+			self.files.update_impact();
 			self.remember_copies();
 			if let Some(id) = self.selected {
 				self.files.focus_photo(id);
@@ -698,6 +749,10 @@ impl State {
 			}
 			Cmd::ShiftPeriod(delta) => {
 				self.shift_period(delta);
+				return;
+			}
+			Cmd::Page(_) | Cmd::Group(_) | Cmd::Scale | Cmd::Inspect | Cmd::Zoom => {
+				self.board_action(cmd);
 				return;
 			}
 			Cmd::Pair(delta) => {
@@ -828,6 +883,7 @@ impl State {
 				view = View {
 					root,
 					mode: Mode::Arrange,
+					batch: self.files.recipes.clone(),
 					rule: rules::Rule {
 						recipe,
 						..rules::Rule::default()
@@ -901,12 +957,17 @@ impl State {
 				if !self.files.excluded.insert(n) {
 					self.files.excluded.remove(&n);
 				}
+				self.files.update_impact();
 				return;
 			}
 			Cmd::Move => {
 				if let Some(n) = self.selected {
 					self.stage_archive(n);
 				}
+				return;
+			}
+			Cmd::Tree(at) => {
+				self.files.panel = Some(Cmd::Tree(at));
 				return;
 			}
 			Cmd::Close => {
@@ -934,9 +995,26 @@ pub(super) fn measure(d: &Data, count: usize) {
 	)
 	.unwrap();
 	assert_eq!(table.rows.len(), count);
+	let elapsed = start.elapsed();
+	for (query, expected) in [("ext:mp4", count / 4), ("f123.wav", count / 1000)] {
+		let timer = Instant::now();
+		let matches = build(
+			d,
+			View {
+				mode: Mode::All,
+				query: query.to_owned(),
+				..View::default()
+			},
+			&[],
+			&Meter::default(),
+		)
+		.unwrap();
+		assert_eq!(matches.rows.len(), expected);
+		eprintln!("search {count} {query} {expected} hits {:?}", timer.elapsed());
+	}
 	eprintln!(
 		"files {count} sort {:?}, row buffer {} bytes",
-		start.elapsed(),
+		elapsed,
 		table.rows.capacity() * size_of::<Id>()
 	);
 }

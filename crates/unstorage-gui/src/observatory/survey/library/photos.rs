@@ -2,6 +2,7 @@
 use super::presentation::cell;
 use super::*;
 use image::{DynamicImage, ImageDecoder as _, ImageReader, RgbaImage};
+use std::io::Read as _;
 
 #[derive(Default)]
 pub(super) struct Gallery {
@@ -17,14 +18,23 @@ pub(in crate::observatory::survey) struct Photos {
 }
 
 fn thumbnail(d: &Data, id: Id) -> Option<RgbaImage> {
+	photo(d, id, false).map(|v| v.0)
+}
+pub(super) fn photo(d: &Data, id: Id, detail: bool) -> Option<(RgbaImage, u32, u32, Option<chrono::NaiveDateTime>)> {
 	let path = PathBuf::from(d.path(id));
 	let mark = FileMark::scanned(&d.t, id).ok()?;
-	if d.t.logical_bytes[id.0 as usize] > 64 << 20 {
+	let embedded = matches!(ext(d, id).to_ascii_lowercase().as_str(), "nef" | "arw" | "cr2" | "dng");
+	if !embedded && d.t.logical_bytes[id.0 as usize] > 64 << 20 {
 		return None;
 	}
-	let mut reader = ImageReader::new(std::io::BufReader::new(File::open(&path).ok()?))
-		.with_guessed_format()
-		.ok()?;
+	let mut file = File::open(&path).ok()?;
+	if embedded {
+		let mut head = Vec::new();
+		(&mut file).take(8 << 20).read_to_end(&mut head).ok()?;
+		let offset = head.windows(3).position(|v| v == [255, 216, 255])?;
+		std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset as u64)).ok()?;
+	}
+	let mut reader = ImageReader::new(std::io::BufReader::new(file)).with_guessed_format().ok()?;
 	let mut limits = image::Limits::default();
 	limits.max_image_width = Some(16384);
 	limits.max_image_height = Some(16384);
@@ -35,13 +45,26 @@ fn thumbnail(d: &Data, id: Id) -> Option<RgbaImage> {
 		return None;
 	}
 	let orientation = decoder.orientation().ok()?;
-	let mut photo = DynamicImage::from_decoder(decoder).ok()?.thumbnail(384, 320);
+	let (w, h) = decoder.dimensions();
+	let taken = decoder.exif_metadata().ok().flatten().and_then(|b| rules::exif_time(&b));
+	let scale = if detail { 3 } else { 1 };
+	let mut photo = DynamicImage::from_decoder(decoder).ok()?.thumbnail(384 * scale, 320 * scale);
 	photo.apply_orientation(orientation);
 	mark.check(&path).ok()?;
-	Some(photo.into_rgba8())
+	Some((photo.into_rgba8(), w, h, taken))
 }
 
 impl Gallery {
+	pub(super) fn bytes(&self) -> usize {
+		self.shown
+			.iter()
+			.flat_map(|p| p.pixels.iter().flatten())
+			.map(|img| img.as_raw().len())
+			.sum()
+	}
+	pub(super) fn clear(&mut self) {
+		self.shown = None;
+	}
 	pub(super) fn active(&self) -> bool {
 		!self.pairs.is_empty()
 	}
@@ -95,6 +118,10 @@ impl Files {
 impl State {
 	pub(in crate::observatory::survey) fn request_photos(&mut self, bus: &EventLoopProxy<Answer>) {
 		if !self.browsing() || self.files.loading || self.files.panel.is_some() || self.job.is_some() {
+			return;
+		}
+		if matches!(self.files.current.view.mode, Mode::Media(_)) {
+			self.request_media(bus);
 			return;
 		}
 		let g = &self.files.current.gallery;

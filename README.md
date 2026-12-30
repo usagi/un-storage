@@ -24,6 +24,8 @@ cargo run --release -p unstorage-cli
 
 Looking for yesterday’s document? Open **Organize** and choose **Recently modified** or **Documents**. The list suggests what to try when file types are mixed or several files share a size. Compare identical photos side by side and check where each copy lives, even when the names differ. Choose **By date** to keep trip photos and hotel receipts together in a dated folder. Preview where loose files will go, choose what to move and undo moves even after restarting. Scan both locations and open the original folder.
 
+Open **Gallery** to browse by date, review similar shots and compare two to four selections at the same zoom. Video contact sheets use an optional local FFmpeg installation. **Organize** can group related task names, classify downloads and combine saved filters. Check **Before / after** before moving anything. [Gallery and organizing guide](docs/manual.en.md#gallery-and-everyday-organizing)
+
 **By app** shows storage used by detected development tools and applications. Filter for shared stores or locations unchanged for 180 days and exclude projects from bulk suggestions. The sizes shown include data you may need to keep.
 
 ### Shows the whole drive on one disc

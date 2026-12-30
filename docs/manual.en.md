@@ -25,6 +25,30 @@ Select a task before opening a location, or click the current location to free s
 
 Unrecognized entries under Cargo deps, incremental, build and .fingerprint keep that intermediate folder out of bulk cleanup. Preflight also blocks deleting a containing folder and shows an example. Keep personal work outside build output because files named like generated artifacts can be misidentified.
 
+## Gallery and everyday organizing
+
+1. Choose **Organize → Gallery** to include subfolders. Year, month and day prefer the EXIF capture date, falling back to modification time for videos and missing dates. Use ‹ › for groups with counts and sizes, and ← → for pages.
+2. Choose **Similar** or **Burst** to start analysis. Ctrl-select two to four items and select **Compare** for synchronized center zoom. Edge measures fine contrast on a reduced image. Noise can also raise this score. Choose keepers yourself and use **Duplicates** to check exact contents.
+3. Choose **Organize** for loose files in the current folder. Check **Before / after**, return to the list and deselect anything you want to leave in place. This works even when moving files saves no space.
+
+<details><summary>Media support and memory use</summary>
+
+JPEG, PNG and WebP previews are built in. For NEF, CR2, ARW and DNG the app looks for an embedded JPEG starting in the first 8 MiB. It does not develop RAW files. Very large images, protected items, cloud placeholders and files changed since scanning may be unavailable.
+
+Video, AVIF, HEIC and HEIF previews require trusted local copies of ffmpeg and ffprobe. The default directory is &#37;ProgramFiles&#37;\ffmpeg\bin on Windows or /usr/bin on Linux. For another location, set UNSTORAGE_FFMPEG_DIR to the absolute directory containing both programs before launch. Format support depends on the installed decoders. They are neither bundled nor downloaded.
+
+When available, video frames come from 8%, 50% and 90% of the duration. **30 min+** filters by duration. **Sessions** groups recordings modified at most an hour apart in the same folder. Similarity estimates use reduced image contrast and color, plus duration and sample frames for videos. Bursts look for shots within eight seconds. Compare up to 100,000 files at once. Matches can be missed or incorrect. Analysis never moves or deletes files automatically.
+
+Only visible previews are cached in memory. No preview cache is written to disk. Clearing previews in Settings leaves held files, history and undo records intact. Settings & records totals file sizes at the top of the settings and data directories plus run logs. A dash means unavailable.
+
+</details>
+
+<details><summary>Downloads, tasks and saved filter priority</summary>
+
+Downloads groups likely older installers, copy names such as (1), and archives with a same-named folder. Names alone cannot confirm extraction or identical contents. Group by task looks for a shared prefix before a space, hyphen or underscore. Saved filters together uses the first matching saved subfolder | filter rule, newest first. Absolute paths and rules without filters are skipped.
+
+</details>
+
 ## Key Screens
 
 | 1. Disk | 2. Tidy Up | In Custody |

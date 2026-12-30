@@ -2,6 +2,13 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [1.5.0] - 2026-12-30
+
+- Browse photos and videos by date. Compare two to four previews at shared zoom, review visually similar shots, bursts and recording sessions, and find long videos with an optional local decoder.
+- Preview Downloads, task and saved-filter moves side by side with their original locations. Keep or omit individual files before moving them.
+- Show preview memory and settings and record sizes. Clear visible previews without affecting custody or undo data.
+- Reuse case-insensitive name ranks when sorting large results with repeated names. Extend the release-mode listing benchmark with extension and filename queries.
+
 ## [1.4.1] - 2026-12-30
 
 - Check archive space using at least the logical size and combine demand across folders on the same volume.

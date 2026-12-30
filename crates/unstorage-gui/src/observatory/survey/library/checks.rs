@@ -407,3 +407,159 @@ fn exclusion_components_follow_platform_case() {
 	assert_eq!(files.excluded_path("WORK"), cfg!(windows));
 	assert!(!files.excluded_path("Work/Été2"));
 }
+
+#[test]
+fn daily_and_media_views_are_review_only() {
+	use media::Lens;
+	let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+		.ancestors()
+		.nth(2)
+		.unwrap()
+		.join(format!("target/test-files/review-{}", std::process::id()));
+	fs::create_dir_all(root.join("Trip")).unwrap();
+	for name in [
+		"Trip.zip",
+		"Trip (1).pdf",
+		"Trip-day.pdf",
+		"Trip-notes.txt",
+		"Setup-1.2.exe",
+		"Setup-1.10.exe",
+		"other.exe",
+		"record.mp4",
+		"record-b.mp4",
+	] {
+		fs::write(root.join(name), name).unwrap();
+	}
+	for (i, name) in ["a.jpg", "b.png", "c.webp"].iter().enumerate() {
+		let image = image::RgbImage::from_pixel(480, 240, image::Rgb(if i < 2 { [12u8, 24, 206] } else { [245, 30, 3] }));
+		image.save(root.join(name)).unwrap();
+	}
+	let mut raw = b"embedded".to_vec();
+	raw.extend(fs::read(root.join("a.jpg")).unwrap());
+	fs::write(root.join("frame.nef"), raw).unwrap();
+	let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+	for entry in fs::read_dir(&root).unwrap().flatten().filter(|e| e.path().is_file()) {
+		File::options().write(true).open(entry.path()).unwrap().set_modified(stamp).unwrap();
+	}
+	let m = Meter::default();
+	let d = Data::new(Arc::new(data::open_any_target(&root, &m, FileTableUse::Never).unwrap()), None, &m).unwrap();
+	let arrange = |recipe| {
+		build(
+			&d,
+			View {
+				mode: Mode::Arrange,
+				rule: rules::Rule {
+					recipe,
+					..rules::Rule::default()
+				},
+				batch: vec!["A | *.pdf".into(), "B | *.txt".into()],
+				..View::default()
+			},
+			&[],
+			&m,
+		)
+		.unwrap()
+	};
+	let downloads = arrange(Recipe::Downloads);
+	for (file, group) in [
+		("Trip.zip", "Archives with matching folders"),
+		("Trip (1).pdf", "Possible copies"),
+		("Setup-1.2.exe", "Earlier installers"),
+		("Setup-1.10.exe", "Installers"),
+	] {
+		let id = d.t.resolve_subpath(file).unwrap();
+		assert_eq!(downloads.moves[&id].to, root.join(group).join(file));
+		assert!(!root.join(group).exists());
+	}
+	assert!(!downloads.moves.contains_key(&d.t.resolve_subpath("other.exe").unwrap()));
+	assert_eq!(arrange(Recipe::Tasks).rows.len(), 3);
+	assert_eq!(arrange(Recipe::Batch).rows.len(), 3);
+	let gallery = |lens| {
+		build(
+			&d,
+			View {
+				mode: Mode::Media(lens),
+				..View::default()
+			},
+			&[],
+			&m,
+		)
+		.unwrap()
+	};
+
+	assert_eq!(gallery(Lens::All).rows.len(), 6);
+	for lens in [Lens::Similar, Lens::Burst] {
+		let t = gallery(lens);
+		assert_eq!(t.rows.len(), 3);
+		assert!(t.checked.is_empty() && t.moves.is_empty() && t.copies.is_empty());
+	}
+	assert_eq!(gallery(Lens::Day).board.groups.len(), 1);
+	assert_eq!(gallery(Lens::Sessions).rows.len(), 2);
+	assert_eq!(gallery(Lens::Videos).rows.len(), 2);
+	let mut files = Files {
+		current: gallery(Lens::All),
+		..Files::default()
+	};
+	assert_eq!(files.preview_bytes(), 0);
+	let n = d.t.resolve_subpath("a.jpg").unwrap();
+	files.current.board.wanted.push(n);
+	let old = files.token.clone();
+	files.receive_media(Loaded(old.clone(), n, media::decode(&d, n, false)));
+	assert!(files.preview_bytes() > 0);
+	files.purge();
+	files.receive_media(Loaded(old, n, media::decode(&d, n, false)));
+	assert_eq!(files.preview_bytes(), 0);
+	if let Ok(mut fonts) = Fonts::system() {
+		let mut state = State {
+			data: Some(Arc::new(d)),
+			..State::default()
+		};
+		let data = state.data.clone().unwrap();
+		let mut table = build(
+			&data,
+			View {
+				mode: Mode::Media(Lens::All),
+				..View::default()
+			},
+			&[],
+			&m,
+		)
+		.unwrap();
+		table.has_history = true;
+		state.accept_files(ResultView::new(table, 0));
+		let mut pixels = vec![0; 1080 * 620];
+		for step in 0..5 {
+			match step {
+				1 => {
+					state.selection.many.extend(state.rows.iter().take(4));
+					state.board_action(Cmd::Inspect);
+				}
+				2 => state.files.panel = Some(Cmd::Preview),
+				3 => state.accept_files(ResultView::new(downloads_for_layout(&data, &m), 0)),
+				4 => state.files.panel = Some(Cmd::Tree(0)),
+				_ => {}
+			}
+			let mut canvas = Canvas::new(&mut pixels, 1080, 1., &mut fonts).unwrap();
+			state.draw(&mut canvas, 1080., 620., 1.);
+			super::super::tests::assert_hits_valid(&state, 1080., 620., 1., "gallery and daily");
+		}
+	}
+	fs::remove_dir_all(root).unwrap();
+}
+
+fn downloads_for_layout(d: &Data, m: &Meter) -> Table {
+	build(
+		d,
+		View {
+			mode: Mode::Arrange,
+			rule: rules::Rule {
+				recipe: Recipe::Downloads,
+				..rules::Rule::default()
+			},
+			..View::default()
+		},
+		&[],
+		m,
+	)
+	.unwrap()
+}

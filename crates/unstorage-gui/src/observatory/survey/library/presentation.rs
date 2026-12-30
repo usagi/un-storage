@@ -63,6 +63,7 @@ impl State {
 			p,
 		);
 		match cmd {
+			Cmd::Tree(at) => self.draw_branches(c, r, at, p),
 			Cmd::History => {
 				text(c, left, y, r.w - 180., 16., p.accent, tr("保存した検索", "Saved searches"), 0.);
 				let width = (r.w - 64.) / 2.;
@@ -341,7 +342,13 @@ impl State {
 		for (cmd, label, width, active) in [
 			(Cmd::Open(root, Mode::Folder), tr("直下", "Folder"), 96., mode == Mode::Folder),
 			(Cmd::Open(root, Mode::All), tr("全ファイル", "All files"), 126., mode == Mode::All),
-			(Cmd::Compare, tr("重複を探す", "Duplicates"), 134., duplicates),
+			(
+				Cmd::Open(root, Mode::Media(media::Lens::All)),
+				tr("写真・動画", "Gallery"),
+				110.,
+				matches!(mode, Mode::Media(_)),
+			),
+			(Cmd::Compare, tr("重複を探す", "Duplicates"), 118., duplicates),
 			(Cmd::Preview, tr("仕分け", "Organize"), 108., mode == Mode::Arrange),
 			(
 				Cmd::Open(
@@ -360,6 +367,9 @@ impl State {
 			(Cmd::Columns, tr("表示列", "Columns"), 94., false),
 		] {
 			if matches!(cmd, Cmd::Open(_, Mode::Period(_))) && !matches!(mode, Mode::Folder | Mode::Period(_)) {
+				continue;
+			}
+			if environments && matches!(cmd, Cmd::Open(_, Mode::Media(_))) {
 				continue;
 			}
 			if environments && matches!(cmd, Cmd::Preview | Cmd::Undo | Cmd::Compare) {
@@ -448,241 +458,246 @@ impl State {
 			0.
 		};
 		let card = area(12., bottom - 88., w - 24., 84.);
-		self.page = (((card.y - top - 4.) / ROW) as usize).max(1);
-		if std::mem::take(&mut self.reveal) {
-			self.reveal_selected();
-		}
-		self.clamp();
 		let left = 26.;
 		let usable = w - 66.;
-		let sum: f32 = (0..7).filter(|&i| self.files.visible[i]).map(|i| self.files.widths[i]).sum();
-		let mut columns = Vec::new();
-		let mut at = left;
-		for col in 0..7 {
-			if !self.files.visible[col] {
-				continue;
+		if let Mode::Media(lens) = mode {
+			self.draw_board(c, w, card.y, d, lens, p);
+		} else {
+			self.page = (((card.y - top - 4.) / ROW) as usize).max(1);
+			if std::mem::take(&mut self.reveal) {
+				self.reveal_selected();
 			}
-			let width = self.files.widths[col] * usable / sum;
-			columns.push((col, at, width));
-			if !preview && !duplicates && !environments {
-				let key = self
-					.files
-					.current
-					.view
-					.sort
-					.iter()
-					.enumerate()
-					.find(|(_, s)| s.0 == col)
-					.map_or(String::new(), |(rank, s)| format!(" {}{}", if s.1 { "↓" } else { "↑" }, rank + 1));
-				let head = area(at, 133. + dy, width - 3., 28.);
-				self.hits.push((head, Action::Files(Cmd::Order(col, false))));
-				text(
-					c,
-					at + 3.,
-					137. + dy,
-					width - 8.,
-					12.,
-					if key.is_empty() { p.dim } else { p.accent },
-					format!("{}{key}", title(col)),
-					if matches!(col, 1 | 2 | 6) { 1. } else { 0. },
-				);
-			}
-			at += width;
-		}
-		if environments {
-			for (offset, width, label, alignment) in [
-				(0., 164., tr("環境", "Environment"), 0.),
-				(166., 104., tr("占有量", "On disk"), 1.),
-				(292., 164., tr("取り扱い", "Handling"), 0.),
-				(460., 158., tr("最新の更新", "Last change"), 0.),
-				(625., usable - 627., tr("場所", "Location"), 0.),
-			] {
-				text(c, left + offset, 137., width, 13., p.accent, label, alignment);
-			}
-		} else if let Mode::Period(basis) = mode {
-			self.draw_period(c, w, p, basis);
-		} else if preview || duplicates {
-			let hint = if duplicates {
-				tr(
-					"同じ番号は内容一致　　残す物を確認してからバスケットへ",
-					"Matching contents share a number. Choose what to keep before staging.",
-				)
-			} else {
-				tr("移動する行を選択　　元の場所 → 移動先", "Choose rows to move     From → To")
-			};
-			text(c, left, 137., usable - 190., 13., p.accent, hint, 0.);
-			text(
-				c,
-				w - 230.,
-				137.,
-				190.,
-				12.,
-				p.dim,
-				format!("{} {}", tr("対象外", "Skipped"), self.files.current.skipped),
-				1.,
-			);
-		}
-		c.rect(area(left, 163. + dy, usable, 1.), 0., p.edge, 0.);
-		for i in 0..self.page {
-			let Some(&n) = self.rows.get(self.offset + i) else {
-				break;
-			};
-			let y = top + i as f32 * ROW;
-			let row = area(left - 4., y, usable + 6., ROW - 1.);
-			let act = if preview { Action::Files(Cmd::Exclude(n)) } else { Action::Row(n) };
-			self.hits.push((row, act));
-			let active = !preview && (self.selected == Some(n) || self.selection.many.contains(&n));
-			if active || self.hover == Some(act) {
-				c.rect(row, 5., if active { p.sel } else { p.raised }, 0.);
-			}
-			if self.is_node_staged(n) {
-				c.rect(area(left - 4., y + 4., 3., ROW - 9.), 1., p.mint, 0.);
-			}
-			if let Some(entry) = self.files.current.environments.get(&n) {
-				let ignored = self.files.excluded_path(&d.path(n));
-				text(c, left, y + 4., 164., 13., p.ink, entry.label, 0.);
-				text(
-					c,
-					left + 166.,
-					y + 4.,
-					104.,
-					13.,
-					p.mint,
-					size(d.t.allocated_bytes[n.0 as usize]),
-					1.,
-				);
-				text(
-					c,
-					left + 292.,
-					y + 4.,
-					164.,
-					13.,
-					p.accent,
-					if ignored { tr("除外中", "Excluded") } else { entry.cost.label() },
-					0.,
-				);
-				let location = draw::fit_path_middle(c, &d.path(n), 13., usable - 630.);
-				text(
-					c,
-					left + 460.,
-					y + 4.,
-					158.,
-					13.,
-					p.dim,
-					periods::modified(entry.latest).map_or_else(|| "—".to_owned(), |v| v.to_string()),
-					0.,
-				);
-				text(c, left + 625., y + 4., usable - 627., 13., p.ink, location, 0.);
-			} else if let Some(item) = self.files.current.moves.get(&n) {
-				let off = self.files.excluded.contains(&n);
-				text(
-					c,
-					left,
-					y + 4.,
-					32.,
-					15.,
-					if off { p.dim } else { p.mint },
-					if off { "○" } else { "●" },
-					0.,
-				);
-				text(
-					c,
-					left + 34.,
-					y + 4.,
-					if matches!(mode, Mode::Period(_)) || self.files.current.conflicts.contains_key(&n) {
-						usable * 0.38 - 164.
-					} else {
-						usable * 0.38
-					},
-					13.,
-					if off { p.dim } else { p.ink },
-					item.from.file_name().unwrap_or_default().to_string_lossy(),
-					0.,
-				);
-				if let Some((date, basis)) = self.files.current.periods.dates.get(&n) {
+			self.clamp();
+
+			let sum: f32 = (0..7).filter(|&i| self.files.visible[i]).map(|i| self.files.widths[i]).sum();
+			let mut columns = Vec::new();
+			let mut at = left;
+			for col in 0..7 {
+				if !self.files.visible[col] {
+					continue;
+				}
+				let width = self.files.widths[col] * usable / sum;
+				columns.push((col, at, width));
+				if !preview && !duplicates && !environments {
+					let key = self
+						.files
+						.current
+						.view
+						.sort
+						.iter()
+						.enumerate()
+						.find(|(_, s)| s.0 == col)
+						.map_or(String::new(), |(rank, s)| format!(" {}{}", if s.1 { "↓" } else { "↑" }, rank + 1));
+					let head = area(at, 133. + dy, width - 3., 28.);
+					self.hits.push((head, Action::Files(Cmd::Order(col, false))));
 					text(
 						c,
-						left + usable * 0.43 - 162.,
-						y + 4.,
-						158.,
+						at + 3.,
+						137. + dy,
+						width - 8.,
 						12.,
-						p.dim,
-						format!("{}  {date}", basis.label()),
-						0.,
-					);
-				}
-				if let Some(matched) = self.files.current.conflicts.get(&n) {
-					let label = match matched {
-						Some(true) => tr("同名・内容一致", "Same contents"),
-						Some(false) => tr("同名・内容違い", "Different contents"),
-						None => tr("同名・未確認", "Not compared"),
-					};
-					text(c, left + usable * 0.43 - 162., y + 4., 158., 12., p.accent, label, 0.);
-				}
-				let dest = draw::fit_path_middle(c, &item.to.display().to_string(), 13., usable * 0.54);
-				text(
-					c,
-					left + usable * 0.43,
-					y + 4.,
-					usable * 0.56,
-					13.,
-					if off { p.dim } else { p.blue },
-					dest,
-					0.,
-				);
-			} else if let Some(group) = self.files.current.copies.get(&n) {
-				text(
-					c,
-					left,
-					y + 4.,
-					70.,
-					13.,
-					if group % 2 == 0 { p.blue } else { p.mint },
-					format!("#{group}"),
-					0.,
-				);
-				text(c, left + 74., y + 4., 110., 13., p.ink, size(d.t.logical_bytes[n.0 as usize]), 1.);
-				let mut label = d.path(n);
-				if let Some((file, _, _)) = &self.files.current.checked[*group - 1].external {
-					label = format!("{label}  ↔  {}", file.display());
-				}
-				let path = draw::fit_path_middle(c, &label, 13., usable - 218.);
-				text(c, left + 205., y + 4., usable - 208., 13., p.ink, path, 0.);
-			} else {
-				for &(col, x, width) in &columns {
-					let mut pos = x + 3.;
-					if col == 0 && d.dir(n) {
-						folder(c, pos, y + 6., p.blue);
-						pos += 24.;
-					}
-					let ink = if col == 0 {
-						p.ink
-					} else if col == 1 {
-						p.mint
-					} else {
-						p.dim
-					};
-					text(
-						c,
-						pos,
-						y + 4.,
-						(x + width - pos - 6.).max(0.),
-						13.,
-						ink,
-						cell(d, n, col),
+						if key.is_empty() { p.dim } else { p.accent },
+						format!("{}{key}", title(col)),
 						if matches!(col, 1 | 2 | 6) { 1. } else { 0. },
 					);
 				}
+				at += width;
 			}
-		}
-		if self.rows.len() > self.page {
-			let track = area(w - 28., top, 8., self.page as f32 * ROW);
-			let thumb = (track.h * self.page as f32 / self.rows.len() as f32).clamp(22., track.h);
-			let y = top + (track.h - thumb) * self.offset as f32 / (self.rows.len() - self.page) as f32;
-			c.rect(track, 4., p.bg, 0.);
-			c.rect(area(track.x, y, 8., thumb), 4., p.blue, 0.);
-			self.track = Some((track, thumb));
-			self.hits.push((track, Action::Track));
+			if environments {
+				for (offset, width, label, alignment) in [
+					(0., 164., tr("環境", "Environment"), 0.),
+					(166., 104., tr("占有量", "On disk"), 1.),
+					(292., 164., tr("取り扱い", "Handling"), 0.),
+					(460., 158., tr("最新の更新", "Last change"), 0.),
+					(625., usable - 627., tr("場所", "Location"), 0.),
+				] {
+					text(c, left + offset, 137., width, 13., p.accent, label, alignment);
+				}
+			} else if let Mode::Period(basis) = mode {
+				self.draw_period(c, w, p, basis);
+			} else if preview || duplicates {
+				let hint = if duplicates {
+					tr(
+						"同じ番号は内容一致　　残す物を確認してからバスケットへ",
+						"Matching contents share a number. Choose what to keep before staging.",
+					)
+				} else {
+					tr("移動する行を選択　　元の場所 → 移動先", "Choose rows to move     From → To")
+				};
+				text(c, left, 137., usable - 190., 13., p.accent, hint, 0.);
+				text(
+					c,
+					w - 230.,
+					137.,
+					190.,
+					12.,
+					p.dim,
+					format!("{} {}", tr("対象外", "Skipped"), self.files.current.skipped),
+					1.,
+				);
+			}
+			c.rect(area(left, 163. + dy, usable, 1.), 0., p.edge, 0.);
+			for i in 0..self.page {
+				let Some(&n) = self.rows.get(self.offset + i) else {
+					break;
+				};
+				let y = top + i as f32 * ROW;
+				let row = area(left - 4., y, usable + 6., ROW - 1.);
+				let act = if preview { Action::Files(Cmd::Exclude(n)) } else { Action::Row(n) };
+				self.hits.push((row, act));
+				let active = !preview && (self.selected == Some(n) || self.selection.many.contains(&n));
+				if active || self.hover == Some(act) {
+					c.rect(row, 5., if active { p.sel } else { p.raised }, 0.);
+				}
+				if self.is_node_staged(n) {
+					c.rect(area(left - 4., y + 4., 3., ROW - 9.), 1., p.mint, 0.);
+				}
+				if let Some(entry) = self.files.current.environments.get(&n) {
+					let ignored = self.files.excluded_path(&d.path(n));
+					text(c, left, y + 4., 164., 13., p.ink, entry.label, 0.);
+					text(
+						c,
+						left + 166.,
+						y + 4.,
+						104.,
+						13.,
+						p.mint,
+						size(d.t.allocated_bytes[n.0 as usize]),
+						1.,
+					);
+					text(
+						c,
+						left + 292.,
+						y + 4.,
+						164.,
+						13.,
+						p.accent,
+						if ignored { tr("除外中", "Excluded") } else { entry.cost.label() },
+						0.,
+					);
+					let location = draw::fit_path_middle(c, &d.path(n), 13., usable - 630.);
+					text(
+						c,
+						left + 460.,
+						y + 4.,
+						158.,
+						13.,
+						p.dim,
+						periods::modified(entry.latest).map_or_else(|| "—".to_owned(), |v| v.to_string()),
+						0.,
+					);
+					text(c, left + 625., y + 4., usable - 627., 13., p.ink, location, 0.);
+				} else if let Some(item) = self.files.current.moves.get(&n) {
+					let off = self.files.excluded.contains(&n);
+					text(
+						c,
+						left,
+						y + 4.,
+						32.,
+						15.,
+						if off { p.dim } else { p.mint },
+						if off { "○" } else { "●" },
+						0.,
+					);
+					text(
+						c,
+						left + 34.,
+						y + 4.,
+						if matches!(mode, Mode::Period(_)) || self.files.current.conflicts.contains_key(&n) {
+							usable * 0.38 - 164.
+						} else {
+							usable * 0.38
+						},
+						13.,
+						if off { p.dim } else { p.ink },
+						item.from.file_name().unwrap_or_default().to_string_lossy(),
+						0.,
+					);
+					if let Some((date, basis)) = self.files.current.periods.dates.get(&n) {
+						text(
+							c,
+							left + usable * 0.43 - 162.,
+							y + 4.,
+							158.,
+							12.,
+							p.dim,
+							format!("{}  {date}", basis.label()),
+							0.,
+						);
+					}
+					if let Some(matched) = self.files.current.conflicts.get(&n) {
+						let label = match matched {
+							Some(true) => tr("同名・内容一致", "Same contents"),
+							Some(false) => tr("同名・内容違い", "Different contents"),
+							None => tr("同名・未確認", "Not compared"),
+						};
+						text(c, left + usable * 0.43 - 162., y + 4., 158., 12., p.accent, label, 0.);
+					}
+					let dest = draw::fit_path_middle(c, &item.to.display().to_string(), 13., usable * 0.54);
+					text(
+						c,
+						left + usable * 0.43,
+						y + 4.,
+						usable * 0.56,
+						13.,
+						if off { p.dim } else { p.blue },
+						dest,
+						0.,
+					);
+				} else if let Some(group) = self.files.current.copies.get(&n) {
+					text(
+						c,
+						left,
+						y + 4.,
+						70.,
+						13.,
+						if group % 2 == 0 { p.blue } else { p.mint },
+						format!("#{group}"),
+						0.,
+					);
+					text(c, left + 74., y + 4., 110., 13., p.ink, size(d.t.logical_bytes[n.0 as usize]), 1.);
+					let mut label = d.path(n);
+					if let Some((file, _, _)) = &self.files.current.checked[*group - 1].external {
+						label = format!("{label}  ↔  {}", file.display());
+					}
+					let path = draw::fit_path_middle(c, &label, 13., usable - 218.);
+					text(c, left + 205., y + 4., usable - 208., 13., p.ink, path, 0.);
+				} else {
+					for &(col, x, width) in &columns {
+						let mut pos = x + 3.;
+						if col == 0 && d.dir(n) {
+							folder(c, pos, y + 6., p.blue);
+							pos += 24.;
+						}
+						let ink = if col == 0 {
+							p.ink
+						} else if col == 1 {
+							p.mint
+						} else {
+							p.dim
+						};
+						text(
+							c,
+							pos,
+							y + 4.,
+							(x + width - pos - 6.).max(0.),
+							13.,
+							ink,
+							cell(d, n, col),
+							if matches!(col, 1 | 2 | 6) { 1. } else { 0. },
+						);
+					}
+				}
+			}
+			if self.rows.len() > self.page {
+				let track = area(w - 28., top, 8., self.page as f32 * ROW);
+				let thumb = (track.h * self.page as f32 / self.rows.len() as f32).clamp(22., track.h);
+				let y = top + (track.h - thumb) * self.offset as f32 / (self.rows.len() - self.page) as f32;
+				c.rect(track, 4., p.bg, 0.);
+				c.rect(area(track.x, y, 8., thumb), 4., p.blue, 0.);
+				self.track = Some((track, thumb));
+				self.hits.push((track, Action::Track));
+			}
 		}
 		c.rect(card, 8., p.raised, 0.);
 		if environments {
@@ -715,8 +730,23 @@ impl State {
 					"No overwrites. Undo is available even after restart.",
 				)
 			};
-			text(c, left, card.y + 15., w - 300., 14., p.ink, hint, 0.);
-			text(c, left, card.y + 45., w - 300., 12., p.dim, d.path(root), 0.);
+			text(c, left, card.y + 15., w - 466., 14., p.ink, hint, 0.);
+			let detail = if mode == Mode::Arrange && count > 0 {
+				self.files.current.impact.clone()
+			} else {
+				d.path(root)
+			};
+			text(c, left, card.y + 45., w - 466., 12., p.dim, detail, 0.);
+			if count > 0 && mode == Mode::Arrange {
+				self.tool(
+					c,
+					area(w - 418., card.y + 20., 172., 42.),
+					Cmd::Tree(0),
+					tr("整理前と整理後", "Before / after"),
+					false,
+					p,
+				);
+			}
 			if count > 0 {
 				draw_button(
 					self,

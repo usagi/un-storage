@@ -51,8 +51,8 @@ impl App {
 		let mut px = surface.buffer_mut().map_err(|e| e.to_string())?;
 		let mut c = Canvas::new(&mut px, wh.width as usize, dpi, &mut self.fonts).map_err(|e| format!("{e:?}"))?;
 		self.state.settle(&self.proxy);
-		self.state.request_photos(&self.proxy);
 		self.state.draw(&mut c, wh.width as f32 / dpi, wh.height as f32 / dpi, dpi);
+		self.state.request_photos(&self.proxy);
 		if let Some(job) = &self.state.job {
 			win.set_title(&format!("{}   /   U.N. Storage", job.m.description()));
 		} else {

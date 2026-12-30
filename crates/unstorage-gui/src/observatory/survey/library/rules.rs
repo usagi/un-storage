@@ -12,6 +12,14 @@ pub(in crate::observatory::survey) enum Recipe {
 	Taken,
 	Named,
 	Numbered,
+	Downloads,
+	Tasks,
+	Batch,
+}
+impl Recipe {
+	pub(super) fn daily(self) -> bool {
+		matches!(self, Self::Downloads | Self::Tasks | Self::Batch)
+	}
 }
 #[derive(Default, Clone, Debug)]
 pub(super) struct Rule {
@@ -32,6 +40,9 @@ pub(super) fn valid(name: &str) -> bool {
 }
 
 fn taken(path: &Path) -> Option<chrono::NaiveDate> {
+	taken_time(path).map(|v| v.date())
+}
+pub(super) fn taken_time(path: &Path) -> Option<chrono::NaiveDateTime> {
 	if path.metadata().ok()?.len() > 64 << 20 {
 		return None;
 	}
@@ -44,9 +55,13 @@ fn taken(path: &Path) -> Option<chrono::NaiveDate> {
 	limits.max_image_height = Some(16384);
 	reader.limits(limits);
 	let bytes = reader.into_decoder().ok()?.exif_metadata().ok()??;
-	exif_date(&bytes)
+	exif_time(&bytes)
 }
+#[cfg(test)]
 fn exif_date(bytes: &[u8]) -> Option<chrono::NaiveDate> {
+	exif_time(bytes).map(|v| v.date())
+}
+pub(super) fn exif_time(bytes: &[u8]) -> Option<chrono::NaiveDateTime> {
 	let data = bytes.strip_prefix(b"Exif\0\0").unwrap_or(bytes);
 	let little = match data.get(..4)? {
 		b"II*\0" => true,
@@ -74,9 +89,7 @@ fn exif_date(bytes: &[u8]) -> Option<chrono::NaiveDate> {
 	let sub = tag(long(4)?, 0x8769, 4, 1)?;
 	let at = tag(sub, 0x9003, 2, 20)?;
 	let timestamp = std::str::from_utf8(data.get(at..at.checked_add(19)?)?).ok()?;
-	chrono::NaiveDateTime::parse_from_str(timestamp, "%Y:%m:%d %H:%M:%S")
-		.ok()
-		.map(|v| v.date())
+	chrono::NaiveDateTime::parse_from_str(timestamp, "%Y:%m:%d %H:%M:%S").ok()
 }
 
 pub(super) fn plan_rule(d: &Data, n: Id, rule: &Rule, used: &mut HashSet<PathBuf>) -> Option<Transfer> {
@@ -235,6 +248,23 @@ impl State {
 			),
 			0.,
 		);
+		for (i, (recipe, label)) in [
+			(Recipe::Downloads, tr("ダウンロード整理", "Downloads")),
+			(Recipe::Tasks, tr("作業ごとにまとめる", "Group by task")),
+			(Recipe::Batch, tr("保存条件をまとめて適用", "Saved filters together")),
+		]
+		.into_iter()
+		.enumerate()
+		{
+			self.tool(
+				c,
+				area(x + i as f32 * 258., y + 332., 248., 36.),
+				Cmd::Recipe(recipe),
+				label,
+				false,
+				p,
+			);
+		}
 		let column = x + 646.;
 		let width = r.w - 712.;
 		for i in 0..self.files.recipes.len() {

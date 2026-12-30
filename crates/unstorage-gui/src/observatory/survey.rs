@@ -150,6 +150,7 @@ enum Action {
 	Find,
 	SetTheme(usize),
 	SetVisualTier(u8),
+	ClearPreviews,
 	Lang,
 	Unpm,
 	Cancel,
@@ -246,6 +247,7 @@ enum Action {
 enum Output {
 	Plans(Box<planner::Options>),
 	Photos(library::Photos),
+	Media(library::Loaded),
 	Files(Box<library::ResultView>),
 	QuickFiles(Arc<Data>, Box<library::Table>),
 	ActivateWindow,
@@ -407,6 +409,7 @@ pub(super) struct State {
 	history_offset: usize,
 	selected_history: Option<usize>,
 	history_logs: Vec<ExecutionLogEntry>,
+	local_usage: Option<u64>,
 	last_report: Option<ExecutionReportData>,
 	prefer_direct_delete: bool,
 	/// Another choice than the default, for the list in the Basket only.
@@ -519,6 +522,7 @@ impl Default for State {
 			history_offset: 0,
 			selected_history: None,
 			history_logs: Vec::new(),
+			local_usage: None,
 			last_report: None,
 			prefer_direct_delete: false,
 			list_direct_delete: None,
@@ -1396,6 +1400,10 @@ impl State {
 	}
 
 	fn finish(&mut self, out: Answer) {
+		if let Ok(Output::Media(preview)) = out {
+			self.files.receive_media(preview);
+			return;
+		}
 		if let Ok(Output::Photos(photos)) = out {
 			self.files.accept_photos(photos);
 			return;
@@ -1448,7 +1456,8 @@ impl State {
 			Ok(Output::Files(result)) => self.accept_files(*result),
 			Ok(Output::QuickFiles(data, table)) => self.open_tree_with_files(data, secs, Some(*table)),
 			Ok(
-				Output::Photos(_)
+				Output::Media(_)
+				| Output::Photos(_)
 				| Output::ActivateWindow
 				| Output::CustodyDue(_)
 				| Output::Refreshed(..)
@@ -2773,6 +2782,10 @@ impl State {
 				}
 			}
 			CompareRecord(index) => self.compare_with_record(index, bus),
+			Action::ClearPreviews => {
+				self.files.purge();
+				self.notice = library::tr("プレビューを解放しました", "Previews cleared").into();
+			}
 			ToggleFastDriveScan => {
 				self.fast_drive_scan = !self.fast_drive_scan;
 				self.persist_settings();
@@ -2822,6 +2835,7 @@ impl State {
 				}
 			}
 			ShowSettings => {
+				self.local_usage = super::persistence::local_usage();
 				self.modal = ModalKind::None;
 				self.active_tab = WorkspaceTab::Settings;
 			}

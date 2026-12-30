@@ -1293,6 +1293,33 @@ impl State {
 		c.rect(area(col_x, y, col_w, 1.), 0., p.edge, 0.);
 		y += 10.;
 
+		let bytes = self.files.preview_bytes();
+		let usage = self.local_usage.map_or_else(|| "—".to_string(), size);
+		text(
+			c,
+			col_x + 180.,
+			panel.y + 10.,
+			285.,
+			12.,
+			p.dim,
+			format!("{} {usage}", library::tr("設定・記録", "Settings & records")),
+			0.,
+		);
+
+		draw_button(
+			self,
+			c,
+			area(col_x + 470., panel.y + 8., 340., 30.),
+			Action::ClearPreviews,
+			&format!(
+				"{} {} · {}",
+				library::tr("プレビュー", "Previews"),
+				size(bytes as u64),
+				library::tr("ディスク 0 B · 解放", "Disk 0 B · Clear")
+			),
+			false,
+			p,
+		);
 		// Theme (4 official choices: System Auto, Annular Eclipse, Midnight Sun, Lunar Eclipse)
 		text(c, col_x, y, 200., 13., p.ink, i18n::msg(Msg::SetThemeHeading), 0.);
 		for (slot, (theme_id, lbl)) in [
