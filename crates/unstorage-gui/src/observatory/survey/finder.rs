@@ -12,7 +12,7 @@ pub(super) struct Finder {
 	pub label: String,
 	pub records: Option<(String, Vec<Hit>, usize)>,
 }
-fn count(d: &Data, q: &str, scope: &breakdown::Scope, files: bool, m: &Meter) -> Result<String, String> {
+fn count(d: &Data, q: &str, scope: &breakdown::Scope, files: bool, m: &Meter, mut preview: impl FnMut(&str)) -> Result<String, String> {
 	let f = filters::Filters::parse(q)?;
 	let matches = |name: &str| scope.accepts_name(name) && f.matches_name(&name.to_lowercase());
 	let symbols = d.matching_symbols(d.t.descendant_count[scope.root.0 as usize] as usize, m, matches)?;
@@ -28,6 +28,9 @@ fn count(d: &Data, q: &str, scope: &breakdown::Scope, files: bool, m: &Meter) ->
 			continue;
 		}
 		if symbols.get(d.t.name[j].0 as usize).copied().unwrap_or_else(|| matches(d.name(n))) && f.accepts(d, n) {
+			if hits == 0 && folders == 0 {
+				preview(d.name(n));
+			}
 			if d.dir(n) {
 				folders += 1;
 			} else {
@@ -72,9 +75,12 @@ impl State {
 		self.finder.meter = Some(m.clone());
 		let tx = bus.clone();
 		std::thread::spawn(move || {
-			std::thread::sleep(std::time::Duration::from_millis(190));
+			std::thread::sleep(std::time::Duration::from_millis(55));
 			if m.check().is_ok() {
-				let result = count(&d, &query, &scope, files, &m).unwrap_or_else(|e| e);
+				let result = count(&d, &query, &scope, files, &m, |name| {
+					let _ = tx.send_event(Ok(Output::Live(m.clone(), format!("{name} · …"))));
+				})
+				.unwrap_or_else(|e| e);
 				if m.check().is_ok() {
 					let _ = tx.send_event(Ok(Output::Live(m, result)));
 				}
@@ -96,7 +102,7 @@ impl State {
 				let result = data::load(&record.path, m)
 					.and_then(|t| Data::new_with_options(Arc::new(t), None, m, exclude))
 					.and_then(|d| {
-						let summary = count(&d, &q, &breakdown::Scope::default(), true, m)?;
+						let summary = count(&d, &q, &breakdown::Scope::default(), true, m, |_| {})?;
 						let stamp = chrono::DateTime::from_timestamp(record.scanned_at, 0).map_or_else(String::new, |t| {
 							t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()
 						});

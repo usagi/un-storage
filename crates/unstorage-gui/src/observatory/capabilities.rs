@@ -66,7 +66,14 @@ pub(super) fn evaluate_node_capabilities(s: &State, d: &Data, id: Id) -> NodeCap
 
 	// Moving takes the whole item; temporary files still in use must not go along.
 	let can_stage_archive = can_stage_delete && !is_vhdx_slack && bytes == d.t.allocated_bytes[idx];
-	let can_pick_rust_scope = !executing && !is_cleaned && !is_protected && wsl_deletable && State::is_rust_surgical(d, id);
+	let path = std::path::Path::new(&raw_path);
+	let locked = d.protection.blocks(path, false);
+	let is_protected = is_protected || d.protection.blocks(path, true);
+	let can_stage_archive = can_stage_archive && !is_protected;
+	let can_stage_delete = can_stage_delete && !locked;
+	let can_empty_recycle_bin = can_empty_recycle_bin && !locked;
+	let can_compact_vhdx_now = can_compact_vhdx_now && !locked;
+	let can_pick_rust_scope = !locked && !executing && !is_cleaned && !is_protected && wsl_deletable && State::is_rust_surgical(d, id);
 	let can_open_in_os = !is_vhdx_slack && !is_wsl_guest;
 	let can_copy_wsl_cmd = is_wsl_guest;
 

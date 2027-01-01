@@ -377,10 +377,7 @@ fn classify_node_ecosystem(tree: &ArenaTree, node: NodeId, name: &str, is_dir: b
 		if name.eq_ignore_ascii_case("Downloads") && node != NodeId(0) {
 			return Some(EcosystemKind::ColdArchivesAndDownloads);
 		}
-	} else if let Some((_, ext)) = name.rsplit_once('.')
-		&& matches!(ext.to_ascii_lowercase().as_str(), "safetensors" | "gguf" | "ckpt" | "onnx" | "pth")
-		&& tree.allocated_bytes[idx] >= 64 * 1024 * 1024
-	{
+	} else if tree.allocated_bytes[idx] >= 64 * 1024 * 1024 && crate::ownership::file(name) == Some(crate::ownership::Owner::Model) {
 		return Some(EcosystemKind::MachineLearningWeights);
 	}
 	None

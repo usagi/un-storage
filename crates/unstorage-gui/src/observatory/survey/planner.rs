@@ -269,6 +269,8 @@ impl State {
 				}
 				query_volume_space(p).map(|(_, r)| r)
 			});
+			let returned = returned_paths(d, &logs);
+			blocked.extend(returned.iter().map(|&(n, _)| n));
 			let skip = |id: Id| {
 				let path = PathBuf::from(d.path(id));
 				id == Id(0)
@@ -338,7 +340,7 @@ impl State {
 				Plan::choose(t, local.into_iter().chain(fetch), later_need, 0),
 				Plan::choose(t, archive.into_iter(), need, room.unwrap_or_default().saturating_sub(reserved)),
 			];
-			let returned = returned_paths(d, &logs);
+
 			Ok(Output::Plans(Box::new(Options {
 				data,
 				goal,

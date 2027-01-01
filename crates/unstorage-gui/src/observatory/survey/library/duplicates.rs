@@ -61,11 +61,43 @@ fn by_hash(d: &Data, ids: &[Id], m: &Meter, sample: bool, buf: &mut [u8], skippe
 	Ok(hashes.into_iter().filter(|(_, v)| v.len() > 1).collect())
 }
 
+/// A match requires every named child. Missing files, hidden rows, links and empty
+/// directories invalidate the comparison. The result never stages a folder.
+fn matching_folders(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
+	let mut parents: HashSet<_> = t.rows.iter().map(|&n| parent(d, n)).collect();
+	let mut seen = HashMap::<Vec<(u32, usize)>, Id>::new();
+	for p in parents.drain() {
+		m.check()?;
+		if !p.is_some() || d.t.flags[p.0 as usize].covers_managed_data() {
+			continue;
+		}
+		let mut entries = vec![];
+		for n in d.t.children_of(p) {
+			let Some(&group) = t.copies.get(&n) else {
+				entries.clear();
+				break;
+			};
+			entries.push((d.t.name[n.0 as usize].0, group));
+		}
+		if entries.is_empty() {
+			continue;
+		}
+		entries.sort_unstable();
+		if let Some(first) = seen.insert(entries, p) {
+			t.same_folders.extend([first, p]);
+		}
+	}
+	Ok(())
+}
 pub(super) fn find(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
 	if let Some(path) = t.view.reference.clone() {
 		return compare_folder(d, t, &path, m);
 	}
 	let mut ids = std::mem::take(&mut t.rows);
+	t.linked = ids
+		.iter()
+		.filter(|n| d.t.flags[n.0 as usize].contains(Flags::IS_HARDLINK_DEDUPED))
+		.count();
 	let len = |id: Id| d.t.logical_bytes[id.0 as usize];
 	m.phase(4, ids.len());
 	m.check()?;
@@ -110,6 +142,7 @@ pub(super) fn find(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
 			t.copies.insert(n, index + 1);
 		}
 	}
+	matching_folders(d, t, m)?;
 	t.gallery = photos::Gallery::build(d, &t.rows, &t.copies);
 	m.check()
 }

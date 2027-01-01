@@ -8,6 +8,21 @@ use super::*;
 use unstorage_core::ColdDataPolicy;
 
 #[test]
+fn packages_are_downloads_not_automatic_rebuilds() {
+	let mut t = ArenaTree::with_capacity(5);
+	t.root_path = "D:/workspace".into();
+	let root = t.add_node(Id::NONE, "workspace", 0, 0, 1, Flags::IS_DIR);
+	t.add_node(root, "package.json", 1, 1, 1, Flags::default());
+	let deps = t.add_node(root, "node_modules", 0, 0, 1, Flags::IS_DIR);
+	t.add_node(deps, "x.bin", 1 << 30, 1 << 30, 1, Flags::default());
+	t.rollup_subtree_sizes();
+	t.refine_semantic_categories(10, ColdDataPolicy::default());
+	let d = Data::new(Arc::new(t), None, &Meter::default()).unwrap();
+	let ins = d.insights.iter().find(|i| i.node == Some(deps)).unwrap();
+	assert_eq!(ins.guidance(&d.t), unstorage_core::Guidance::Download);
+	assert!(!disc::tidy_nodes(&d).contains(&deps));
+}
+#[test]
 fn game_media_review_does_not_offer_trash() {
 	let mut t = ArenaTree::with_capacity(5);
 	t.root_path = "C:/workspace".into();
@@ -2026,4 +2041,87 @@ fn map_and_search_controls_fit_compact_window() {
 	s.editing = Some(Action::Find);
 	check(&mut s);
 	assert!(s.hits.iter().any(|(_, a)| *a == Action::Across));
+}
+
+#[test]
+#[ignore = "Release-mode full-window CPU drawing benchmark, requires system fonts"]
+fn measure_visual_tiers() {
+	let mut t = ArenaTree::with_capacity(64);
+	let now = 1_800_000_000;
+	t.root_path = "D:/".into();
+	t.scanned_at_unix_secs = now;
+	t.volume_total_bytes = 512 * GIB;
+	t.volume_free_bytes = 112 * GIB;
+	let root = t.add_node(Id::NONE, "D:/", 0, 0, now, Flags::IS_DIR);
+	let mut nodes = Vec::new();
+	for (name, weight, files) in [
+		("Videos", 112, ["Travel.mp4", "Live.mp4", "Studio.mp4"]),
+		("Pictures", 88, ["Tokyo.jpg", "Winter.jpg", "Garden.jpg"]),
+		("Projects", 64, ["Studio.zip", "Scene.zip", "Assets.zip"]),
+		("Music", 48, ["Concert.wav", "Tracks.wav", "Piano.wav"]),
+		("Downloads", 40, ["Media.zip", "Kit.zip", "Fonts.zip"]),
+		("Documents", 24, ["Design.pdf", "Notes.pdf", "Guide.pdf"]),
+		("Games", 16, ["Data.bin", "Audio.bin", "World.bin"]),
+		("Backup", 8, ["April.zip", "May.zip", "June.zip"]),
+	] {
+		let folder = t.add_node(root, name, 0, 0, now, Flags::IS_DIR);
+		nodes.push(folder);
+		for (file, part) in files.into_iter().zip([4, 3, 1]) {
+			let bytes = weight * GIB / 8 * part;
+			t.add_node(folder, file, bytes, bytes, now, Flags::default());
+		}
+	}
+	t.rollup_subtree_sizes();
+	t.refine_semantic_categories(now, ColdDataPolicy::default());
+	if let Some(path) = std::env::var_os("UNSTORAGE_BENCH_SAMPLE") {
+		let mut file = std::fs::File::create_new(path).unwrap();
+		unstorage_core::save_unsnap(&t, &mut file).unwrap();
+	}
+	i18n::set_pref_for_test(1);
+	let mut fonts = Fonts::system().unwrap();
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap()))));
+	s.active_tab = WorkspaceTab::Disk;
+	let mut pixels = vec![0_u32; 2130 * 1281];
+	let mut draw = |s: &mut State| {
+		let start = std::time::Instant::now();
+		let mut c = Canvas::new(&mut pixels, 2130, 1.5, &mut fonts).unwrap();
+		s.draw(&mut c, 1420., 854., 1.5);
+		std::hint::black_box(&pixels);
+		start.elapsed().as_secs_f64() * 1000.
+	};
+	for map in [false, true] {
+		s.atlas.map = map;
+		let mut hits = None;
+		for theme in 0..3 {
+			s.theme = theme;
+			for tier in 1..=3 {
+				s.visual_tier = tier;
+				s.disc.pick(nodes[0]);
+				s.hover = None;
+				draw(&mut s);
+				draw(&mut s);
+				assert_eq!(&s.hits, hits.get_or_insert_with(|| s.hits.clone()));
+				for mode in ["warm", "hover", "pick"] {
+					s.hover = None;
+					let mut times = Vec::new();
+					for i in 0..40 {
+						let node = nodes[(i + 1) % 2];
+						if mode == "hover" {
+							s.hover = Some(Action::DiscPick(node));
+						} else if mode == "pick" {
+							s.disc.pick(node);
+						}
+						times.push(draw(&mut s));
+					}
+					times.sort_by(f64::total_cmp);
+					println!(
+						"DRAW,{map},{theme},{tier},{mode},{:.3},{:.3}",
+						f64::midpoint(times[19], times[20]),
+						times[37]
+					);
+				}
+			}
+		}
+	}
 }

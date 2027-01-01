@@ -72,6 +72,52 @@ pub fn reveal_in_file_manager(target_path: &str) -> Result<(), String> {
 	}
 }
 
+/// Open a selected document through its default application.
+/// # Errors
+/// Refuses virtual paths, links and unsupported extensions, or reports launch errors.
+pub fn open_document(target: &str) -> Result<(), String> {
+	let path = Path::new(target);
+	let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+	if !path.is_absolute()
+		|| !matches!(
+			ext.as_str(),
+			"jpg"
+				| "jpeg"
+				| "png"
+				| "webp"
+				| "gif"
+				| "bmp"
+				| "tiff"
+				| "mp4"
+				| "mov"
+				| "mkv"
+				| "webm"
+				| "wav"
+				| "mp3"
+				| "flac"
+				| "ogg"
+				| "pdf"
+				| "txt"
+		)
+		|| !path
+			.symlink_metadata()
+			.is_ok_and(|m| m.is_file() && !unstorage_scan::executor::is_symlink_or_reparse(&m))
+	{
+		return Err(if i18n::is_ja() {
+			"通常の画像・動画・音声・PDF・テキストを選んでください"
+		} else {
+			"Select a regular image, video, audio, PDF or text file"
+		}
+		.into());
+	}
+	#[cfg(windows)]
+	let mut cmd = Command::new("explorer.exe");
+	#[cfg(not(windows))]
+	let mut cmd = Command::new("xdg-open");
+	cmd.arg(path).spawn().map_err(|e| e.to_string())?;
+	Ok(())
+}
+
 /// Opens an official launcher URI (such as `steam://nav/games`) via the OS handler without shell interpolation.
 ///
 /// # Errors

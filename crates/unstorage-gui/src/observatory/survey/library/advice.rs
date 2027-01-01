@@ -26,6 +26,7 @@ pub(super) const PROJECT_MARKERS: [&str; 17] = [
 pub(super) struct Advice {
 	mixed: Option<(usize, usize)>,
 	matching: usize,
+	related: usize,
 	groups: usize,
 	cluster: usize,
 	pub(super) older: Option<(usize, String)>,
@@ -34,7 +35,7 @@ pub(super) struct Advice {
 
 impl Advice {
 	pub(super) fn visible(&self) -> bool {
-		!self.dismissed && (self.cluster > 0 || self.mixed.is_some() || self.matching > 0 || self.older.is_some())
+		!self.dismissed && (self.related > 0 || self.cluster > 0 || self.mixed.is_some() || self.matching > 0 || self.older.is_some())
 	}
 
 	pub(super) fn inspect(d: &Data, root: Id, rows: &[Id], meter: &Meter) -> Result<Self, String> {
@@ -43,6 +44,7 @@ impl Advice {
 			return Ok(out);
 		}
 		let mut sizes = HashMap::<u64, usize>::new();
+		let mut companions = HashMap::<String, u8>::new();
 		let mut counts = [0usize; 5];
 		let mut older = 0;
 		let mut days = std::collections::BTreeMap::<chrono::NaiveDate, usize>::new();
@@ -61,7 +63,8 @@ impl Advice {
 			}
 			let j = n.0 as usize;
 			let flags = d.t.flags[j];
-			if d.dir(n)
+			if flags.covers_managed_data()
+				|| d.dir(n)
 				|| d.t.stamp[j] == 0
 				|| name.starts_with(['.', '~'])
 				|| [
@@ -74,6 +77,9 @@ impl Advice {
 				.any(|&f| flags.contains(f))
 			{
 				continue;
+			}
+			if let Some((stem, role)) = daily::companion(&name.to_lowercase()) {
+				*companions.entry(stem.to_owned()).or_default() |= role;
 			}
 			let len = d.t.logical_bytes[j];
 			if len > 0 {
@@ -97,6 +103,7 @@ impl Advice {
 				}
 			}
 		}
+		out.related = companions.values().filter(|&&r| daily::family(r)).count();
 		(out.groups, out.cluster) = periods::summarize(days);
 		let loose = counts.iter().sum::<usize>();
 		let kinds = counts.iter().filter(|&&n| n > 0).count();
@@ -116,7 +123,15 @@ impl State {
 			return;
 		}
 		let mut prompts = Vec::with_capacity(2);
-		if let Some((count, kinds)) = a.mixed {
+		if a.related > 0 {
+			let count = a.related;
+			let why = if i18n::is_ja() {
+				format!("本体と関連ファイルの候補 {count} 組")
+			} else {
+				format!("{count} possible sets of related files")
+			};
+			prompts.push((why, Cmd::Recipe(Recipe::Related), tr("組ごとに確認", "Review sets")));
+		} else if let Some((count, kinds)) = a.mixed {
 			let why = if i18n::is_ja() {
 				format!("直下に {kinds} 種類・{count} 件が混在")
 			} else {

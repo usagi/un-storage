@@ -3,12 +3,16 @@ use super::*;
 #[test]
 #[ignore = "release-mode measurement on one million distinct sizes"]
 fn distinct_size_measurement() {
-	let count = 1_000_000u64;
-	let mut t = ArenaTree::with_capacity(1_000_001);
+	let count = match std::env::var("UNSTORAGE_BENCH_MILLIONS").as_deref() {
+		Ok("5") => 5_000_000u64,
+		Ok("10") => 10_000_000,
+		_ => 1_000_000,
+	};
+	let mut t = ArenaTree::with_capacity(usize::try_from(count + count / 1000 + 1).unwrap());
 	t.root_path = "C:/workspace".into();
 	let root = t.add_node(Id::NONE, "workspace", 0, 0, 1, Flags::IS_DIR);
 	let names: Vec<_> = (0..1000).map(|i| format!("photo{i}.JPG")).collect();
-	for i in 0..1000 {
+	for i in 0..count / 1000 {
 		let dir = t.add_node(root, &format!("album{i}"), 0, 0, 1, Flags::IS_DIR);
 		for (j, name) in names.iter().enumerate() {
 			let len = ((i * 1000 + j as u64) * 104_729) % count + 1;
@@ -17,6 +21,7 @@ fn distinct_size_measurement() {
 	}
 	t.rollup_subtree_sizes();
 	let m = Meter::default();
+	t.refine_semantic_categories(1, unstorage_core::ColdDataPolicy::default());
 	let d = Data::new(Arc::new(t), None, &m).unwrap();
 	for mode in [Mode::All, Mode::Duplicates] {
 		let start = Instant::now();
@@ -36,7 +41,10 @@ fn distinct_size_measurement() {
 			start.elapsed(),
 			table.rows.capacity() * size_of::<Id>()
 		);
-		assert_eq!(table.rows.len(), if mode == Mode::All { 1_000_000 } else { 0 });
+		assert_eq!(
+			table.rows.len(),
+			if mode == Mode::All { usize::try_from(count).unwrap() } else { 0 }
+		);
 		assert_eq!(table.skipped, 0);
 	}
 }
@@ -357,10 +365,11 @@ fn refresh_small_branch_in_large_tree() {
 	t.rollup_subtree_sizes();
 	branch.rollup_subtree_sizes();
 	let start = Instant::now();
-	let merged = merge(&t, target, &branch, &m).unwrap();
+	let (merged, original) = merge(&t, target, &branch, &m).unwrap();
 	let elapsed = start.elapsed();
 	assert_eq!(merged.logical_bytes[0], t.logical_bytes[0] + 100);
-	let data = Data::new(Arc::new(merged), Some(&t), &m).unwrap();
+	let mut data = Data::new(Arc::new(merged), None, &m).unwrap();
+	data.compare_branch(&t, &m, original, target).unwrap();
 	let total = start.elapsed();
 	let table = build(
 		&data,
@@ -380,6 +389,77 @@ fn refresh_small_branch_in_large_tree() {
 	);
 }
 
+#[test]
+fn refreshed_branch_matches_full_comparison() {
+	let mut t = ArenaTree::with_capacity(12);
+	t.root_path = "/srv/workspace".into();
+	let root = t.add_node(Id::NONE, "workspace", 0, 0, 1, Flags::IS_DIR);
+	let a = t.add_node(root, "refresh", 0, 0, 1, Flags::IS_DIR);
+	let b = t.add_node(root, "keep", 0, 0, 1, Flags::IS_DIR);
+	t.add_node(a, "changed", 5, 5, 1, Flags::default());
+	t.add_node(a, "removed", 8, 8, 1, Flags::default());
+	t.add_node(b, "keep", 4, 4, 1, Flags::default());
+	t.rollup_subtree_sizes();
+	let mut branch = ArenaTree::with_capacity(4);
+	let r = branch.add_node(Id::NONE, "refresh", 0, 0, 1, Flags::IS_DIR);
+	branch.add_node(r, "changed", 7, 7, 1, Flags::default());
+	branch.add_node(r, "new", 9, 9, 1, Flags::default());
+	branch.rollup_subtree_sizes();
+	let m = Meter::default();
+	let (tree, ids) = merge(&t, a, &branch, &m).unwrap();
+	let tree = Arc::new(tree);
+	let full = Data::new(tree.clone(), Some(&t), &m).unwrap();
+	let mut partial = Data::new(tree, None, &m).unwrap();
+	partial.compare_branch(&t, &m, ids, a).unwrap();
+	assert_eq!(partial.before, full.before);
+	assert_eq!(partial.vanished, full.vanished);
+	assert_eq!((partial.added_bytes, partial.expanded_bytes), (9, 2));
+}
+#[test]
+fn related_sets_and_equal_directories_do_not_select_files() {
+	let dir = super::super::tests::test_dir().join(format!("related-{}", std::process::id()));
+	fs::create_dir_all(dir.parent().unwrap()).unwrap();
+	fs::create_dir(&dir).unwrap();
+	for folder in ["a", "b", "c"] {
+		fs::create_dir(dir.join(folder)).unwrap();
+		fs::write(dir.join(folder).join("copy.jpg"), b"match").unwrap();
+	}
+	for name in ["c/more", "raw.nef", "raw.jpg", "video.mkv", "video.ja.srt", "lone.xmp"] {
+		fs::write(dir.join(name), name).unwrap();
+	}
+	let m = Meter::default();
+	let t = data::open_any_target(&dir, &m, FileTableUse::Never).unwrap();
+	let d = Data::new(Arc::new(t), None, &m).unwrap();
+	let duplicates = build(
+		&d,
+		View {
+			mode: Mode::Duplicates,
+			..View::default()
+		},
+		&[],
+		&m,
+	)
+	.unwrap();
+	assert_eq!(duplicates.same_folders.len(), 2);
+	assert!(duplicates.same_folders.iter().all(|&n| matches!(d.name(n), "a" | "b")));
+	let sets = build(
+		&d,
+		View {
+			mode: Mode::Arrange,
+			rule: rules::Rule {
+				recipe: Recipe::Related,
+				..rules::Rule::default()
+			},
+			..View::default()
+		},
+		&[],
+		&m,
+	)
+	.unwrap();
+	assert_eq!(sets.moves.len(), 4);
+	assert!(sets.moves.values().all(|v| v.from.is_file() && !v.to.exists()));
+	fs::remove_dir_all(dir).unwrap();
+}
 #[test]
 fn damaged_exclusions_do_not_silently_enable_bulk_selection() {
 	let base = super::super::tests::test_dir().join(format!("exclusions-{}", std::process::id()));

@@ -200,7 +200,7 @@ pub(super) fn discover_launcher_inventory() -> LauncherInventory {
 			let name = if i18n::is_ja() { ja } else { name };
 			if p != *h && p.is_dir() && !quick_folders.iter().any(|q: &QuickFolder| q.path == p) {
 				quick_folders.push(QuickFolder {
-					label: format!("{name}  ({})", p.display()),
+					label: name.to_owned(),
 					path: p,
 				});
 			}
@@ -260,8 +260,11 @@ pub(super) fn suggest_default_archive_root(report: &SystemStorageReport, current
 }
 
 pub(in crate::observatory) struct Data {
+	pub protection: unstorage_core::protection::Protection,
 	pub t: Arc<ArenaTree>,
 	pub before: Vec<u64>,
+	pub added_bytes: u64,
+	pub expanded_bytes: u64,
 	/// Sizes to hold against `before` when they are not the ones shown.
 	pub compared: Option<Vec<u64>>,
 	/// See [`Record::allocated_bytes`].
@@ -312,6 +315,9 @@ impl Data {
 		);
 
 		let mut d = Self {
+			protection: unstorage_core::protection::Protection::load(),
+			added_bytes: 0,
+			expanded_bytes: 0,
 			estimated_total: estimated_total(&t),
 			t,
 			before: vec![],
@@ -341,8 +347,11 @@ impl Data {
 			},
 		);
 		Arc::new(Self {
+			protection: unstorage_core::protection::Protection::load(),
 			t: self.t.clone(),
 			before: self.before.clone(),
+			added_bytes: self.added_bytes,
+			expanded_bytes: self.expanded_bytes,
 			compared: self.compared.clone(),
 			estimated_total: self.estimated_total,
 			vanished: self.vanished.clone(),
@@ -358,6 +367,9 @@ impl Data {
 	/// The same tree compared with `old`; everything already known about the tree is reused.
 	pub fn with_earlier(&self, old: &ArenaTree, m: &Meter) -> Result<Self, String> {
 		let mut next = Self {
+			protection: self.protection.clone(),
+			added_bytes: 0,
+			expanded_bytes: 0,
 			t: self.t.clone(),
 			before: vec![],
 			compared: None,
@@ -375,6 +387,9 @@ impl Data {
 	}
 
 	fn compare(&mut self, old: &ArenaTree, m: &Meter) -> Result<(), String> {
+		self.compare_branch(old, m, vec![], Id(0))
+	}
+	pub(super) fn compare_branch(&mut self, old: &ArenaTree, m: &Meter, mut prev: Vec<Id>, branch: Id) -> Result<(), String> {
 		let t = &self.t;
 		if t.root_path != old.root_path || old.scanned_at_unix_secs > t.scanned_at_unix_secs {
 			return Err(if i18n::is_ja() {
@@ -395,7 +410,8 @@ impl Data {
 		self.earlier = Some(old.scanned_at_unix_secs);
 		self.before = vec![0; t.len()];
 		self.before[0] = was_bytes[0];
-		let mut prev = vec![Id::NONE; t.len()];
+		let retained = prev.len();
+		prev.resize(t.len(), Id::NONE);
 		prev[0] = Id(0);
 		let mut table = HashMap::new();
 		let mut unknown = Vec::new();
@@ -409,6 +425,12 @@ impl Data {
 				m.done.store(i, Relaxed);
 			}
 			let parent = Id(u32::try_from(i).map_err(|e| e.to_string())?);
+			if i < retained {
+				self.before[i] = was_bytes[prev[i].0 as usize];
+				if parent != branch {
+					continue;
+				}
+			}
 			if !prev[i].is_some() || self.hidden[i] || !old.first_child[prev[i].0 as usize].is_some() {
 				continue;
 			}
@@ -439,20 +461,36 @@ impl Data {
 				table = HashMap::new();
 			}
 		}
-		for (n, was) in unknown {
-			let now = now_bytes[n.0 as usize];
-			self.before[n.0 as usize] = now;
-			let mut at = t.parent[n.0 as usize];
-			while at.is_some() {
-				let before = &mut self.before[at.0 as usize];
-				*before = before.saturating_sub(was).saturating_add(now);
-				at = t.parent[at.0 as usize];
+		if !unknown.is_empty() {
+			for (n, was) in unknown {
+				let now = now_bytes[n.0 as usize];
+				self.before[n.0 as usize] = now;
+				let mut at = t.parent[n.0 as usize];
+				while at.is_some() {
+					let before = &mut self.before[at.0 as usize];
+					*before = before.saturating_sub(was).saturating_add(now);
+					at = t.parent[at.0 as usize];
+				}
+			}
+			for i in 1..t.len() {
+				if uncertain[t.parent[i].0 as usize] {
+					uncertain[i] = true;
+					self.before[i] = now_bytes[i];
+				}
 			}
 		}
-		for i in 1..t.len() {
-			if uncertain[t.parent[i].0 as usize] {
-				uncertain[i] = true;
-				self.before[i] = now_bytes[i];
+		for i in retained..t.len() {
+			if i % 16384 == 0 {
+				m.check()?;
+			}
+			if !self.hidden[i] && !t.flags[i].contains(Flags::IS_DIR) {
+				let delta = now_bytes[i].saturating_sub(self.before[i]);
+				let sum = if prev[i].is_some() {
+					&mut self.expanded_bytes
+				} else {
+					&mut self.added_bytes
+				};
+				*sum = sum.saturating_add(delta);
 			}
 		}
 		self.removed = Arc::new(removed);

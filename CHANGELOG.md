@@ -2,6 +2,17 @@
 
 All notable changes to **U.N. Storage** are documented in this file.
 
+## [Unreleased]
+
+## [1.7.0] - 2027-01-01
+
+- Preview three visual effects in Settings. Treemap shows shares of the displayed total with bars in Standard and circular gauges on large glass tiles in Rich. All three finishes preserve tile areas and controls.
+- Protect a path from all cleanup or allow only moves. Recheck rules at execution even for an older basket. Show archive space, possible downloads and blocked items in the Basket.
+- Distinguish rebuildable data from downloads, moves, review, app-managed items and protected files. Recognize additional game, creative, backup and sync data and recheck selected management markers before acting.
+- Navigate Disk with history, inspect selection details, remember sorting and flag possible moves in growth comparisons.
+- Preview related files together, compare camera information and flag matching direct file sets in duplicate review.
+- Reuse unchanged node mappings during partial refresh and shorten the search delay.
+
 ## [1.6.3] - 2026-12-31
 
 - Preserve game cache protection when scanning a subfolder directly or opening a saved scan of it. Recognize case variations of the three supported player cache names.

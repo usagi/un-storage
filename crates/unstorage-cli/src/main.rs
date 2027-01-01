@@ -499,7 +499,7 @@ fn cmd_suggest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 			);
 			println!("      Path:   {}", item.path);
 			println!("      Basis:  {}", item.detection_recipe);
-			println!("      Action: {}", item.suggested_action);
+			println!("      Action [{}]: {}", item.guidance(&tree).key(), item.suggested_action);
 			if item.kind == InsightKind::RustTargetSurgical
 				&& let Some(node_id) = item.node
 			{

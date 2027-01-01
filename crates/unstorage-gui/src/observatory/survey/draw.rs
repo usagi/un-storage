@@ -125,7 +125,15 @@ pub(super) fn paint_atmosphere_layer(c: &mut Canvas<'_>, w: f32, h: f32, tier: u
 		c.radial_gradient(w * 0.86, h * 0.80, w * 0.52, h * 0.48, p.glow_b, a * 0.90, p.bg, 0.);
 		return;
 	}
-	// Tier 3: seamless 3-point radial scatter with wide overlapping ellipses
+	for (x, y, r) in [
+		(0.10, 0.24, 4.),
+		(0.14, 0.29, 2.),
+		(0.77, 0.12, 5.),
+		(0.80, 0.105, 2.),
+		(0.63, 0.85, 3.),
+	] {
+		draw_four_point_star(c, w * x, h * y, r, r * 0.26, p.star, 0.55);
+	}
 	c.radial_gradient(w * 0.14, h * 0.16, w * 0.62, h * 0.56, p.glow_a, base_a * 1.15, p.bg, 0.);
 	c.radial_gradient(w * 0.88, h * 0.22, w * 0.58, h * 0.52, p.glow_b, base_a * 1.05, p.bg, 0.);
 	c.radial_gradient(w * 0.62, h * 0.88, w * 0.60, h * 0.54, p.glow_c, base_a * 0.95, p.bg, 0.);
@@ -361,6 +369,17 @@ pub(super) fn draw_button(s: &mut State, c: &mut Canvas<'_>, r: Bounds, a: Actio
 	} else if s.visual_tier >= 3 {
 		let bg = if hot { p.sel } else { p.raised };
 		c.rect_radii_alpha(draw_r, [radius; 4], bg, if hot { 0.96 } else { 0.80 }, 0.);
+		if draw_r.w > radius * 2. {
+			c.line(
+				draw_r.x + radius,
+				draw_r.y + 1.,
+				draw_r.right() - radius,
+				draw_r.y + 1.,
+				1.,
+				p.edge_hi,
+				0.6,
+			);
+		}
 	} else {
 		c.rect(draw_r, radius, if hot { p.sel } else { p.panel }, 0.);
 	}
@@ -641,7 +660,7 @@ impl State {
 		self.track = None;
 		if tier >= 2 && self.cache_atmosphere {
 			let (pw, ph, scale) = c.geometry();
-			let key = (pw, ph, eff_theme, tier);
+			let key = (pw, ph, eff_theme, tier, scale.to_bits());
 			if self.atmo_key != key || self.atmo_cache.len() != pw * ph {
 				self.atmo_cache.resize(pw * ph, p.bg);
 				let mut empty_fonts = Fonts::empty();

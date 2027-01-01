@@ -30,6 +30,7 @@ pub enum KeepReason {
 	ChangedSinceScan(PathBuf),
 	RecentlyUsed(PathBuf),
 	RepositoryInside(PathBuf),
+	Managed(PathBuf),
 	SpecialEntry(PathBuf),
 	CustodyInside(PathBuf),
 	BuildRunning(PathBuf),
@@ -63,6 +64,11 @@ impl fmt::Display for KeepReason {
 			Self::RepositoryInside(p) => f.write_str(&say!(
 				"中にバージョン管理の履歴があるため残しました（{}）",
 				"kept because it contains version history ({})",
+				p.display()
+			)),
+			Self::Managed(p) => f.write_str(&say!(
+				"管理対象のデータがあるため残しました（{}）",
+				"Kept application or protected data ({})",
 				p.display()
 			)),
 			Self::SpecialEntry(p) => f.write_str(&say!(
@@ -239,8 +245,38 @@ pub(crate) fn no_scan_time() -> String {
 	.to_owned()
 }
 
+/// Check for management markers added beside an item after its scan.
+pub(crate) fn check_owner(path: &Path) -> Result<(), String> {
+	use unstorage_core::ownership::{context, directory, marker, marks_folder};
+	for p in path.ancestors().skip(1).take_while(|p| p.parent().is_some()) {
+		let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+		let parent = p.parent().and_then(Path::file_name).and_then(|s| s.to_str()).unwrap_or_default();
+		if directory(name).is_some() || context(parent, name).is_some() {
+			return Err(KeepReason::Managed(p.to_owned()).to_string());
+		}
+		let entries = match fs::read_dir(p) {
+			Ok(v) => v,
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+			Err(_) => return Err(KeepReason::Unreadable(p.to_owned()).to_string()),
+		};
+		for entry in entries {
+			let entry = entry.map_err(|_| KeepReason::Unreadable(p.to_owned()).to_string())?;
+			if let Some(owner) = entry.file_name().to_str().and_then(marker)
+				&& marks_folder(name, owner)
+			{
+				return Err(KeepReason::Managed(entry.path()).to_string());
+			}
+		}
+	}
+	Ok(())
+}
+
 /// Inspects `target` and returns what may be removed. Shared cache containers are judged child by child and stay themselves.
 pub(crate) fn plan_disposal(target: &Path, scanned: &Scanned, part: Part) -> Result<Disposal, String> {
+	if unstorage_core::protection::Protection::load().blocks(target, false) {
+		return Err(KeepReason::Managed(target.to_owned()).to_string());
+	}
+	check_owner(target)?;
 	let scanned_at_unix_secs = scanned.at_unix_secs;
 	if scanned_at_unix_secs <= 0 {
 		return Err(no_scan_time());
@@ -369,6 +405,10 @@ fn keep_whole_folders_together(target: &Path, depth: usize, cutoff_unix_secs: i6
 /// Makes sure that `source` may leave for another drive as a whole, and tells what is part of it. The returned locks keep
 /// builds waiting meanwhile.
 pub(crate) fn check_move(source: &Path, scanned: &Scanned) -> Result<(Vec<LockedFile>, Seen), String> {
+	if unstorage_core::protection::Protection::load().blocks(source, true) {
+		return Err(KeepReason::Managed(source.to_owned()).to_string());
+	}
+	check_owner(source)?;
 	if scanned.at_unix_secs <= 0 {
 		return Err(no_scan_time());
 	}
@@ -561,6 +601,14 @@ fn inspect_entry(
 ) -> Result<u64, KeepReason> {
 	if device(meta) != home {
 		return Err(KeepReason::OtherFileSystem(path.to_path_buf()));
+	}
+	if rule.scanned.is_some()
+		&& let Some(name) = path.file_name().and_then(|n| n.to_str())
+	{
+		use unstorage_core::ownership::{directory, file, marker};
+		if marker(name).is_some() || (if meta.is_dir() { directory(name) } else { file(name) }).is_some() {
+			return Err(KeepReason::Managed(path.to_path_buf()));
+		}
 	}
 	if path.file_name().is_some_and(|n| n == CUSTODY_DIR_NAME) {
 		return Err(KeepReason::CustodyInside(path.to_path_buf()));
@@ -884,6 +932,32 @@ mod tests {
 		assert!(plan_disposal(&fx.0.join("target"), &Scanned::on_disk(&fx.0.join("target"), later), Part::Whole).is_ok());
 	}
 
+	#[test]
+	fn new_project_marker_blocks_a_sibling_but_not_loose_downloads() {
+		let fx = Fixture::new("projects");
+		for (folder, block) in [("film", true), ("Downloads", false), ("Temp", false), ("tmp", false)] {
+			let base = fx.0.join(folder);
+			fs::create_dir_all(&base).unwrap();
+			let item = base.join("raw.png");
+			fs::write(&item, b"frame").unwrap();
+			assert!(check_owner(&item).is_ok());
+			fs::write(base.join("edit.prproj"), b"project").unwrap();
+			assert_eq!(check_owner(&item).is_err(), block);
+		}
+	}
+	#[test]
+	fn newly_installed_game_blocks_actions_even_on_unchanged_sibling() {
+		let fx = Fixture::new("managed");
+		let item = fx.0.join("assets");
+		fs::create_dir_all(&item).unwrap();
+		let path = item.join("x.dat");
+		fs::write(&path, b"keep").unwrap();
+		let scanned = Scanned::on_disk(&item, current_unix_secs() + 10);
+		fs::create_dir(fx.0.join(".egstore")).unwrap();
+		assert!(plan_disposal(&item, &scanned, Part::Whole).is_err());
+		assert!(check_move(&item, &scanned).is_err());
+		assert_eq!(fs::read(path).unwrap(), b"keep");
+	}
 	#[test]
 	fn repository_or_later_change_keeps_the_whole_item() {
 		let fx = Fixture::new("keep");

@@ -143,6 +143,7 @@ enum ChangeCheck {
 fn preflight(tree: &ArenaTree, basket: &CleanupBasket, check: &ChangeCheck) -> ValidatedCleanupPlan {
 	let adopted = basket.items();
 	let mut archive_demands: HashMap<String, u64> = HashMap::new();
+	let rules = unstorage_core::protection::Protection::load();
 	let mut preliminary: Vec<ValidatedPlanItem> = Vec::with_capacity(adopted.len());
 
 	for cand in basket.outermost(tree) {
@@ -152,13 +153,20 @@ fn preflight(tree: &ArenaTree, basket: &CleanupBasket, check: &ChangeCheck) -> V
 		let is_dir = tree.flags.get(idx).is_some_and(|f| f.contains(NodeFlags::IS_DIR));
 		let mut issues = Vec::new();
 
-		if tree.flags.get(idx).is_some_and(|f| f.covers_player_data()) {
+		if let Err(message) = check_user_rules(&rules, Path::new(&src_str), &cand.action, &rel_str) {
+			issues.push(PlanIssue {
+				severity: PlanIssueSeverity::Blocker,
+				kind: PlanIssueKind::ProtectedSubtree,
+				message,
+			});
+		}
+		if tree.flags.get(idx).is_some_and(|f| f.covers_managed_data()) {
 			issues.push(PlanIssue {
 				severity: PlanIssueSeverity::Blocker,
 				kind: PlanIssueKind::ProtectedSubtree,
 				message: say!(
-					"ゲームの動作に必要なデータを含むため残します。",
-					"Kept because the selection includes game data."
+					"アプリの管理領域や保護対象のファイルを含むため残します。",
+					"Kept because the selection includes managed or protected data."
 				),
 			});
 		}
@@ -464,6 +472,25 @@ pub fn execute_cleanup_plan_deferred_trim(plan: &ValidatedCleanupPlan, tree: &Ar
 	execute_cleanup_plan_inner(plan, tree, mode, false)
 }
 
+fn check_user_rules(
+	rules: &unstorage_core::protection::Protection,
+	src: &Path,
+	action: &PlannedAction,
+	relative: &str,
+) -> Result<(), String> {
+	let moving = if let PlannedAction::MoveToArchive { destination_root } = action {
+		if rules.blocks(&Path::new(destination_root).join(relative), true) {
+			return Err(say!("退避先が保護されています。", "Archive destination protected."));
+		}
+		true
+	} else {
+		false
+	};
+	if rules.blocks(src, moving) {
+		return Err(say!("保護設定のため変更できません。", "Blocked by protection settings."));
+	}
+	Ok(())
+}
 #[allow(clippy::too_many_lines)]
 fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mode: ExecutionMode, auto_trim_wsl: bool) -> ExecutionSummary {
 	let mut succeeded_count = 0_usize;
@@ -479,6 +506,19 @@ fn execute_cleanup_plan_inner(plan: &ValidatedCleanupPlan, tree: &ArenaTree, mod
 
 	for item in &plan.items {
 		let src_path = PathBuf::from(&item.source_path);
+		if let Err(reason) = check_user_rules(
+			&unstorage_core::protection::Protection::load(),
+			&src_path,
+			&item.action,
+			&item.relative_path,
+		) {
+			skipped_blocked_count += 1;
+			outcomes.push(ItemOutcome::SkippedBlocked {
+				source_path: src_path,
+				reason,
+			});
+			continue;
+		}
 		if !item.is_executable() {
 			skipped_blocked_count += 1;
 			let why = item.issues.iter().map(|i| i.message.as_str()).collect::<Vec<_>>().join("; ");
@@ -860,6 +900,12 @@ pub fn empty_system_recycle_bin(drive_or_root: &Path) -> Result<u64, String> {
 		}
 		let upper = letter.to_ascii_uppercase();
 		let bin_root = PathBuf::from(format!(r"{upper}:\$Recycle.Bin"));
+		if unstorage_core::protection::Protection::load().blocks(&bin_root, false) {
+			return Err(say!(
+				"保護設定のためごみ箱を空にできません。",
+				"Recycle Bin protected by your settings."
+			));
+		}
 		let before_bytes = sum_dir_bytes_skipping_desktop_ini(&bin_root);
 
 		// Use `-ErrorAction SilentlyContinue` so 1 open lockfile (such as an active MSYS2 `.msys*` handle)
@@ -1536,6 +1582,9 @@ pub fn resolve_vhdx_host_path(source_path: &str, tree_root_path: &str) -> Option
 /// Returns a descriptive message if `vhdx_or_slack_path` is not a valid `.vhdx`, UAC is cancelled, or compaction fails.
 #[allow(clippy::too_many_lines)]
 pub fn compact_vhdx_file(vhdx_or_slack_path: &Path) -> Result<VhdxCompactOutcome, String> {
+	if unstorage_core::protection::Protection::load().blocks(vhdx_or_slack_path, false) {
+		return Err(say!("保護設定のため圧縮できません。", "Protected disk. Compaction cancelled."));
+	}
 	let raw_str = vhdx_or_slack_path.to_string_lossy();
 	let vhdx_path = resolve_vhdx_host_path(&raw_str, "").unwrap_or_else(|| vhdx_or_slack_path.to_path_buf());
 	if !vhdx_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vhdx")) {
@@ -2096,7 +2145,8 @@ fn format_iso8601_utc(unix_secs: i64) -> String {
 	format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
 }
 
-pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+#[must_use]
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 	#[cfg(windows)]
 	let is_reparse_point = {
 		use std::os::windows::fs::MetadataExt;
@@ -2163,6 +2213,56 @@ mod tests {
 		let _ = fs::remove_dir_all(&base);
 	}
 
+	#[test]
+	fn protection_after_preflight_stops_old_plans() {
+		use unstorage_core::protection::{Protection, Rule};
+		let root = crate::test_dir().join(format!("protected-{}", std::process::id()));
+		fs::create_dir_all(crate::test_dir()).unwrap();
+		fs::create_dir(&root).unwrap();
+		if std::env::var_os("STORAGE_RULE_TEST").is_none() {
+			let config = root.join("config");
+			let status = std::process::Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", "executor::tests::protection_after_preflight_stops_old_plans"])
+				.env("STORAGE_RULE_TEST", &config)
+				.env("LOCALAPPDATA", &config)
+				.env("XDG_CONFIG_HOME", &config)
+				.status()
+				.unwrap();
+			assert!(status.success() && config.join("UNStorage/protection.json").exists());
+			fs::remove_dir_all(root).unwrap();
+			return;
+		}
+		let isolated = std::env::var_os("STORAGE_RULE_TEST").unwrap();
+		assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), isolated);
+		assert_eq!(std::env::var_os("XDG_CONFIG_HOME").unwrap(), isolated);
+		assert!(Path::new(&isolated).starts_with(crate::test_dir()));
+		let file = root.join("image.jpg");
+		fs::write(&file, vec![7; 16384]).unwrap();
+		let mut report = scan_directory_with_options(&root, &ScanOptions::default()).unwrap();
+		report.tree.scanned_at_unix_secs = i64::MAX;
+		let tree = &report.tree;
+		let node = tree.children_of(unstorage_core::NodeId(0)).next().unwrap();
+		let candidate = StagedCandidate {
+			node,
+			action: PlannedAction::MoveToTrash,
+			reclaimable_bytes: 16384,
+			reason: "test".into(),
+			proposed_by_mcp: false,
+		};
+		let mut basket = CleanupBasket::new();
+		basket.stage(tree, candidate.clone()).unwrap();
+		let plan = preflight_live_basket(tree, &basket);
+		assert!(plan.items[0].is_executable());
+		Protection::set(&root, None, Some(Rule::ReadOnly)).unwrap();
+		assert!(CleanupBasket::new().stage(tree, candidate).is_err());
+		assert!(!preflight_live_basket(tree, &basket).items[0].is_executable());
+		for mode in [ExecutionMode::ExecuteDirectDelete, ExecutionMode::HoldInCustody] {
+			let summary = execute_cleanup_plan(&plan, tree, mode);
+			assert!(matches!(summary.outcomes.as_slice(), [ItemOutcome::SkippedBlocked { .. }]));
+			assert_eq!(fs::read(&file).unwrap(), vec![7; 16384]);
+		}
+		fs::remove_dir_all(root).unwrap();
+	}
 	#[test]
 	fn changed_file_is_excluded_from_live_estimate_even_with_an_older_timestamp() {
 		let root = crate::test_dir().join(format!("live_estimate_{}", std::process::id()));

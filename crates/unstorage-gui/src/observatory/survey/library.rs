@@ -124,6 +124,8 @@ pub(super) struct Table {
 	gallery: photos::Gallery,
 	board: media::Board,
 	copies: HashMap<Id, usize>,
+	same_folders: HashSet<Id>,
+	linked: usize,
 	checked: Vec<Arc<duplicates::Group>>,
 	moves: HashMap<Id, Transfer>,
 	impact: String,
@@ -139,6 +141,7 @@ pub(super) struct Files {
 	tabs: Vec<View>,
 	back: Vec<View>,
 	forward: Vec<View>,
+	preferred_sort: Vec<(usize, bool)>,
 	widths: [f32; 7],
 	visible: [bool; 7],
 	pub panel: Option<Cmd>,
@@ -164,6 +167,7 @@ impl Default for Files {
 			tabs: vec![],
 			back: vec![],
 			forward: vec![],
+			preferred_sort: vec![],
 			widths: [225., 108., 96., 150., 82., 200., 96.],
 			visible: [true; 7],
 			panel: None,
@@ -244,6 +248,13 @@ impl Files {
 					)
 				));
 			}
+		}
+		if let Ok(bytes) = fs::read(path.with_file_name("file-order.json"))
+			&& let Ok(order) = serde_json::from_slice::<Vec<(usize, bool)>>(&bytes)
+			&& order.len() <= 7
+			&& order.iter().all(|(col, _)| *col < 7)
+		{
+			self.preferred_sort = order;
 		}
 		if let Ok(bytes) = fs::read(path.with_file_name("organizer-rules.json"))
 			&& let Ok(rules) = serde_json::from_slice::<Vec<String>>(&bytes)
@@ -519,7 +530,7 @@ impl Default for View {
 	}
 }
 
-fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<ArenaTree, String> {
+fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<(ArenaTree, Vec<Id>), String> {
 	let mut tree = ArenaTree::with_capacity(old.len() - old.descendant_count[root.0 as usize] as usize + branch.len());
 	tree.root_path.clone_from(&old.root_path);
 	// Keep the older cutoff for unrefreshed siblings. Never publish a mixed scan as a historical record.
@@ -579,7 +590,18 @@ fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<Are
 	}
 	drop(symbols);
 	let base = map[root.0 as usize];
-	map.clear();
+	// Unchanged nodes are emitted in old index order. Preserve their correspondence
+	// so comparison never rebuilds name maps outside the refreshed branch.
+	let mut retained = 0;
+	for i in 0..map.len() {
+		if map[i].is_some() {
+			map[retained] = Id(u32::try_from(i).unwrap());
+			retained += 1;
+		}
+	}
+	map.truncate(retained);
+	let original = map;
+	let mut map = Vec::with_capacity(branch.len());
 	map.push(base);
 	for i in 1..branch.len() {
 		if i % 16384 == 0 {
@@ -599,7 +621,7 @@ fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<Are
 	}
 	tree.rollup_subtree_sizes();
 	tree.refine_semantic_categories(old.scanned_at_unix_secs, unstorage_core::ColdDataPolicy::default());
-	Ok(tree)
+	Ok((tree, original))
 }
 
 pub(super) fn refresh(d: &Data, root: Id, m: &Meter, exclude: bool) -> Result<(Arc<Data>, Id), String> {
@@ -611,14 +633,19 @@ pub(super) fn refresh(d: &Data, root: Id, m: &Meter, exclude: bool) -> Result<(A
 	}
 	let branch = data::open_any_target(path, m, FileTableUse::WhenAllowed)?;
 	m.check()?;
-	let tree = if root == Id(0) { branch } else { merge(&d.t, root, &branch, m)? };
+	let (tree, original) = if root == Id(0) {
+		(branch, vec![])
+	} else {
+		merge(&d.t, root, &branch, m)?
+	};
 	let new_root = if root == Id(0) {
 		Id(0)
 	} else {
 		tree.resolve_subpath(&name)
 			.ok_or_else(|| tr("フォルダーが変わりました", "Folder changed").to_string())?
 	};
-	let fresh = Data::new_with_options(Arc::new(tree), Some(&d.t), m, exclude)?;
+	let mut fresh = Data::new_with_options(Arc::new(tree), None, m, exclude)?;
+	fresh.compare_branch(&d.t, m, original, new_root)?;
 	m.check()?;
 	Ok((Arc::new(fresh), new_root))
 }
@@ -645,10 +672,15 @@ impl ResultView {
 impl State {
 	pub(super) fn scan_quick_files(&mut self, path: PathBuf, bus: &EventLoopProxy<Answer>) {
 		self.files.load();
+		let sort = self.files.preferred_sort.clone();
 		let (exclude, keep) = (self.exclude_dot_dirs, self.keep_records);
 		self.start(bus, path.display().to_string(), move |m| {
 			let data = scan_target(&path, m, FileTableUse::Never, exclude, keep)?;
-			let table = build(&data, View::default(), &[], m)?;
+			let mut view = View::default();
+			if !sort.is_empty() {
+				view.sort = sort;
+			}
+			let table = build(&data, view, &[], m)?;
 			Ok(Output::QuickFiles(data, Box::new(table)))
 		});
 	}
@@ -852,7 +884,9 @@ impl State {
 					mode,
 					..View::default()
 				};
-				if mode == Mode::All {
+				if !self.files.preferred_sort.is_empty() && matches!(mode, Mode::Folder | Mode::All) {
+					view.sort.clone_from(&self.files.preferred_sort);
+				} else if mode == Mode::All {
 					view.sort = vec![(1, true)];
 				}
 			}
@@ -867,6 +901,15 @@ impl State {
 					view.sort.clear();
 				}
 				view.sort.push((col, desc));
+				if matches!(view.mode, Mode::Folder | Mode::All) {
+					self.files.preferred_sort.clone_from(&view.sort);
+					if let Some(base) = super::super::persistence::app_config_dir()
+						&& let Err(e) = fs::create_dir_all(&base)
+							.and_then(|()| fs::write(base.join("file-order.json"), serde_json::to_vec(&view.sort)?))
+					{
+						self.notice = e.to_string();
+					}
+				}
 				view.offset = 0;
 				direction = 2;
 			}

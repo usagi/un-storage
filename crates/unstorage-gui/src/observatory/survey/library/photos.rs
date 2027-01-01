@@ -20,7 +20,8 @@ pub(in crate::observatory::survey) struct Photos {
 fn thumbnail(d: &Data, id: Id) -> Option<RgbaImage> {
 	photo(d, id, false).map(|v| v.0)
 }
-pub(super) fn photo(d: &Data, id: Id, detail: bool) -> Option<(RgbaImage, u32, u32, Option<chrono::NaiveDateTime>)> {
+type ImageDetails = (RgbaImage, u32, u32, Option<chrono::NaiveDateTime>, String);
+pub(super) fn photo(d: &Data, id: Id, detail: bool) -> Option<ImageDetails> {
 	let path = PathBuf::from(d.path(id));
 	let mark = FileMark::scanned(&d.t, id).ok()?;
 	let embedded = matches!(ext(d, id).to_ascii_lowercase().as_str(), "nef" | "arw" | "cr2" | "dng");
@@ -46,12 +47,18 @@ pub(super) fn photo(d: &Data, id: Id, detail: bool) -> Option<(RgbaImage, u32, u
 	}
 	let orientation = decoder.orientation().ok()?;
 	let (w, h) = decoder.dimensions();
-	let taken = decoder.exif_metadata().ok().flatten().and_then(|b| rules::exif_time(&b));
+	let exif = decoder.exif_metadata().ok().flatten();
+	let taken = exif.as_deref().and_then(rules::exif_time);
+	let camera = exif
+		.as_deref()
+		.and_then(|b| rules::exif_ascii(b, true))
+		.unwrap_or_default()
+		.to_owned();
 	let scale = if detail { 3 } else { 1 };
 	let mut photo = DynamicImage::from_decoder(decoder).ok()?.thumbnail(384 * scale, 320 * scale);
 	photo.apply_orientation(orientation);
 	mark.check(&path).ok()?;
-	Some((photo.into_rgba8(), w, h, taken))
+	Some((photo.into_rgba8(), w, h, taken, camera))
 }
 
 impl Gallery {

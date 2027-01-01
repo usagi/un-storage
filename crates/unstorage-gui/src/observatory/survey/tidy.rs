@@ -77,7 +77,7 @@ pub(super) fn section_of(d: &Data, ins: &DiscoveryInsight) -> Section {
 	let slack = ins.node.is_some_and(|n| State::is_vhdx_slack_node(d, n));
 	if slack || ins.kind == InsightKind::SystemRecycleBin || ins.tier == TrustTier::ExternalToolHandoff {
 		Section::Special
-	} else if ins.tier == TrustTier::DirectBasketSafe {
+	} else if ins.guidance(&d.t) == unstorage_core::Guidance::Rebuild {
 		Section::Remake
 	} else {
 		Section::Own
@@ -280,14 +280,7 @@ impl State {
 	pub(super) fn insight_can_be_archived(&self, d: &Data, ins: &DiscoveryInsight) -> bool {
 		section_of(d, ins) == Section::Own
 			&& ins.reclaimable_bytes > 0
-			&& matches!(
-				ins.kind,
-				InsightKind::GameMediaInDocuments
-					| InsightKind::ModelWeightsCluster
-					| InsightKind::DownloadsInstallers
-					| InsightKind::DownloadsExtractedArchive
-					| InsightKind::DownloadsLargeFiles
-			)
+			&& ins.guidance(&d.t) == unstorage_core::Guidance::Move
 			&& Self::insight_effective_targets(d, ins)
 				.iter()
 				.any(|&n| self.capabilities(d, n).can_stage_archive)
@@ -566,7 +559,8 @@ impl State {
 			.filter(|_| named_by_place)
 			.map_or_else(|| ins.factual_title.clone(), |n| disc::spot_label(d, n));
 		text(c, text_x, r.y + 7., text_w, 13.5, p.ink, title, 0.);
-		text(c, text_x, r.y + 29., text_w, 11.5, p.dim, words, 0.);
+		let label = ins.guidance(&d.t).label(i18n::is_ja());
+		text(c, text_x, r.y + 29., text_w, 11.5, p.dim, format!("{label} · {words}"), 0.);
 	}
 
 	/// The one step that frees something the Basket cannot take.

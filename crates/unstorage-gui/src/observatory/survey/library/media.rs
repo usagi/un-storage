@@ -66,11 +66,11 @@ pub(super) fn decode(d: &Data, n: Id, detail: bool) -> Option<Preview> {
 			taken: None,
 		}
 	} else {
-		let (img, w, h, taken) = photos::photo(d, n, detail)?;
+		let (img, w, h, taken, camera) = photos::photo(d, n, detail)?;
 		let detail = sharpness(&img);
 		Preview {
 			frames: vec![img],
-			details: format!("{w}×{h}  {} {detail}", tr("輪郭", "Edge")),
+			details: format!("{w}×{h}  {camera}  {} {detail}", tr("輪郭", "Edge")),
 			seconds: 0.,
 			taken,
 		}
@@ -552,7 +552,11 @@ impl State {
 				}
 			}
 			let ink = if self.basket_exact.contains_key(&n) { p.mint } else { p.ink };
-			let title = draw::fit_path_middle(c, d.name(n), 13., r.w - 18.);
+			let title = if comparing || self.hover == Some(Action::Row(n)) {
+				draw::fit_path_middle(c, &d.path(n), 13., r.w - 18.)
+			} else {
+				draw::fit_path_middle(c, d.name(n), 13., r.w - 18.)
+			};
 			text(c, r.x + 8., y, r.w - 16., 13., ink, title, 0.);
 			text(c, r.x + 8., y + 19., r.w - 16., 11., p.blue, meta, 0.);
 			let date = b

@@ -49,6 +49,28 @@ Downloads groups likely older installers, copy names such as (1), and archives w
 
 </details>
 
+### Keep related files together
+
+Check the move preview for pairs such as RAW and JPEG images or a movie and its subtitles. A shared name is only a clue. In duplicate review, “=” indicates matching names and contents for files directly inside the folders. Subfolders are outside this comparison. Camera information appears when available.
+
+### Check a selection in Disk
+
+- Press Alt+Enter to see size, allocated space and the reason for the classification. Ctrl+Enter opens supported documents and images. Use Ctrl+wheel on the disc to change levels and the mouse back and forward buttons to revisit locations.
+- Items that require downloading again are separate from rebuildable items. When Storage identifies a game or creative project, use its managing application. Detection relies on names and marker files. An unmarked item may still be important.
+- A possible move in a growth comparison means an item of the same name and size disappeared since the previous scan. Its contents have not been verified.
+
+### Set your own protection rules
+
+Right-click a file or folder on the disc or in the list.
+
+- **Protect · read only** blocks deletion, custody, archiving and organizer moves. You can still inspect usage.
+- **Protect · moves only** blocks deletion and custody. Other safety checks still apply to moves.
+- **Exclude from bulk plans** limits suggestions. Choose read only to block manual cleanup as well.
+
+Setting a rule clears overlapping Basket entries. Right-click the original location to remove its rule. The stricter rule wins where paths overlap. Rules apply within Storage by path. They do not follow external renames, affect other apps or change existing custody deadlines.
+
+The Basket separates immediate gains from space expected after seven days. Archive requirements are estimates. The download count covers recognized candidates only.
+
 ## Key Screens
 
 | 1. Disk | 2. Tidy Up | In Custody |
@@ -185,12 +207,12 @@ Files you put in `target/` yourself stay whatever you choose. The exceptions are
 </details>
 
 <details>
-<summary>Themes, Visual Richness Tiers, Language (JA/EN), and Settings</summary>
+<summary>Themes, Visual Effects, Language (JA/EN), and Settings</summary>
 
 Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json` (GNU/Linux: `$XDG_CONFIG_HOME/UNStorage/settings.json`).
 
 - **Themes (4 choices)**: `Auto (System)` (follows OS dark/light as `Annular Eclipse` / `Midnight Sun`), `Annular Eclipse`, `Midnight Sun`, and `Lunar Eclipse`.
-- **Visual Richness (3 tiers)**: `Simple`, `Standard`, and `Rich`.
+- **Visual effects** — Compare the discs in Settings. Choose `Simple` for flat colors, `Standard` for a gold rim and ticks, or `Rich` for a metallic bezel and glass shading. In Treemap, Standard shows each item’s share of the displayed total with a bar. Rich uses beveled glass tiles and circular gauges. Small tiles fall back to a bar or omit the gauge. Area ratios, protection indicators and click targets stay the same.
 - **Language**: `Auto`, `Japanese`, or `English`.
 - **Auto-Suggestion Scope**: `Exclude dot-folders from auto-suggestions (recommended)` (ON by default).
 - **Default Removal Method**: Hold for 7 days (default) or permanent delete.

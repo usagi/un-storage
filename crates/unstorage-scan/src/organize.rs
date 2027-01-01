@@ -92,7 +92,7 @@ impl FileMark {
 			|| t.stamp[i] == 0
 			|| t.first_child[i].is_some()
 			|| t.is_virtual_guest_node(id)
-			|| t.flags[id.0 as usize].covers_player_data()
+			|| t.flags[id.0 as usize].covers_managed_data()
 			|| t.is_protected_or_inside_protected(id)
 			|| [
 				F::IS_CLOUD_PLACEHOLDER,
@@ -124,6 +124,12 @@ impl FileMark {
 	/// # Errors
 	/// Refuses changed sources, links, other volumes, and destination collisions.
 	pub fn move_to(&self, from: &Path, to: &Path) -> Result<(), String> {
+		let rules = unstorage_core::protection::Protection::load();
+		if rules.blocks(from, true) || rules.blocks(to, true) {
+			return Err(pick("保護設定のため移動できません。", "Protected path. Move cancelled.").into());
+		}
+		crate::disposal::check_owner(from)?;
+		crate::disposal::check_owner(to)?;
 		refuse_protected_path(to)?;
 		plain_folder(to.parent().ok_or_else(changed)?)?;
 		self.check(from)?;

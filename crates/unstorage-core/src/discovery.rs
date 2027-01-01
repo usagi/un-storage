@@ -94,6 +94,84 @@ pub struct DiscoveryInsight {
 	pub suggested_action: String,
 }
 
+/// The default interaction allowed from a suggestion. A size estimate never grants an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guidance {
+	Rebuild,
+	Download,
+	Move,
+	Inspect,
+	Manager,
+	Protected,
+}
+impl Guidance {
+	#[must_use]
+	pub const fn key(self) -> &'static str {
+		match self {
+			Self::Rebuild => "rebuild",
+			Self::Download => "download",
+			Self::Move => "move",
+			Self::Inspect => "inspect",
+			Self::Manager => "manager",
+			Self::Protected => "protected",
+		}
+	}
+	#[must_use]
+	pub const fn label(self, ja: bool) -> &'static str {
+		let (j, e) = match self {
+			Self::Rebuild => ("再生成", "Rebuild"),
+			Self::Download => ("再取得に注意", "May download again"),
+			Self::Move => ("退避を検討", "Consider moving"),
+			Self::Inspect => ("内容を確認", "Inspect"),
+			Self::Manager => ("管理元で確認", "Use manager"),
+			Self::Protected => ("保護", "Protected"),
+		};
+		if ja { j } else { e }
+	}
+}
+impl DiscoveryInsight {
+	#[must_use]
+	pub fn guidance(&self, tree: &ArenaTree) -> Guidance {
+		use ClassificationEvidence as E;
+		use InsightKind as K;
+		if self.tier == TrustTier::ExternalToolHandoff || self.kind == K::SystemRecycleBin {
+			return Guidance::Manager;
+		}
+		if self.kind == K::AppDataOversizedProtected {
+			return Guidance::Protected;
+		}
+		if self.target_nodes.iter().any(|n| tree.flags[n.0 as usize].covers_managed_data()) {
+			return Guidance::Protected;
+		}
+		if matches!(
+			self.kind,
+			K::GameMediaInDocuments
+				| K::ModelWeightsCluster
+				| K::DownloadsInstallers
+				| K::DownloadsExtractedArchive
+				| K::DownloadsLargeFiles
+		) {
+			return Guidance::Move;
+		}
+		if self.kind == K::RegenerableBuildOrAppCache
+			&& let Some(n) = self.node
+		{
+			match tree.evidence[n.0 as usize] {
+				E::VrchatDownloadCache | E::NodeModulesWithPackageJson | E::CargoRegistryExtractedSrc => return Guidance::Download,
+				E::PythonVirtualEnv if self.tier == TrustTier::HumanReviewTray => return Guidance::Inspect,
+				E::BuildToolCache if !matches!(tree.node_name(n), ".next" | ".nuxt" | ".turbo" | "CMakeFiles") => return Guidance::Inspect,
+				E::PythonToolCache if tree.node_name(n) == ".tox" => return Guidance::Download,
+				_ => {}
+			}
+		}
+		if self.tier == TrustTier::DirectBasketSafe && self.reclaimable_bytes > 0 {
+			Guidance::Rebuild
+		} else {
+			Guidance::Inspect
+		}
+	}
+}
+
 /// Explicit retention reason for a kept Rust `target/<profile>` directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptProfileReason {
@@ -318,12 +396,24 @@ pub fn discover_insights(tree: &ArenaTree, options: DiscoveryOptions) -> Vec<Dis
 	let mut out = Vec::new();
 	walk_discovery(tree, root, false, false, opts, &mut out);
 	// Temporary files count only as far as nobody uses them.
+	let rules = crate::protection::Protection::load();
 	out.retain_mut(|insight| {
-		if insight.target_nodes.iter().any(|n| tree.flags[n.0 as usize].covers_player_data())
+		if rules.active()
+			&& (if insight.target_nodes.is_empty() {
+				rules.blocks(std::path::Path::new(&insight.path), false)
+			} else {
+				insight
+					.target_nodes
+					.iter()
+					.any(|n| rules.blocks(std::path::Path::new(&tree.node_path(*n)), false))
+			}) {
+			return false;
+		}
+		if insight.target_nodes.iter().any(|n| tree.flags[n.0 as usize].covers_managed_data())
 			|| (insight.target_nodes.is_empty()
 				&& insight
 					.node
-					.is_some_and(|n| tree.flags[n.0 as usize].covers_player_data() && insight.reclaimable_bytes > 0))
+					.is_some_and(|n| tree.flags[n.0 as usize].covers_managed_data() && insight.reclaimable_bytes > 0))
 		{
 			return false;
 		}
@@ -334,6 +424,28 @@ pub fn discover_insights(tree: &ArenaTree, options: DiscoveryOptions) -> Vec<Dis
 		insight.reclaimable_bytes >= MIN_IDLE_TEMP_BYTES
 	});
 
+	for item in &mut out {
+		match item.guidance(tree) {
+			Guidance::Download => {
+				item.tier = TrustTier::HumanReviewTray;
+				item.suggested_action = say!(
+					"再取得や環境の再構築が必要になる場合があります。管理元と中身を確認してください。",
+					"May require downloading files or rebuilding the environment. Check the contents and the application first."
+				);
+			}
+			Guidance::Inspect | Guidance::Protected if item.tier != TrustTier::ExternalToolHandoff => {
+				item.tier = TrustTier::HumanReviewTray;
+				item.reclaimable_bytes = 0;
+				if item.kind == InsightKind::RegenerableBuildOrAppCache {
+					item.suggested_action = say!(
+						"再生成できるかは未確認です。中身を確認してください。",
+						"Rebuildability is unverified. Inspect the contents."
+					);
+				}
+			}
+			_ => {}
+		}
+	}
 	out.sort_by(|a, b| {
 		b.allocated_bytes
 			.cmp(&a.allocated_bytes)
@@ -403,7 +515,10 @@ fn walk_discovery(
 ) {
 	let idx = node.0 as usize;
 	let flags = tree.flags[idx];
-	if flags.contains(NodeFlags::IS_PLAYER_DATA) || flags.contains(NodeFlags::ACCESS_DENIED) || flags.contains(NodeFlags::IS_SENSITIVE_DIR)
+	if flags.contains(NodeFlags::IS_OWNED)
+		|| flags.contains(NodeFlags::IS_PLAYER_DATA)
+		|| flags.contains(NodeFlags::ACCESS_DENIED)
+		|| flags.contains(NodeFlags::IS_SENSITIVE_DIR)
 	{
 		return;
 	}
@@ -1251,10 +1366,15 @@ fn walk_discovery(
 	}
 
 	// Tier 2d: Linked Git Worktree (`.git` is a regular file!) & Model Weight clusters & Sequential Run Series
-	inspect_directory_patterns(tree, node, opts, out);
+	if bytes >= 128 * 1024 * 1024 {
+		inspect_directory_patterns(tree, node, opts, out);
+	}
 
 	for child in tree.children_of(node) {
-		walk_discovery(tree, child, now_in_appdata, now_in_documents, opts, out);
+		let child_idx = child.0 as usize;
+		if tree.flags[child_idx].contains(NodeFlags::IS_DIR) || tree.allocated_bytes[child_idx] >= 64 * 1024 * 1024 {
+			walk_discovery(tree, child, now_in_appdata, now_in_documents, opts, out);
+		}
 	}
 }
 
@@ -1473,7 +1593,7 @@ fn inspect_directory_patterns(tree: &ArenaTree, dir_node: NodeId, opts: Discover
 
 	for child in tree.children_of(dir_node) {
 		let c_idx = child.0 as usize;
-		if tree.flags[c_idx].covers_player_data() {
+		if tree.flags[c_idx].covers_managed_data() {
 			continue;
 		}
 		let cname = tree.node_name(child);
@@ -1483,12 +1603,9 @@ fn inspect_directory_patterns(tree: &ArenaTree, dir_node: NodeId, opts: Discover
 		if !is_dir && cname == ".git" {
 			has_git_file = true;
 		}
-		if !is_dir {
-			let (_, ext) = split_stem_and_ext_lower(cname);
-			if matches!(ext.as_str(), "safetensors" | "gguf" | "ckpt" | "onnx" | "pth") {
-				model_weights_bytes = model_weights_bytes.saturating_add(cbytes);
-				model_weights_nodes.push(child);
-			}
+		if !is_dir && crate::ownership::file(cname) == Some(crate::ownership::Owner::Model) {
+			model_weights_bytes = model_weights_bytes.saturating_add(cbytes);
+			model_weights_nodes.push(child);
 		}
 		if is_dir
 			&& cbytes >= 32 * 1024 * 1024

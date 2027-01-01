@@ -216,15 +216,30 @@ impl State {
 
 		let mut qy = body_y + 26.;
 		for (q_idx, q) in inv.quick_folders.iter().take(8).enumerate() {
-			draw_button(
-				self,
-				c,
-				area(right_x + (q_idx % 2) as f32 * (right_w + 6.) / 2., qy, (right_w - 6.) / 2., 36.),
-				Action::LaunchQuick(q_idx),
-				&q.label,
-				false,
-				p,
-			);
+			let r = area(right_x + (q_idx % 2) as f32 * (right_w + 6.) / 2., qy, (right_w - 6.) / 2., 40.);
+			let action = Action::LaunchQuick(q_idx);
+			let hover = self.hover == Some(action);
+			self.hits.push((r, action));
+			c.rect(r, 7., if hover { p.sel } else { p.panel }, 0.);
+			c.rect(r, 7., if hover { p.accent } else { p.edge }, 1.);
+			let name = q.label.split("  (").next().unwrap_or(&q.label);
+			let help = match name {
+				"Downloads" | "ダウンロード" => library::tr("未整理の資料・圧縮ファイル", "Sort loose files and archives"),
+				"Desktop" | "デスクトップ" => library::tr("作業ごとにまとめる", "Group by task"),
+				"Pictures" | "ピクチャ" => library::tr("似た写真・撮影日", "Similar shots and dates"),
+				"Videos" | "ビデオ" => library::tr("録画・長い動画", "Recordings and long videos"),
+				"Documents" | "ドキュメント" => library::tr("重複を比べる", "Compare duplicates"),
+				"Music" | "ミュージック" => library::tr("同じ内容を探す", "Find identical tracks"),
+				"projects" | "プロジェクト" => library::tr("開発環境の内訳", "Development tools"),
+				_ => library::tr("使用量を確認", "Inspect usage"),
+			};
+			text(c, r.x + 9., r.y + 3., r.w - 18., 13., p.ink, name, 0.);
+			let line = if hover {
+				fit_path_middle(c, &q.path.to_string_lossy(), 11., r.w - 18.)
+			} else {
+				help.to_owned()
+			};
+			text(c, r.x + 9., r.y + 21., r.w - 18., 11., p.dim, line, 0.);
 			if q_idx % 2 == 1 || q_idx + 1 == inv.quick_folders.len() {
 				qy += 43.;
 			}
@@ -305,7 +320,8 @@ impl State {
 		let (vol_total, free_now) = self.effective_volume_info(&d);
 
 		let target = self.free_goal.filter(|_| vol_total > 0);
-		let extra = if target.is_some() { 22. } else { 0. };
+		let details = if plan.items.is_empty() { 0. } else { 22. };
+		let extra = details + if target.is_some() { 22. } else { 0. };
 		let hero = area(panel.x + 14., panel.y + 12., panel.w - 28., 78. + extra);
 		let hero_radii = if tier >= 3 { [6., 24., 6., 6.] } else { [8.; 4] };
 		draw_glass_surface(c, hero, hero_radii, tier, true, eff_theme, p);
@@ -361,6 +377,29 @@ impl State {
 		}
 		if !plan.items.is_empty() {
 			let timing = estimate.label(direct_delete);
+			let mut demand = 0u64;
+			let mut download = 0;
+			for item in plan.items.iter().filter(|i| i.is_executable()) {
+				if matches!(item.action, PlannedAction::MoveToArchive { .. }) {
+					demand = demand.saturating_add(d.t.logical_bytes[item.node.0 as usize].max(item.projected_bytes));
+				} else if d
+					.insights
+					.iter()
+					.any(|h| h.guidance(&d.t) == unstorage_core::discovery::Guidance::Download && h.target_nodes.contains(&item.node))
+				{
+					download += 1;
+				}
+			}
+			let line = format!(
+				"{} {}    ·    {} {}    ·    {} {}",
+				library::tr("退避先の必要量（目安）", "Archive estimate"),
+				size(demand),
+				library::tr("再取得候補", "Possible downloads"),
+				download,
+				library::tr("実行対象外", "Skipped"),
+				plan.items.len() - ready_count
+			);
+			text(c, hero.x + 16., hero.y + hero.h - 44., hero.w - 32., 12., p.ink, line, 0.);
 			text(c, hero.x + 16., hero.y + 30., hero.w - 196., 13.5, p.mint, timing, 0.);
 		}
 		if vol_total > 0 {
@@ -436,8 +475,28 @@ impl State {
 			}
 			c.rect(banner, 8., banner_col, 1.5);
 
+			let gauge = match (rep.free_before, rep.free_after) {
+				(Some(before), Some(after)) if vol_total >= after && after > before && banner.w > 850. => {
+					let center = (banner.x + 27., banner.y + 25.);
+					let angle = |n: u64| std::f32::consts::TAU * n as f32 / vol_total as f32;
+					super::disc::trace(c, center, 17., 0. ..std::f32::consts::TAU, 3., p.edge);
+					super::disc::trace(c, center, 17., 0. ..angle(before), 3., p.accent);
+					super::disc::trace(c, center, 17., angle(before)..angle(after), 5., p.mint);
+					40.
+				}
+				_ => 0.,
+			};
 			let headline = RunAmounts::from(&rep).headline(rep.ok_count, rep.failed_count);
-			text(c, banner.x + 14., banner.y + 6., banner.w - 420., 13., banner_col, headline, 0.);
+			text(
+				c,
+				banner.x + 14. + gauge,
+				banner.y + 6.,
+				banner.w - 420. - gauge,
+				13.,
+				banner_col,
+				headline,
+				0.,
+			);
 
 			let mut deltas = Vec::new();
 			if let (Some(fb), Some(fa)) = (rep.free_before, rep.free_after) {
@@ -452,9 +511,9 @@ impl State {
 			if !deltas.is_empty() {
 				text(
 					c,
-					banner.x + 14.,
+					banner.x + 14. + gauge,
 					banner.y + 27.,
-					banner.w - 420.,
+					banner.w - 420. - gauge,
 					11.5,
 					p.ink,
 					deltas.join("   ·   "),
@@ -1345,27 +1404,62 @@ impl State {
 		c.rect(area(col_x, y, col_w, 1.), 0., p.edge, 0.);
 		y += 10.;
 
-		// Visual Richness Tier (3 choices: Simple / Standard / Rich)
-		text(c, col_x, y, 200., 13., p.ink, i18n::msg(Msg::SetTierHeading), 0.);
-		for (slot, (tier_id, lbl)) in [
-			(1_u8, i18n::msg(Msg::SetTierSimple)),
-			(2_u8, i18n::msg(Msg::SetTierMiddle)),
-			(3_u8, i18n::msg(Msg::SetTierRich)),
+		let card_h = (h - 660.).clamp(30., 88.);
+		let card_w = (col_w - 146.) / 3.;
+		text(
+			c,
+			col_x,
+			y + (card_h - 28.) * 0.5,
+			122.,
+			13.,
+			p.ink,
+			i18n::msg(Msg::SetTierHeading),
+			0.,
+		);
+		for (slot, (tier, name, caption)) in [
+			(1, Msg::SetTierSimple, Msg::TierFlat),
+			(2, Msg::SetTierMiddle, Msg::TierDial),
+			(3, Msg::SetTierRich, Msg::TierGlass),
 		]
 		.into_iter()
 		.enumerate()
 		{
-			draw_button(
-				self,
-				c,
-				area(col_x + 216. + slot as f32 * 156., y - 4., 148., 30.),
-				Action::SetVisualTier(tier_id),
-				lbl,
-				self.visual_tier == tier_id,
-				p,
+			let card = area(col_x + 130. + slot as f32 * (card_w + 8.), y - 4., card_w, card_h);
+			let action = Action::SetVisualTier(tier);
+			self.hits.push((card, action));
+			let selected = self.visual_tier == tier;
+			let hot = self.hover == Some(action);
+			c.rect(
+				card,
+				8.,
+				if selected {
+					p.sel
+				} else if hot {
+					p.raised
+				} else {
+					p.panel
+				},
+				0.,
 			);
+			c.rect(
+				card,
+				8.,
+				if selected || hot { p.accent } else { p.edge },
+				if selected { 2. } else { 1. },
+			);
+			let side = card_h - 6.;
+			let theme = self.effective_theme();
+			self.tier_previews.show(c, area(card.x + 4., card.y + 3., side, side), theme, tier);
+			let x = card.x + side + 10.;
+			let mid = card.y + card.h / 2.;
+			let width = card.right() - x - 4.;
+			let detail = card_h >= 52. && width >= 106.;
+			text(c, x, mid - if detail { 21. } else { 10. }, width, 13., p.ink, i18n::msg(name), 0.);
+			if detail {
+				text(c, x, mid + 2., width, 11.5, p.dim, i18n::msg(caption), 0.);
+			}
 		}
-		y += 35.;
+		y += card_h + 5.;
 		c.rect(area(col_x, y, col_w, 1.), 0., p.edge, 0.);
 		y += 10.;
 
@@ -1524,6 +1618,33 @@ impl State {
 		let mut items: Vec<(Action, &str, bool)> = Vec::new();
 		self.files.load();
 		if !d.t.is_virtual_guest_node(cm.node) {
+			use unstorage_core::protection::Rule;
+			let raw = d.path(cm.node);
+			let path = Path::new(&raw);
+			if d.protection.error().is_some() {
+				items.push((
+					Action::CloseContextMenu,
+					library::tr("保護設定を読めません", "Protection unavailable"),
+					true,
+				));
+			} else if let Some(rule) = d.protection.exact(path) {
+				let label = match rule {
+					Rule::ReadOnly => library::tr("変更禁止を解除", "Remove read-only rule"),
+					Rule::MoveOnly => library::tr("移動のみを解除", "Remove move-only rule"),
+				};
+				items.push((Action::Protect(cm.node, None), label, true));
+			} else if path.is_absolute() {
+				items.push((
+					Action::Protect(cm.node, Some(Rule::ReadOnly)),
+					library::tr("保護 · 変更禁止", "Protect · read only"),
+					false,
+				));
+				items.push((
+					Action::Protect(cm.node, Some(Rule::MoveOnly)),
+					library::tr("保護 · 移動のみ許可", "Protect · moves only"),
+					false,
+				));
+			}
 			let excluded = library::exact_exclusion(Path::new(&d.path(cm.node)), &self.files.ignored);
 			items.push((
 				Action::Space(planner::Command::Ignore(cm.node)),
@@ -1583,7 +1704,7 @@ impl State {
 		items.push((Action::Copy, i18n::msg(Msg::CtxCopyPath), false));
 
 		let menu_w = 224.;
-		let item_h = 30.;
+		let item_h = ((h - 26.) / items.len() as f32).clamp(20., 30.);
 		let menu_h = items.len() as f32 * item_h + 10.;
 		let mx = cm.x.clamp(8., (w - menu_w - 8.).max(8.));
 		let my = cm.y.clamp(8., (h - menu_h - 8.).max(8.));

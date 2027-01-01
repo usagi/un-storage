@@ -25,6 +25,9 @@ pub(super) fn plan_to(d: &Data, n: Id, group: &str, mark: FileMark) -> Option<Tr
 	}
 	let dir = base.join(group);
 	let to = dir.join(name);
+	if d.protection.blocks(&from, true) || d.protection.blocks(&to, true) {
+		return None;
+	}
 	if !to.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
 		return None;
 	}
@@ -130,6 +133,10 @@ pub(super) fn check_project(dir: &Path) -> Result<(), String> {
 }
 
 pub(super) fn transfer(item: &Transfer) -> Result<Transfer, String> {
+	let rules = unstorage_core::protection::Protection::load();
+	if rules.blocks(&item.from, true) || rules.blocks(&item.to, true) {
+		return Err(tr("保護設定により移動できません", "Move blocked by protection settings").into());
+	}
 	let dir = item.to.parent().ok_or_else(|| "Missing parent".to_owned())?;
 	item.mark.check(&item.from)?;
 	let source = item.from.parent().ok_or_else(|| "Missing parent".to_owned())?;

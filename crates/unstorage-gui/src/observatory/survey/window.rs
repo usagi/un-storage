@@ -195,6 +195,48 @@ impl App {
 			return;
 		}
 
+		if matches!(k, Key::Named(NamedKey::Enter))
+			&& (self.mods.alt_key() || self.mods.control_key())
+			&& matches!(s.active_tab, WorkspaceTab::Disk | WorkspaceTab::Explorer)
+		{
+			if !event.repeat
+				&& s.job.is_none()
+				&& let Some(d) = &s.data
+				&& let Some(n) = if s.active_tab == WorkspaceTab::Disk {
+					s.disc.picked()
+				} else {
+					s.selected
+				} {
+				let idx = n.0 as usize;
+				if self.mods.alt_key() {
+					let owner = d.t.owner_of(n).map_or_else(
+						|| {
+							if i18n::is_ja() {
+								d.t.evidence[idx].explanation_ja()
+							} else {
+								d.t.evidence[idx].explanation()
+							}
+						},
+						|o| o.label(i18n::is_ja()),
+					);
+					s.notice = format!(
+						"{} · {} {} · {} {} · {}",
+						d.name(n),
+						library::tr("サイズ", "Size"),
+						size(d.t.logical_bytes[idx]),
+						library::tr("占有", "Allocated"),
+						size(d.t.allocated_bytes[idx]),
+						owner
+					);
+				} else if !d.t.is_virtual_guest_node(n)
+					&& !d.hidden[idx]
+					&& let Err(e) = unpm::open_document(&d.path(n))
+				{
+					s.notice = e;
+				}
+			}
+			return;
+		}
 		if matches!(k, Key::Named(NamedKey::F5))
 			&& s.job.is_none()
 			&& (s.active_tab == WorkspaceTab::Disk || s.active_tab == WorkspaceTab::Explorer && s.listing == Listing::Folders)
@@ -224,6 +266,11 @@ impl App {
 		}
 		if s.active_tab == WorkspaceTab::Disk && s.data.is_some() {
 			match k {
+				Key::Named(NamedKey::ArrowRight) if self.mods.alt_key() => {
+					s.disc.travel(true);
+					s.hover = None;
+				}
+				Key::Named(NamedKey::ArrowLeft) if self.mods.alt_key() => s.act(Back, &self.proxy),
 				Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => s.scroll(1),
 				Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => s.scroll(-1),
 				Key::Named(NamedKey::Space) if !event.repeat => {
@@ -572,12 +619,19 @@ impl ApplicationHandler<Answer> for App {
 				button: MouseButton::Forward,
 				state: ElementState::Pressed,
 				..
-			} if self.state.browsing() => self.state.act(Action::Files(library::Cmd::Next), &self.proxy),
+			} if self.state.modal == ModalKind::None => {
+				if self.state.browsing() {
+					self.state.act(Action::Files(library::Cmd::Next), &self.proxy);
+				} else if self.state.active_tab == WorkspaceTab::Disk {
+					self.state.disc.travel(true);
+					self.state.hover = None;
+				}
+			}
 			WindowEvent::MouseInput {
 				button: MouseButton::Back,
 				state: ElementState::Pressed,
 				..
-			} => self.state.act(Action::Back, &self.proxy),
+			} if self.state.modal == ModalKind::None => self.state.act(Action::Back, &self.proxy),
 			WindowEvent::MouseWheel { delta, .. } => {
 				let s = &mut self.state;
 				if s.modal == ModalKind::None && s.active_tab == WorkspaceTab::Explorer && s.data.is_some() && {
@@ -594,7 +648,17 @@ impl ApplicationHandler<Answer> for App {
 				self.remainder -= n;
 				s.press = None;
 				s.click = None;
-				s.scroll(-n as isize);
+				if self.mods.control_key() && s.modal == ModalKind::None && s.active_tab == WorkspaceTab::Disk && s.job.is_none() {
+					if n < 0. {
+						s.act(Action::DiscUp, &self.proxy);
+					} else if n > 0.
+						&& let Some(Action::DiscPick(id)) = s.hit(x, y)
+					{
+						s.act(Action::DiscOpen(id), &self.proxy);
+					}
+				} else {
+					s.scroll(-n as isize);
+				}
 			}
 			WindowEvent::KeyboardInput {
 				event,

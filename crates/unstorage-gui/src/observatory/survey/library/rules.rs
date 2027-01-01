@@ -14,11 +14,12 @@ pub(in crate::observatory::survey) enum Recipe {
 	Numbered,
 	Downloads,
 	Tasks,
+	Related,
 	Batch,
 }
 impl Recipe {
 	pub(super) fn daily(self) -> bool {
-		matches!(self, Self::Downloads | Self::Tasks | Self::Batch)
+		matches!(self, Self::Downloads | Self::Tasks | Self::Related | Self::Batch)
 	}
 }
 #[derive(Default, Clone, Debug)]
@@ -62,6 +63,9 @@ fn exif_date(bytes: &[u8]) -> Option<chrono::NaiveDate> {
 	exif_time(bytes).map(|v| v.date())
 }
 pub(super) fn exif_time(bytes: &[u8]) -> Option<chrono::NaiveDateTime> {
+	exif_ascii(bytes, false).and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y:%m:%d %H:%M:%S").ok())
+}
+pub(super) fn exif_ascii(bytes: &[u8], camera: bool) -> Option<&str> {
 	let data = bytes.strip_prefix(b"Exif\0\0").unwrap_or(bytes);
 	let little = match data.get(..4)? {
 		b"II*\0" => true,
@@ -86,10 +90,30 @@ pub(super) fn exif_time(bytes: &[u8]) -> Option<chrono::NaiveDateTime> {
 		}
 		None
 	};
+	if camera {
+		let offset = long(4)?;
+		for i in 0..usize::from(short(offset)?) {
+			let entry = offset + 2 + i * 12;
+			if short(entry)? != 0x0110 || short(entry + 2)? != 2 {
+				continue;
+			}
+			let len = long(entry + 4)?;
+			if !(2..=128).contains(&len) {
+				return None;
+			}
+			let at = if len <= 4 { entry + 8 } else { long(entry + 8)? };
+			let s = std::str::from_utf8(data.get(at..at.checked_add(len)?)?)
+				.ok()?
+				.trim_end_matches('\0')
+				.trim();
+			return (!s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ')).then_some(s);
+		}
+		return None;
+	}
 	let sub = tag(long(4)?, 0x8769, 4, 1)?;
 	let at = tag(sub, 0x9003, 2, 20)?;
 	let timestamp = std::str::from_utf8(data.get(at..at.checked_add(19)?)?).ok()?;
-	chrono::NaiveDateTime::parse_from_str(timestamp, "%Y:%m:%d %H:%M:%S").ok()
+	Some(timestamp)
 }
 
 pub(super) fn plan_rule(d: &Data, n: Id, rule: &Rule, used: &mut HashSet<PathBuf>) -> Option<Transfer> {
@@ -251,14 +275,15 @@ impl State {
 		for (i, (recipe, label)) in [
 			(Recipe::Downloads, tr("ダウンロード整理", "Downloads")),
 			(Recipe::Tasks, tr("作業ごとにまとめる", "Group by task")),
-			(Recipe::Batch, tr("保存条件をまとめて適用", "Saved filters together")),
+			(Recipe::Batch, tr("保存条件を適用", "Saved rules")),
+			(Recipe::Related, tr("本体と関連ファイル", "Related files")),
 		]
 		.into_iter()
 		.enumerate()
 		{
 			self.tool(
 				c,
-				area(x + i as f32 * 258., y + 332., 248., 36.),
+				area(x + i as f32 * 195., y + 332., 187., 36.),
 				Cmd::Recipe(recipe),
 				label,
 				false,
@@ -286,6 +311,14 @@ impl State {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn camera_model_is_bounded() {
+		let b = b"II*\0\x08\0\0\0\x01\0\x10\x01\x02\0\x06\0\0\0\x1a\0\0\0\0\0\0\0Alpha\0";
+		assert_eq!(exif_ascii(b, true), Some("Alpha"));
+		for end in 0..b.len() {
+			assert!(exif_ascii(&b[..end], true).is_none());
+		}
+	}
 	#[test]
 	fn reads_only_original_date_with_checked_offsets() {
 		let mut b =

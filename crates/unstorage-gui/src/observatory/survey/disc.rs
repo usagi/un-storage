@@ -2,7 +2,7 @@
 //!
 //! The gold wedge is free space, the inner ring what fills the rest, the outer ring one level deeper, and the thin
 //! green rim how much of each part can be tidied up. The disc is rasterized in polar coordinates into a cached layer,
-//! so moving the pointer only repaints when the highlighted part changes.
+//! with hover, selection and basket marks painted separately.
 
 use std::f32::consts::TAU;
 
@@ -79,6 +79,8 @@ struct Place {
 
 #[derive(Default)]
 pub(super) struct Disc {
+	past: Vec<(Id, Option<Id>)>,
+	future: Vec<(Id, Option<Id>)>,
 	root: Option<Id>,
 	picked: Option<Id>,
 	model: Model,
@@ -92,7 +94,7 @@ pub(super) struct Disc {
 	generation: u64,
 }
 
-type LayerKey = (usize, Theme, u64, Option<Id>, Option<Id>);
+type LayerKey = (usize, Theme, u8, u32, u64, u32);
 
 impl Disc {
 	pub(super) fn root(&self) -> Id {
@@ -107,6 +109,31 @@ impl Disc {
 		self.picked = Some(node);
 	}
 
+	pub(super) fn navigate(&mut self, node: Id) {
+		if self.root() != node {
+			if self.past.len() >= 128 {
+				self.past.remove(0);
+			}
+			self.past.push((self.root(), self.picked));
+			self.future.clear();
+			self.open(node);
+		}
+	}
+	pub(super) fn travel(&mut self, forward: bool) -> bool {
+		let current = (self.root(), self.picked);
+		let (source, target) = if forward {
+			(&mut self.future, &mut self.past)
+		} else {
+			(&mut self.past, &mut self.future)
+		};
+		let Some((root, pick)) = source.pop() else {
+			return false;
+		};
+		target.push(current);
+		self.root = Some(root);
+		self.picked = pick;
+		true
+	}
 	pub(super) fn open(&mut self, node: Id) {
 		self.root = Some(node);
 		self.picked = None;
@@ -131,7 +158,7 @@ impl Disc {
 		}
 		// Levels the drive view skips (`Users`, the home folder) lead straight back to the drive.
 		let skipped = promoted(d, Id(0)).is_some_and(|chain| chain.contains(&parent));
-		self.root = Some(if skipped { Id(0) } else { parent });
+		self.navigate(if skipped { Id(0) } else { parent });
 		self.picked = Some(from);
 		true
 	}
@@ -547,14 +574,112 @@ impl Arc2 {
 	}
 }
 
+#[derive(Clone, Copy)]
+struct Finish {
+	tier: u8,
+	gold: u32,
+	edge: u32,
+	glass: u32,
+	glow: u32,
+}
+
+impl Finish {
+	fn new(tier: u8, p: Palette) -> Self {
+		Self {
+			tier,
+			gold: p.accent,
+			edge: p.edge_hi,
+			glass: p.panel,
+			glow: p.glow_b,
+		}
+	}
+
+	fn face(self, arc: &Arc2, r: f32, a: f32, light: f32, scale: f32) -> u32 {
+		let depth = arc.r1 - arc.r0;
+		if self.tier == 1 || depth < 4. * scale {
+			return arc.color;
+		}
+		let u = (r - arc.r0) / depth;
+		if arc.r0 < 0. {
+			return mix_rgb(
+				arc.color,
+				self.edge,
+				(u.powi(4) * if self.tier == 3 { 0.38 } else { 0.12 }).clamp(0., 1.),
+			);
+		}
+		let shade = if self.tier == 2 {
+			0.14 * (0.6 - u)
+		} else {
+			let edge = (r - arc.r0).min(arc.r1 - r).min((a - arc.from).min(arc.to - a) * r) / scale;
+			let bevel = (1. - edge / 3.2).clamp(0., 1.);
+			let sheen = (1. - (light - 0.42).abs() * 5.).clamp(0., 1.);
+			(1. - bevel) * (0.20 * light + 0.24 * sheen - 0.16 * u) + bevel * (if u > 0.5 { light } else { -light }) * 0.52
+		};
+		mix_rgb(arc.color, if shade > 0. { 0x00ff_ffff } else { 0x0010_132e }, shade.abs())
+	}
+
+	fn rim(self, px: &mut [f32; 4], r: f32, radius: f32, a: f32, light: f32, scale: f32) {
+		let rich = self.tier == 3;
+		let width = radius * 0.076;
+		let t = (r - radius) / width;
+		let gold = mix_rgb(self.gold, 0x00ff_f8dc, (light * 0.50).max(0.));
+		let line = |pos: f32, w: f32| (0.5 + w * scale * 0.5 - (r - pos).abs()).clamp(0., 1.);
+		let inner = radius * (HOLE - 0.032);
+		if r < radius {
+			over(px, self.gold, line(inner, if rich { 1.7 } else { 1. }) * 0.84);
+			if rich && radius > 70. * scale {
+				over(px, self.edge, line(inner - 4. * scale, 1.));
+				over(px, gold, line(inner - 7. * scale, 0.8) * 0.55);
+			}
+			return;
+		}
+		if t > 1. {
+			return;
+		}
+		if rich {
+			// Fixed highlights on the rim stay independent of the data angles.
+			let reflection = (1. - (light.abs() - 0.58).abs() * 5.).max(0.);
+			let bevel = (1. - (t - 0.79).abs() * 5.).max(0.);
+			let brass = mix_rgb(0x0061_371d, 0x00ff_c45e, 0.46 + 0.32 * light);
+			let polished = mix_rgb(brass, 0x00ff_f7cd, (0.5 * reflection + 0.5 * bevel).min(1.));
+			over(px, mix_rgb(self.glass, polished, 0.12 + 0.88 * bevel), 1.);
+			over(px, polished, line(radius + width * 0.21, 1.));
+			over(px, gold, line(radius + width * 0.96, 1.4));
+		}
+		over(px, gold, line(radius + width * 0.12, 1.3));
+		let steps = if radius < 75. * scale {
+			32.
+		} else if rich {
+			120.
+		} else {
+			60.
+		};
+		let f = a * steps / TAU;
+		let major = (f.round() % 5.) == 0.;
+		let dist = (f - f.round()).abs() * TAU * r / steps;
+		let weight = if major { 1.35 } else { 0.72 };
+		if t > 0.18 && t < if major { 0.70 } else { 0.48 } {
+			over(
+				px,
+				if rich || major { gold } else { self.edge },
+				(weight * scale + 0.5 - dist).clamp(0., 1.),
+			);
+		}
+	}
+}
+
 /// Rasterizes the disc into premultiplied RGBA, split across a few threads.
-fn rasterize(side: usize, radius: f32, arcs: &[Arc2], free: Option<&Arc2>, scale: f32) -> Vec<[u8; 4]> {
+fn rasterize(side: usize, radius: f32, arcs: &[Arc2], free: Option<&Arc2>, scale: f32, finish: Finish) -> Vec<[u8; 4]> {
 	let mut layer = vec![[0_u8; 4]; side * side];
 	let mid = side as f32 / 2.;
 	let gap = 0.8 * scale;
 	let mut order: Vec<&Arc2> = arcs.iter().collect();
 	order.sort_unstable_by(|x, y| x.from.total_cmp(&y.from));
-	let workers = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4));
+	let workers = if side < 200 {
+		1
+	} else {
+		std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4))
+	};
 	let rows_each = side.div_ceil(workers).max(1);
 	std::thread::scope(|scope| {
 		for (block, rows) in layer.chunks_mut(rows_each * side).enumerate() {
@@ -565,23 +690,38 @@ fn rasterize(side: usize, radius: f32, arcs: &[Arc2], free: Option<&Arc2>, scale
 					for (col, out) in line.iter_mut().enumerate() {
 						let x = col as f32 + 0.5 - mid;
 						let r = x.hypot(y);
-						if r > radius + 1. {
+						if r > radius * (if finish.tier > 1 { 1.076 } else { 1. }) + 1. {
 							continue;
 						}
 						let mut px = [0_f32; 4];
-						let a = angle(x, y);
-						for arc in order.iter().take_while(|s| s.from <= a).filter(|s| s.to >= a) {
-							over(&mut px, arc.color, arc.cover(r, a, gap) * arc.alpha);
+						if finish.tier > 1 {
+							over(&mut px, finish.glow, 0.30 * (1. - r / (1.076 * radius)).max(0.));
 						}
-						if let Some(f) = free {
-							let middle = f32::midpoint(f.from, f.to);
-							let pull = radius * FREE_PULL;
-							let (fx, fy) = (x - middle.sin() * pull, y + middle.cos() * pull);
-							let (fr, fa) = (fx.hypot(fy), angle(fx, fy));
-							let shade = f
-								.rim
-								.map_or(f.color, |rim| mix_rgb(f.color, rim, ((fr - f.r0) / (f.r1 - f.r0)).clamp(0., 1.)));
-							over(&mut px, shade, f.cover(fr, fa, 0.) * f.alpha);
+						let a = angle(x, y);
+						let light = -(x * 0.58 + y * 0.81) / radius;
+						if r <= radius + 1. {
+							for arc in order.iter().take_while(|s| s.from <= a).filter(|s| s.to >= a) {
+								let alpha = arc.cover(r, a, gap) * arc.alpha;
+								if alpha > 0. {
+									over(&mut px, finish.face(arc, r, a, light, scale), alpha);
+								}
+							}
+							if let Some(f) = free {
+								let middle = f32::midpoint(f.from, f.to);
+								let pull = radius * FREE_PULL;
+								let (fx, fy) = (x - middle.sin() * pull, y + middle.cos() * pull);
+								let (fr, fa) = (fx.hypot(fy), angle(fx, fy));
+								let shade = if finish.tier == 1 {
+									f.color
+								} else {
+									f.rim
+										.map_or(f.color, |rim| mix_rgb(f.color, rim, ((fr - f.r0) / (f.r1 - f.r0)).clamp(0., 1.)))
+								};
+								over(&mut px, shade, f.cover(fr, fa, 0.) * f.alpha);
+							}
+						}
+						if finish.tier > 1 && (r >= radius || r < radius * HOLE) {
+							finish.rim(&mut px, r, radius, a, light, scale);
 						}
 						*out = px.map(|v| v.round().clamp(0., 255.) as u8);
 						out[3] = (px[3] * 255.).round().clamp(0., 255.) as u8;
@@ -591,6 +731,72 @@ fn rasterize(side: usize, radius: f32, arcs: &[Arc2], free: Option<&Arc2>, scale
 		}
 	});
 	layer
+}
+
+#[derive(Default)]
+pub(super) struct Previews {
+	key: Option<(usize, Theme, u32)>,
+	layers: [Vec<[u8; 4]>; 3],
+}
+
+impl Previews {
+	pub(super) fn show(&mut self, c: &mut Canvas<'_>, rect: Bounds, theme: Theme, tier: u8) {
+		let scale = c.scale();
+		let side = (rect.w * scale).round().max(1.) as usize;
+		let key = (side, theme, scale.to_bits());
+		if self.key != Some(key) {
+			let p = Palette::for_theme(theme);
+			let paint = Paint::for_theme(theme, p);
+			let radius = side as f32 / 2.16;
+			let arc = |from: f32, to: f32, color, r0, r1| Arc2 {
+				from: from * TAU,
+				to: to * TAU,
+				color,
+				r0: radius * r0,
+				r1: radius * r1,
+				alpha: 1.,
+				rim: None,
+			};
+			let free = Arc2 {
+				rim: Some(paint.gold[1]),
+				..arc(0., 0.22, paint.gold[0], HOLE, FREE_END)
+			};
+			let mut arcs = Vec::new();
+			for (i, pair) in [0.22, 0.51, 0.74, 0.90, 1.].windows(2).enumerate() {
+				let color = paint.hues[i];
+				arcs.push(arc(pair[0], pair[1], color, HOLE, INNER_END));
+				arcs.push(arc(pair[0], pair[1], mix_rgb(color, p.panel, 0.28), OUTER_START, OUTER_END));
+			}
+			self.layers = std::array::from_fn(|i| rasterize(side, radius, &arcs, Some(&free), scale, Finish::new(i as u8 + 1, p)));
+			self.key = Some(key);
+		}
+		blend_layer(
+			c,
+			&self.layers[usize::from(tier - 1)],
+			side,
+			(rect.x * scale).round() as isize,
+			(rect.y * scale).round() as isize,
+		);
+	}
+}
+
+pub(super) fn trace(c: &mut Canvas<'_>, center: (f32, f32), radius: f32, range: std::ops::Range<f32>, width: f32, color: u32) {
+	let (x, y) = center;
+	let steps = ((range.end - range.start) * radius / 4.).ceil() as usize;
+	let mut last = range.start.sin_cos();
+	for i in 1..=steps {
+		let next = (range.start + (range.end - range.start) * i as f32 / steps as f32).sin_cos();
+		c.line(
+			x + radius * last.0,
+			y - radius * last.1,
+			x + radius * next.0,
+			y - radius * next.1,
+			width,
+			color,
+			1.,
+		);
+		last = next;
+	}
 }
 
 fn blend_layer(c: &mut Canvas<'_>, layer: &[[u8; 4]], side: usize, x0: isize, y0: isize) {
@@ -678,7 +884,7 @@ impl State {
 			disc.mark = None;
 			disc.picked = None;
 		}
-		let radius = ((r.w - 16.).min(r.h - 74.)) * 0.5;
+		let radius = ((r.w - 16.).min(r.h - 74.)) * 0.46;
 		disc.place = Place {
 			cx: r.x + r.w / 2.,
 			cy: r.y + r.h / 2. + 12.,
@@ -751,7 +957,7 @@ impl State {
 			disc.place = Place {
 				cx: plot.x + plot.w / 2.,
 				cy: plot.y + plot.h / 2.,
-				radius: plot.w.min(plot.h) / 2.,
+				radius: plot.w.min(plot.h) * 0.46,
 			};
 			self.paint_disc(c, &d, &mut disc, &paint, p);
 			self.disc = disc;
@@ -849,7 +1055,32 @@ impl State {
 			}
 			None => (sub, p.dim),
 		};
-		text(c, x + 1., 92., title_w, 12.5, ink, sub, 0.);
+		if root != Id(0) && !disc.shows_growth() && title_w > 190. {
+			let mut path = Vec::new();
+			let mut at = root;
+			while at.is_some() && path.len() < 4 {
+				path.push(at);
+				at = d.t.parent[at.0 as usize];
+			}
+			if at.is_some() {
+				path.push(Id(0));
+			}
+			let width = title_w / path.len() as f32;
+			for id in path.into_iter().rev() {
+				let label = if id == Id(0) { library::tr("全体", "Root") } else { d.name(id) };
+				let hit = area(x, 88., width - 2., 21.);
+				if id != root && self.job.is_none() {
+					self.hits.push((hit, Action::DiscOpen(id)));
+				}
+				text(c, x, 92., width - 14., 12., if id == root { p.dim } else { p.blue }, label, 0.);
+				if id != root {
+					text(c, x + width - 13., 92., 12., 12., p.dim, "›", 0.);
+				}
+				x += width;
+			}
+		} else {
+			text(c, x + 1., 92., title_w, 12.5, ink, sub, 0.);
+		}
 	}
 
 	/// `いま | 増えた所` at the top right. Returns its left edge.
@@ -896,6 +1127,17 @@ impl State {
 			let remake = size(u64::try_from(remake).unwrap_or(u64::MAX));
 			sub = i18n::fmt(Msg::GrowthRemakeFmt, &[("sub", &sub), ("size", &remake)]);
 		}
+		if disc.root() == Id(0) && d.added_bytes.saturating_add(d.expanded_bytes) > 0 {
+			use std::fmt::Write as _;
+			let _ = write!(
+				sub,
+				" · {} {} · {} {}",
+				library::tr("新規", "New paths"),
+				size(d.added_bytes),
+				library::tr("既存の増加", "Expanded"),
+				size(d.expanded_bytes)
+			);
+		}
 		(title, sub)
 	}
 
@@ -903,21 +1145,25 @@ impl State {
 	fn paint_disc(&self, c: &mut Canvas<'_>, d: &Data, disc: &mut Disc, paint: &Paint, p: Palette) {
 		let scale = c.scale();
 		let Place { cx, cy, radius } = disc.place;
-		let side = (radius * 2. * scale).ceil() as usize + 4;
+		let side = (radius * 2.16 * scale).ceil() as usize + 4;
 		let hover = match self.hover {
 			Some(Action::DiscPick(n) | Action::DiscOpen(n) | Action::Row(n)) => disc.model.shown_as(d, n),
 			_ => None,
 		};
-		let key = (side, self.effective_theme(), disc.generation, disc.mark, hover);
+		let key = (
+			side,
+			self.effective_theme(),
+			self.visual_tier,
+			scale.to_bits(),
+			disc.generation,
+			radius.to_bits(),
+		);
 		if disc.layer_key != Some(key) {
-			let (arcs, free) = disc_arcs(d, disc, paint, radius * scale, hover);
-			disc.layer = rasterize(side, radius * scale, &arcs, free.as_ref(), scale);
+			let (arcs, free) = disc_arcs(d, disc, paint, radius * scale);
+			disc.layer = rasterize(side, radius * scale, &arcs, free.as_ref(), scale, Finish::new(self.visual_tier, p));
 			disc.layer_key = Some(key);
 		}
 		let half = side as f32 / 2.;
-		if self.visual_tier >= 2 {
-			c.radial_gradient(cx, cy, radius * 1.12, radius * 1.12, p.glow_b, 0.30, p.bg, 0.);
-		}
 		blend_layer(
 			c,
 			&disc.layer,
@@ -926,6 +1172,52 @@ impl State {
 			(cy * scale - half).round() as isize,
 		);
 
+		// Keep pointer feedback independent of the cached polar raster.
+		for slice in &disc.model.slices {
+			if matches!(slice.part, Part::Node(n) if Some(n)==hover) {
+				trace(c, (cx, cy), radius * INNER_END - 2., slice.from..slice.to, 3., p.ink);
+			}
+			if matches!(slice.part, Part::Node(n) if self.is_node_staged(n)) {
+				trace(c, (cx, cy), radius * (HOLE - 0.024), slice.from..slice.to, 3., p.mint);
+			}
+			for leaf in &slice.leaves {
+				if Some(leaf.node) == hover {
+					trace(c, (cx, cy), radius * OUTER_END - 4., leaf.from..leaf.to, 3., p.ink);
+				}
+				if self.is_node_staged(leaf.node) {
+					trace(c, (cx, cy), radius * OUTER_END, leaf.from..leaf.to, 3., p.mint);
+				}
+			}
+			if let Some(n) = disc
+				.mark
+				.filter(|n| slice.part == Part::Node(*n) || slice.leaves.iter().any(|l| l.node == *n))
+			{
+				let (a, b, r0, r1) = slice
+					.leaves
+					.iter()
+					.find(|l| l.node == n)
+					.map_or((slice.from, slice.to, HOLE, INNER_END), |l| (l.from, l.to, OUTER_START, OUTER_END));
+				trace(c, (cx, cy), radius * r0 + 1.5, a..b, 3., p.ink);
+				for edge in [a, b] {
+					let (sin, cos) = edge.sin_cos();
+					c.line(
+						cx + radius * r0 * sin,
+						cy - radius * r0 * cos,
+						cx + radius * r1 * sin,
+						cy - radius * r1 * cos,
+						1.5,
+						p.ink,
+						0.86,
+					);
+				}
+				if self.visual_tier != 3 {
+					continue;
+				}
+				trace(c, (cx, cy), radius * 1.055, a..b, 3., p.accent);
+				let (sin, cos) = f32::midpoint(a, b).sin_cos();
+				draw_four_point_star(c, cx + radius * 1.055 * sin, cy - radius * 1.055 * cos, 8., 2.4, p.ink, 1.);
+			}
+		}
 		if self.active_tab == WorkspaceTab::Explorer {
 			let label = if disc.root() == Id(0) {
 				size(disc.model.total)
@@ -962,7 +1254,9 @@ impl State {
 		}
 		draw_disc_labels(c, d, disc, paint);
 		if self.visual_tier >= 3 && disc.root() == Id(0) {
-			draw_four_point_star(c, cx + radius * 0.80, cy - radius * 0.86, 13., 3.4, gold, 0.9);
+			for (x, y, r) in [(0.80, -0.86, 12.), (0.90, -0.80, 4.), (-0.88, 0.80, 6.), (-0.81, 0.86, 3.)] {
+				draw_four_point_star(c, cx + radius * x, cy + radius * y, r * k, r * k * 0.26, gold, 0.9);
+			}
 		}
 	}
 
@@ -1001,6 +1295,9 @@ impl State {
 			if current == Some(part) {
 				c.rect(row, 9., p.sel, 0.);
 				c.rect(row, 9., p.ink, 1.2);
+				if self.visual_tier == 3 {
+					draw_four_point_star(c, row.x, row.y + row.h * 0.5, 7., 2., p.accent, 1.);
+				}
 			}
 			let named = matches!(part, Part::Node(_));
 			text(
@@ -1188,11 +1485,46 @@ impl State {
 		text(c, x, card.y + 38., details, 11.5, p.dim, path, 0.);
 		let story = if self.is_node_cleaned(n) {
 			i18n::msg(Msg::ItemCleanedBadge).to_owned()
+		} else if d.protection.error().is_some() {
+			library::tr(
+				"保護設定を読めないため変更を停止中",
+				"Changes disabled. Cannot read protection settings.",
+			)
+			.to_owned()
+		} else if d.protection.active() && d.protection.blocks(std::path::Path::new(&d.path(n)), true) {
+			library::tr(
+				"変更禁止の範囲に含まれるか、保護対象を含みます",
+				"Read-only scope or contains protected items",
+			)
+			.to_owned()
+		} else if d.protection.active() && d.protection.blocks(std::path::Path::new(&d.path(n)), false) {
+			library::tr("保護設定 · 移動のみ許可", "Protected · moves only").to_owned()
 		} else if growing {
 			match d.before[n.0 as usize] {
+				0 if !d.dir(n)
+					&& bytes > 0
+					&& d.vanished
+						.iter()
+						.take(1024)
+						.any(|(_, name, was)| *was == d.now(n) && name == d.name(n)) =>
+				{
+					library::tr(
+						"同名・同容量の消失項目あり。移動の可能性",
+						"Same name and size disappeared elsewhere. Possible move.",
+					)
+					.to_owned()
+				}
 				0 => i18n::fmt(Msg::GrowthNewFmt, &[("now", &size(d.now(n)))]),
 				before => i18n::fmt(Msg::GrowthWasFmt, &[("before", &size(before)), ("now", &size(d.now(n)))]),
 			}
+		} else if let Some(owner) = d.t.owner_of(n) {
+			owner.label(i18n::is_ja()).to_owned()
+		} else if d.t.flags[n.0 as usize].covers_managed_data() {
+			library::tr(
+				"保護対象を含みます。中を開いて個別に確認してください",
+				"Contains protected items. Open to review individual files.",
+			)
+			.to_owned()
 		} else if tidy > 0 {
 			i18n::fmt(Msg::DiscTidyFmt, &[("size", &size(tidy)), ("pct", &share(tidy, bytes))])
 		} else if is_system(d, n) {
@@ -1274,7 +1606,7 @@ impl State {
 	}
 }
 
-fn disc_arcs(d: &Data, disc: &Disc, paint: &Paint, radius: f32, hover: Option<Id>) -> (Vec<Arc2>, Option<Arc2>) {
+fn disc_arcs(d: &Data, disc: &Disc, paint: &Paint, radius: f32) -> (Vec<Arc2>, Option<Arc2>) {
 	let mut arcs = vec![Arc2 {
 		r0: -1.,
 		r1: radius * (HOLE - 0.03),
@@ -1304,18 +1636,6 @@ fn disc_arcs(d: &Data, disc: &Disc, paint: &Paint, radius: f32, hover: Option<Id
 			});
 			continue;
 		}
-		let node = match s.part {
-			Part::Node(n) => Some(n),
-			_ => None,
-		};
-		let marked = |n: Option<Id>| n.is_some() && n == disc.mark;
-		let lit = |n: Option<Id>, color: u32| {
-			if n.is_some() && (n == hover || n == disc.mark) {
-				mix_rgb(color, paint.ink, 0.22)
-			} else {
-				color
-			}
-		};
 		let mut arc = |r0: f32, r1: f32, from: f32, to: f32, color: u32, alpha: f32| {
 			arcs.push(Arc2 {
 				r0: radius * r0,
@@ -1327,24 +1647,9 @@ fn disc_arcs(d: &Data, disc: &Disc, paint: &Paint, radius: f32, hover: Option<Id
 				rim: None,
 			});
 		};
-		arc(HOLE, INNER_END, s.from, s.to, lit(node, base), 1.);
-		if marked(node) {
-			arc(HOLE - 0.018, HOLE - 0.006, s.from, s.to, paint.ink, 1.);
-		}
+		arc(HOLE, INNER_END, s.from, s.to, base, 1.);
 		for leaf in &s.leaves {
-			let n = Some(leaf.node);
-			let strong = n == hover || marked(n);
-			arc(
-				OUTER_START,
-				OUTER_END,
-				leaf.from,
-				leaf.to,
-				lit(n, base),
-				if strong { 0.85 } else { 0.50 },
-			);
-			if marked(n) {
-				arc(HOLE - 0.018, HOLE - 0.006, leaf.from, leaf.to, paint.ink, 1.);
-			}
+			arc(OUTER_START, OUTER_END, leaf.from, leaf.to, base, 0.50);
 			let (rim, color) = if growing {
 				let share = leaf.grown as f32 / disc.model.most_grown.max(1) as f32;
 				(
@@ -1472,7 +1777,7 @@ impl State {
 					arc
 				})
 				.collect::<Vec<_>>();
-			self.atlas.layer = rasterize(side, radius * scale, &arcs, None, scale);
+			self.atlas.layer = rasterize(side, radius * scale, &arcs, None, scale, Finish::new(1, p));
 			self.atlas.ring_key = Some(key);
 		}
 		blend_layer(
@@ -1516,7 +1821,7 @@ mod tests {
 		let users = t.add_node(root, "Users", 0, 0, now, Flags::IS_DIR);
 		let home = t.add_node(users, "dev", 0, 0, now, Flags::IS_DIR);
 		let work = t.add_node(home, "work", 0, 0, now, Flags::IS_DIR);
-		let modules = t.add_node(work, "node_modules", 0, 0, now, Flags::IS_DIR);
+		let modules = t.add_node(work, "__pycache__", 0, 0, now, Flags::IS_DIR);
 		t.add_node(work, "package.json", 100, 4096, now, Flags::default());
 		t.add_node(modules, "x.bin", 30 * GIB, 30 * GIB, now, Flags::default());
 		t.add_node(work, "video.mp4", 50 * GIB, 50 * GIB, now, Flags::default());
@@ -1637,8 +1942,55 @@ mod tests {
 	}
 
 	#[test]
+	fn disc_history_restores_selection_and_drops_abandoned_future() {
+		let mut d = Disc::default();
+		d.pick(Id(3));
+		d.navigate(Id(3));
+		d.pick(Id(4));
+		d.navigate(Id(4));
+		assert!(d.travel(false));
+		assert_eq!((d.root(), d.picked()), (Id(3), Some(Id(4))));
+		assert!(d.travel(true));
+		assert_eq!(d.root(), Id(4));
+		assert!(d.travel(false));
+		d.navigate(Id(5));
+		assert!(!d.travel(true));
+	}
+	#[test]
 	fn counts_are_grouped_by_thousands() {
 		assert_eq!([0, 999, 1000, 5_310_578].map(grouped), ["0", "999", "1,000", "5,310,578"]);
+	}
+
+	#[test]
+	fn finishes_distinguish_the_rim_without_changing_the_data_mask() {
+		for theme in [Theme::AnnularEclipse, Theme::LunarEclipse, Theme::MidnightSun] {
+			let p = Palette::for_theme(theme);
+			let arc = Arc2 {
+				r0: 40.,
+				r1: 69.,
+				from: 0.,
+				to: TAU / 4.,
+				color: p.blue,
+				alpha: 1.,
+				rim: None,
+			};
+			let [flat, dial, glass] =
+				[1, 2, 3].map(|tier| rasterize(220, 100., std::slice::from_ref(&arc), None, 1., Finish::new(tier, p)));
+			let mut marks = [0_usize; 3];
+			for (slot, layer) in [&flat, &dial, &glass].into_iter().enumerate() {
+				for (i, px) in layer.iter().enumerate() {
+					let r = (i as f32 % 220. - 109.5).hypot((i / 220) as f32 - 109.5);
+					if r > 100. && px[3] > 128 {
+						marks[slot] += 1;
+					}
+					if (41. ..68.).contains(&r) && matches!(flat[i][3], 0 | 255) {
+						assert_eq!(px[3] > 128, flat[i][3] > 128);
+					}
+				}
+			}
+			assert_eq!(marks[0], 0);
+			assert!(marks[1] > 100 && marks[2] > 2 * marks[1]);
+		}
 	}
 
 	#[test]
@@ -1652,7 +2004,14 @@ mod tests {
 			alpha: 1.,
 			rim: None,
 		};
-		let layer = rasterize(100, 45., &[arc], None, 1.);
+		let layer = rasterize(
+			100,
+			45.,
+			&[arc],
+			None,
+			1.,
+			Finish::new(1, Palette::for_theme(Theme::AnnularEclipse)),
+		);
 		let alpha = |x: usize, y: usize| layer[y * 100 + x][3];
 		assert_eq!(alpha(71, 29), 255);
 		assert_eq!((alpha(29, 29), alpha(50, 50), alpha(99, 0)), (0, 0, 0));

@@ -43,10 +43,35 @@ fn task(s: &str) -> Option<&str> {
 	let prefix = s.split_once(['-', '_', ' '])?.0;
 	(prefix.chars().count() >= 2 && prefix.chars().any(char::is_alphabetic) && rules::valid(prefix)).then_some(prefix)
 }
+// Only pair files in the same directory. Never infer equality from the stem.
+pub(super) fn companion(name: &str) -> Option<(&str, u8)> {
+	let (stem, ext) = name.rsplit_once('.')?;
+	let (stem, role) = match ext {
+		"cr2" | "cr3" | "dng" | "nef" | "arw" | "orf" | "raf" | "rw2" => (stem, 1),
+		"jpg" | "jpeg" | "png" | "webp" | "heic" => (stem, 2),
+		"mov" | "mkv" | "mp4" | "webm" | "avi" => (stem, 4),
+		"ass" | "vtt" | "srt" | "xmp" | "lrc" => (stem.strip_suffix(".ja").or_else(|| stem.strip_suffix(".en")).unwrap_or(stem), 8),
+		"msi" | "msix" | "exe" | "deb" | "rpm" => (stem, 16),
+		"pdf" | "txt" | "md" => (stem, 32),
+		_ => return None,
+	};
+	(rules::valid(stem) && stem.len() <= 150).then_some((stem, role))
+}
+pub(super) fn family(roles: u8) -> bool {
+	(roles & 0b101 != 0 && roles & 0b1010 != 0) || (roles & 2 != 0 && roles & 8 != 0) || (roles & 0b11_0000 == 0b11_0000)
+}
+#[test]
+fn companions_require_a_source_and_a_related_format() {
+	assert_eq!(companion("movie.ja.srt"), Some(("movie", 8)));
+	assert!(family(4 | 8) && family(1 | 2) && family(16 | 32));
+	assert!(!family(2) && !family(32 | 8));
+	assert!(companion("../unsafe.jpg").is_none());
+}
 pub(super) fn propose(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
 	let mut latest = HashMap::<String, Vec<u32>>::new();
 	let mut counts = HashMap::<String, usize>::new();
 	let mut dirs = HashSet::new();
+	let mut families = HashMap::<String, u8>::new();
 	let recipe = t.view.rule.recipe;
 	let mut saved = vec![];
 	if recipe == Recipe::Batch {
@@ -72,6 +97,11 @@ pub(super) fn propose(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> 
 		if d.dir(n) {
 			dirs.insert(name);
 			continue;
+		}
+		if recipe == Recipe::Related
+			&& let Some((stem, role)) = companion(&name)
+		{
+			*families.entry(stem.to_owned()).or_default() |= role;
 		}
 		if let Some((key, v)) = installer(&name) {
 			let value = latest.entry(key).or_default();
@@ -100,6 +130,9 @@ pub(super) fn propose(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> 
 					})
 					.map(|(s, _)| s.to_string())
 			}),
+			Recipe::Related => {
+				companion(&lower).and_then(|(key, _)| families.get(key).filter(|&&roles| family(roles)).map(|_| format!("Set - {key}")))
+			}
 			Recipe::Tasks => kind.and_then(|_| {
 				task(stem)
 					.filter(|key| counts.get(*key).copied().unwrap_or_default() >= 2)
@@ -128,6 +161,18 @@ pub(super) fn propose(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> 
 		} else {
 			t.skipped += 1;
 		}
+	}
+	if recipe == Recipe::Related {
+		let mut ready = HashMap::<PathBuf, u8>::new();
+		for item in t.moves.values() {
+			if let Some((_, role)) = companion(&item.from.file_name().unwrap_or_default().to_string_lossy().to_lowercase()) {
+				*ready.entry(item.to.parent().unwrap().to_owned()).or_default() |= role;
+			}
+		}
+		let before = t.rows.len();
+		t.moves.retain(|_, v| ready.get(v.to.parent().unwrap()).is_some_and(|&r| family(r)));
+		t.rows.retain(|n| t.moves.contains_key(n));
+		t.skipped += before - t.rows.len();
 	}
 	t.rows.sort_unstable_by(|a, b| t.moves[a].to.cmp(&t.moves[b].to));
 	Ok(())

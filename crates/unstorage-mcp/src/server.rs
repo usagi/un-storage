@@ -616,6 +616,7 @@ impl McpServer {
 				json!({
 					"rule_id": item.rule_id,
 					"trust_tier": item.tier.as_str(),
+					"guidance":item.guidance(tree).key(),
 					"kind": format!("{:?}", item.kind),
 					"path": item.path,
 					"allocated_bytes": item.allocated_bytes,

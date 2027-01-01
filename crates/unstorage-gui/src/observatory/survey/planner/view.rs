@@ -178,7 +178,7 @@ impl State {
 		if let Some(&(id, bytes)) = o.returned.get(self.planner.returned_index) {
 			let label = format!(
 				"{} ({}/{})   {}   {}",
-				tr("整理後に再び容量を使用", "Space used again"),
+				tr("再増加 · 保存先の設定を確認", "Grew again · check storage settings"),
 				self.planner.returned_index + 1,
 				o.returned.len(),
 				size(bytes),

@@ -12,8 +12,10 @@ pub mod ecosystem;
 pub mod export;
 pub mod forecast;
 pub mod lang;
+pub mod ownership;
 pub mod place;
 pub mod plan;
+pub mod protection;
 pub mod relief;
 pub mod snapshot;
 pub mod temp;
@@ -24,7 +26,7 @@ pub use basket::{
 pub use cargo_output::{CargoOutput, CargoProfile, analyze_cargo_output, foreign_in_build, foreign_in_selection};
 pub use diff::{DiffEntry, DiffKind, DiffOptions, SnapshotDiff, diff_trees};
 pub use discovery::{
-	DiscoveryInsight, DiscoveryOptions, InsightKind, KeptProfileReason, RustTargetTrimPlan, TrustTier, analyze_rust_target_trim,
+	DiscoveryInsight, DiscoveryOptions, Guidance, InsightKind, KeptProfileReason, RustTargetTrimPlan, TrustTier, analyze_rust_target_trim,
 	discover_insights,
 };
 pub use ecosystem::{
@@ -546,6 +548,7 @@ bitflags_lite! {
 		const IS_SENSITIVE_DIR = 1 << 7;
 		const IS_MANAGED_APP_BOUNDARY = 1 << 8;
 		const IS_PLAYER_DATA = 1 << 9;
+		const IS_OWNED = 1 << 11;
 		const CONTAINS_PLAYER_DATA = 1 << 10;
 	}
 }
@@ -641,8 +644,8 @@ pub struct ArenaTree {
 impl NodeFlags {
 	/// Whole-folder actions also cover every descendant. Siblings remain selectable.
 	#[must_use]
-	pub const fn covers_player_data(self) -> bool {
-		self.contains(Self::IS_PLAYER_DATA) || self.contains(Self::CONTAINS_PLAYER_DATA)
+	pub const fn covers_managed_data(self) -> bool {
+		self.contains(Self::IS_OWNED) || self.contains(Self::IS_PLAYER_DATA) || self.contains(Self::CONTAINS_PLAYER_DATA)
 	}
 }
 
@@ -662,13 +665,14 @@ impl ArenaTree {
 			(data_dir(parent) && (child.eq_ignore_ascii_case("PersistentData") || child.eq_ignore_ascii_case("StreamingAssets")))
 				|| (parent.eq_ignore_ascii_case("PersistentData") && child.eq_ignore_ascii_case("Bundles"))
 		}
+		self.guard_owned();
 		let parts = place::parts(&self.root_path);
 		let inside = parts.windows(2).any(|p| resources(p[0], p[1]))
 			|| parts.iter().take(parts.len().saturating_sub(1)).any(|part| player_cache(part));
 		let mut protected = inside;
 		for f in &mut self.flags {
 			f.0 &= !NodeFlags::CONTAINS_PLAYER_DATA.0;
-			protected |= f.contains(NodeFlags::IS_PLAYER_DATA);
+			protected |= f.covers_managed_data();
 		}
 		for idx in 0..self.len() {
 			if !self.flags[idx].contains(NodeFlags::IS_DIR) {
@@ -737,7 +741,7 @@ impl ArenaTree {
 		}
 		for idx in (0..self.len()).rev() {
 			let p = self.parent[idx];
-			if p.is_some() && self.flags[idx].covers_player_data() {
+			if p.is_some() && self.flags[idx].covers_managed_data() {
 				let f = &mut self.flags[p.0 as usize];
 				*f = f.union(NodeFlags::CONTAINS_PLAYER_DATA);
 			}

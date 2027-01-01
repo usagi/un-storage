@@ -100,6 +100,125 @@ fn layout(items: &[Tile], r: Bounds, visit: &mut impl FnMut(Tile, Bounds)) {
 	layout(&items[..mid], a, visit);
 	layout(&items[mid..], b, visit);
 }
+/// Interpolate once per scanline. Keep edges and the reflection anchored to
+/// the unclipped tile, even when only a small part of the map is visible.
+fn tile_face(c: &mut Canvas<'_>, tile: Bounds, tier: u8, base: u32, edge: u32, p: Palette, selected: bool) {
+	let short = tile.w.min(tile.h);
+	let rich = tier == 3 && short >= 36.;
+	let band = tier >= 2 && short >= 32.;
+	let header = mix_rgb(base, edge, 0.20);
+	let (pixels, stride, [left, top, right, bottom], scale) = c.pixels_mut();
+	let x0 = (tile.x * scale).round() as usize;
+	let x1 = (tile.right() * scale).round() as usize;
+	let y0 = (tile.y * scale).round() as usize;
+	let y1 = (tile.bottom() * scale).round() as usize;
+	let stroke = if short <= 6. {
+		0.
+	} else if selected {
+		2.5
+	} else if rich {
+		2.
+	} else {
+		1.
+	};
+	let inset = (stroke * scale).round() as usize;
+	let rail = if band { (4. * scale).round() as usize } else { inset };
+	let header_h = if band { (25. * scale).round() as usize } else { 0 };
+	let cut = (8. * scale).round() as usize;
+	let high = mix_rgb(base, edge, 0.22);
+	let low = mix_rgb(base, p.bg, 0.52);
+	let shine = mix_rgb(edge, 0x00ff_f7da, 0.38);
+	for y in y0.max(top)..y1.min(bottom) {
+		let dy = y - y0;
+		let remaining = y1 - y - 1;
+		let bevel = if rich { cut.saturating_sub(dy.min(remaining)) } else { 0 };
+		let l = x0 + bevel;
+		let r = x1.saturating_sub(bevel);
+		if l.max(left) >= r.min(right) {
+			continue;
+		}
+		let row = &mut pixels[y * stride..(y + 1) * stride];
+		let mut fill = |a: usize, b: usize, color| {
+			let a = a.max(left);
+			let b = b.min(right);
+			if a < b {
+				row[a..b].fill(color);
+			}
+		};
+		let t = dy as f32 / (y1 - y0) as f32;
+		if !rich {
+			if dy.min(remaining) < inset {
+				fill(l, r, edge);
+			} else {
+				let a = (l + rail).min(r);
+				let b = r.saturating_sub(inset).max(a);
+				fill(l, a, edge);
+				fill(a, b, if dy < header_h { header } else { base });
+				fill(b, r, edge);
+			}
+			continue;
+		}
+		let metal = mix_rgb(shine, edge, t);
+		if dy.min(remaining) < inset {
+			fill(l, r, metal);
+			continue;
+		}
+		let band = if bevel == 0 { inset } else { inset * 2 };
+		let a = (l + band).min(r);
+		let b = r.saturating_sub(band).max(a);
+		fill(l, a, metal);
+		fill(b, r, edge);
+		let body = mix_rgb(high, low, t);
+		let split = (x0 + ((x1 - x0) as f32 * (0.86 - 0.68 * t)) as usize).clamp(a, b);
+		let glint_end = (split + (x1 - x0) / 11).min(b);
+		fill(a, split, body);
+		fill(split, glint_end, mix_rgb(body, shine, 0.14));
+		fill(glint_end, b, mix_rgb(body, edge, 0.10));
+	}
+	if rich && selected {
+		draw::draw_four_point_star(c, tile.right() - 10., tile.y + 10., 8., 2.4, p.accent, 1.);
+	}
+}
+
+fn capacity(c: &mut Canvas<'_>, tile: Bounds, tier: u8, part: u64, total: u64, color: u32, p: Palette) {
+	let ratio = part as f32 / total as f32;
+	let label = draw::share(part, total);
+	if tier == 3 && tile.w > 145. && tile.h > 158. {
+		let x = tile.x + 52.;
+		let y = tile.bottom() - 52.;
+		c.circle(x, y, 34., p.panel, 0.8, 0.);
+		c.circle(x, y, 34., p.edge_hi, 1., 2.);
+		super::disc::trace(c, (x, y), 34., 0. ..std::f32::consts::TAU * ratio, 4., color);
+		text(c, x - 32., y - 11., 64., 14., p.ink, label, 0.5);
+	} else {
+		let y = tile.bottom() - 11.;
+		let width = tile.w - 24.;
+		text(c, tile.x + 12., y - 27., width, 15., p.ink, label, 0.);
+		c.rect(area(tile.x + 12., y, width, 4.), 0., p.panel, 0.);
+		c.rect(area(tile.x + 12., y, width * ratio, 4.), 0., color, 0.);
+	}
+}
+
+fn engrave_kind(c: &mut Canvas<'_>, tile: Bounds, folder: bool, ink: u32) {
+	let x = tile.right() - 50.;
+	let y = tile.bottom() - 40.;
+	let points: &[[f32; 2]] = if folder {
+		&[[0., 0.], [13., 0.], [18., 5.], [36., 5.], [36., 26.], [0., 26.]]
+	} else {
+		&[[8., -4.], [23., -4.], [31., 4.], [31., 26.], [8., 26.]]
+	};
+	for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+		c.line(x + a[0], y + a[1], x + b[0], y + b[1], 2., ink, 0.20);
+	}
+	if folder {
+		c.line(x, y + 10., x + 36., y + 10., 2., ink, 0.20);
+	} else {
+		for offset in [9., 15.] {
+			c.line(x + 13., y + offset, x + 26., y + offset, 2., ink, 0.20);
+		}
+	}
+}
+
 impl State {
 	pub(super) fn map_buttons(&mut self, c: &mut Canvas<'_>, r: Bounds, p: Palette) {
 		let half = (r.w - 6.) / 2.;
@@ -164,6 +283,7 @@ impl State {
 				0.5,
 			);
 		}
+		let total = items.iter().fold(0_u64, |sum, t| sum.saturating_add(t.weight));
 		layout(&items, plot, &mut |item, b| {
 			let tile = area(b.x + 1., b.y + 1., (b.w - 2.).max(0.), (b.h - 2.).max(0.));
 			if tile.w < 1. || tile.h < 1. {
@@ -220,45 +340,63 @@ impl State {
 			let staged = self.basket_exact.contains_key(&n);
 			let protected = d.t.is_protected_or_inside_protected(n);
 			let name = d.name(n);
-			let label = if staged {
-				format!("✓ {name}")
-			} else if protected {
-				format!("◇ {name}")
-			} else {
-				name.to_owned()
-			};
 			if hot {
 				caption = Some(format!("{}   {}", size(item.weight), d.path(n)));
 			}
 			self.hits.push((tile, action));
-			c.rect(tile, 4., mix_rgb(p.panel, color, if hot || selected { 0.42 } else { 0.20 }), 0.);
-			if tile.w > 6. && tile.h > 6. {
-				c.rect(
-					tile,
-					4.,
-					if selected {
-						p.accent
-					} else if staged {
-						p.mint
-					} else {
-						color
-					},
-					if selected { 2.5 } else { 1. },
-				);
+			let tier = self.visual_tier;
+			let edge = if selected {
+				p.accent
+			} else if staged {
+				p.mint
+			} else {
+				color
+			};
+			let base = mix_rgb(
+				p.panel,
+				color,
+				if hot {
+					0.46
+				} else if selected {
+					0.36
+				} else {
+					0.20
+				},
+			);
+			tile_face(c, tile, tier, base, edge, p, selected);
+			if tier >= 2 && tile.w > 96. && tile.h > if d.earlier.is_some() { 112. } else { 94. } {
+				capacity(c, tile, tier, item.weight, total, edge, p);
+			}
+			if tier == 3 && tile.w > 172. && tile.h > 158. {
+				engrave_kind(c, tile, d.dir(n), p.ink);
 			}
 			if tile.w > 48. && tile.h > 23. {
-				let width = tile.w - 14.;
-				let fitted = fit_path_middle(c, &label, 13., width);
-				text(c, tile.x + 7., tile.y + 4., width, 13., p.ink, fitted, 0.);
-				if tile.h > 44. {
-					text(c, tile.x + 7., tile.y + 23., width, 12., p.ink, size(item.weight), 0.);
+				let pad = if tile.w < 80. {
+					4.
+				} else if tier >= 2 && tile.h >= 32. {
+					10.
+				} else {
+					7.
+				};
+				let title_pt = if tier >= 2 && tile.w > 160. && tile.h > 120. { 16. } else { 13. };
+				let width = tile.w - 2. * pad;
+				let label = match (staged, protected) {
+					(true, _) => std::borrow::Cow::Owned(format!("✓ {name}")),
+					(_, true) => std::borrow::Cow::Owned(format!("◇ {name}")),
+					_ => std::borrow::Cow::Borrowed(name),
+				};
+				let title_width = width - if tier == 3 && selected && tile.h >= 36. { 10. } else { 0. };
+				let fitted = fit_path_middle(c, &label, title_pt, title_width);
+				text(c, tile.x + pad, tile.y + 2., title_width, title_pt, p.ink, fitted, 0.);
+				if tile.h > 45. {
+					text(c, tile.x + pad, tile.y + 25., width, 12., p.ink, size(item.weight), 0.);
 				}
 				if tile.h > 68. && d.earlier.is_some() {
-					text(c, tile.x + 7., tile.y + 43., width, 12., p.ink, draw::signed(d.delta(n)), 0.);
+					text(c, tile.x + pad, tile.y + 43., width, 12., p.ink, draw::signed(d.delta(n)), 0.);
 				}
 			}
 		});
-		let label = caption.unwrap_or_else(|| match self.atlas.color {
+		let mut label = caption.unwrap_or_else(|| match self.atlas.color {
 			1 => tr("緑 7日以内 · 青 90日以内 · 金 1年以内", "Green ≤7d · Blue ≤90d · Gold ≤1y").into(),
 			2 if d.earlier.is_none() => tr("比較用の記録なし", "No earlier scan").into(),
 			2 => tr("赤 増加 · 緑 減少", "Red increased · Green decreased").into(),
@@ -268,6 +406,10 @@ impl State {
 			)
 			.into(),
 		});
+		if self.visual_tier >= 2 && total > 0 {
+			let summary = format!("{} {}  ·  ", tr("合計", "Total"), size(total));
+			label.insert_str(0, &summary);
+		}
 		let label = fit_path_middle(c, &label, 12., r.w);
 		text(c, r.x, r.bottom() - 23., r.w, 12., p.dim, label, 0.5);
 		self.atlas.items = items;
@@ -276,6 +418,31 @@ impl State {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn tile_finishes_are_distinct_and_respect_the_clip() {
+		for theme in [Theme::AnnularEclipse, Theme::LunarEclipse, Theme::MidnightSun] {
+			let p = Palette::for_theme(theme);
+			let render = |tier, clip| {
+				let mut fonts = Fonts::empty();
+				let mut pixels = vec![0; 180 * 144];
+				let mut c = Canvas::new(&mut pixels, 180, 1.5, &mut fonts).unwrap();
+				c.clipped(clip, |c| tile_face(c, area(4., 4., 110., 88.), tier, p.panel, p.blue, p, false))
+					.unwrap();
+				pixels
+			};
+			let [flat, standard, rich] = [1, 2, 3].map(|tier| render(tier, area(0., 0., 120., 96.)));
+			for (a, b) in [(&flat, &standard), (&standard, &rich), (&flat, &rich)] {
+				assert!(a.iter().zip(b).filter(|(x, y)| x != y).count() > 3000);
+			}
+			for (tier, whole) in [(1, flat), (2, standard), (3, rich)] {
+				let clipped = render(tier, area(20., 12., 60., 45.));
+				for (i, pixel) in clipped.into_iter().enumerate() {
+					let inside = (30..120).contains(&(i % 180)) && (18..86).contains(&(i / 180));
+					assert_eq!(pixel, if inside { whole[i] } else { 0 });
+				}
+			}
+		}
+	}
 	#[test]
 	fn conserves_area_and_aggregates() {
 		let entries = largest((1..=1000).map(Id), |n| u64::from(n.0));

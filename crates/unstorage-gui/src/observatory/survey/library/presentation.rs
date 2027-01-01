@@ -553,7 +553,12 @@ impl State {
 			} else if let Mode::Period(basis) = mode {
 				self.draw_period(c, w, p, basis);
 			} else if preview || duplicates {
-				let hint = if duplicates {
+				let hint = if duplicates && !self.files.current.same_folders.is_empty() {
+					tr(
+						"＝ は直下の全ファイル名と内容が一致するフォルダーです。バックアップは残してください。",
+						"= means all direct filenames and contents match. Preserve intentional backups.",
+					)
+				} else if duplicates {
 					tr(
 						"同じ番号は内容一致　　残す物を確認してからバスケットへ",
 						"Matching contents share a number. Choose what to keep before staging.",
@@ -569,7 +574,13 @@ impl State {
 					190.,
 					12.,
 					p.dim,
-					format!("{} {}", tr("対象外", "Skipped"), self.files.current.skipped),
+					format!(
+						"{} {} · {} {}",
+						tr("対象外", "Skipped"),
+						self.files.current.skipped,
+						tr("リンク", "Links"),
+						self.files.current.linked
+					),
 					1.,
 				);
 			}
@@ -689,7 +700,11 @@ impl State {
 						70.,
 						13.,
 						if group % 2 == 0 { p.blue } else { p.mint },
-						format!("#{group}"),
+						if self.files.current.same_folders.contains(&parent(d, n)) {
+							format!("#{group} =")
+						} else {
+							format!("#{group}")
+						},
 						0.,
 					);
 					text(c, left + 74., y + 4., 110., 13., p.ink, size(d.t.logical_bytes[n.0 as usize]), 1.);

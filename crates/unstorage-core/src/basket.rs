@@ -121,6 +121,12 @@ impl CleanupBasket {
 		if idx >= tree.len() {
 			return Err("Candidate NodeId is out of bounds for this ArenaTree.");
 		}
+		if crate::protection::Protection::load().blocks(
+			std::path::Path::new(&tree.node_path(candidate.node)),
+			matches!(candidate.action, PlannedAction::MoveToArchive { .. }),
+		) {
+			return Err("Blocked by user protection settings.");
+		}
 		if tree.is_protected_or_inside_protected(candidate.node) {
 			return Err("Refusing to stage protected system or VCS (.git) node.");
 		}
@@ -297,8 +303,8 @@ impl CleanupBasket {
 /// # Errors
 /// Returns why it has to stay.
 pub fn check_whole(tree: &ArenaTree, node: NodeId) -> Result<(), &'static str> {
-	if tree.flags.get(node.0 as usize).is_some_and(|f| f.covers_player_data()) {
-		return Err("Refusing: game data may be required to run the application.");
+	if tree.flags.get(node.0 as usize).is_some_and(|f| f.covers_managed_data()) {
+		return Err("Refusing: selection includes protected application or personal data.");
 	}
 	if tree.is_virtual_guest_node(node) {
 		return Ok(());
@@ -327,6 +333,9 @@ pub fn check_external_proposal(tree: &ArenaTree, node: NodeId, action: &PlannedA
 	if idx >= tree.len() {
 		return Err("Candidate NodeId is out of bounds for this ArenaTree.");
 	}
+	if crate::protection::Protection::load().blocks(std::path::Path::new(&tree.node_path(node)), false) {
+		return Err("Blocked by user protection settings.");
+	}
 	match action {
 		PlannedAction::CompactVhdxSlack => {
 			return if tree.category[idx] == ReclaimCategory::VirtualDiskSlack {
@@ -352,7 +361,7 @@ pub fn check_external_proposal(tree: &ArenaTree, node: NodeId, action: &PlannedA
 	if tree.is_protected_or_inside_protected(node) {
 		return Err("Refusing to stage protected system or VCS (.git) node.");
 	}
-	if tree.flags[idx].covers_player_data()
+	if tree.flags[idx].covers_managed_data()
 		|| tree.flags[idx].contains(NodeFlags::ACCESS_DENIED)
 		|| tree.flags[idx].contains(NodeFlags::IS_MANAGED_APP_BOUNDARY)
 	{

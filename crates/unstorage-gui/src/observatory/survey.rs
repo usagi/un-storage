@@ -228,6 +228,7 @@ enum Action {
 	StageWhole(Id),
 	DirectDeleteSingle(Id),
 	StageArchive(Id),
+	Protect(Id, Option<unstorage_core::protection::Rule>),
 	RevealNodeOs(Id),
 	EditArchiveDest,
 	Unstage(Id),
@@ -474,8 +475,9 @@ pub(super) struct State {
 	// Expressive richness tier (1 = Simple, 2 = Middle, 3 = Rich) and cached atmosphere buffer
 	visual_tier: u8,
 	cache_atmosphere: bool,
+	tier_previews: disc::Previews,
 	atmo_cache: Vec<u32>,
-	atmo_key: (usize, usize, Theme, u8),
+	atmo_key: (usize, usize, Theme, u8, u32),
 }
 
 impl Default for State {
@@ -581,8 +583,9 @@ impl Default for State {
 
 			visual_tier: 3,
 			cache_atmosphere: true,
+			tier_previews: disc::Previews::default(),
 			atmo_cache: Vec::new(),
-			atmo_key: (0, 0, Theme::AnnularEclipse, 0),
+			atmo_key: (0, 0, Theme::AnnularEclipse, 0, 0),
 		}
 	}
 }
@@ -1105,7 +1108,7 @@ impl State {
 		if id == Id(0)
 			|| d.hidden[idx]
 			|| d.t.flags[idx].contains(Flags::ACCESS_DENIED)
-			|| d.t.flags[idx].covers_player_data()
+			|| d.t.flags[idx].covers_managed_data()
 			|| d.t.flags[idx].contains(Flags::IS_MANAGED_APP_BOUNDARY)
 			|| d.t.is_protected_or_inside_protected(id)
 		{
@@ -2749,6 +2752,31 @@ impl State {
 			self.context_menu = None;
 		}
 		match a {
+			Action::Protect(id, next) => {
+				let Some(d) = self.data.clone() else {
+					return;
+				};
+				if d.t.is_virtual_guest_node(id) {
+					return;
+				}
+				let raw = d.path(id);
+				let path = Path::new(&raw);
+				match unstorage_core::protection::Protection::set(path, d.protection.exact(path), next) {
+					Ok(_) => {
+						self.unstage_overlapping(&d, id);
+						self.data = Some(d.with_recomputed_insights(self.exclude_dot_dirs));
+						self.selected_insight = None;
+						self.insights_offset = 0;
+						self.refresh_basket_visuals();
+						self.notice = library::tr(
+							"保護設定を保存し、重なる予定を解除しました",
+							"Protection saved. Overlapping plans cleared.",
+						)
+						.into();
+					}
+					Err(e) => self.notice = format!("{} · {e}", library::tr("保護を変更できません", "Cannot change protection")),
+				}
+			}
 			Action::Purpose(goal) => {
 				if self.data.is_none() {
 					self.purpose = if self.purpose == Some(goal) { None } else { Some(goal) };
@@ -2835,7 +2863,7 @@ impl State {
 						self.active_tab = WorkspaceTab::Disk;
 						self.disc.show_growth(false);
 					}
-					self.disc.open(id);
+					self.disc.navigate(id);
 					self.hover = None;
 				}
 			}
@@ -3096,7 +3124,9 @@ impl State {
 			Back => match self.active_tab {
 				WorkspaceTab::Disk => {
 					if let Some(d) = self.data.clone() {
-						self.disc.up(&d);
+						if !self.disc.travel(false) {
+							self.disc.up(&d);
+						}
 						self.hover = None;
 					}
 				}
