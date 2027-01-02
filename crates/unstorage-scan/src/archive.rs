@@ -225,6 +225,7 @@ fn state(path: &Path, meta: &fs::Metadata) -> Result<State, String> {
 #[cfg(unix)]
 fn fill(output: &mut fs::File, source: &Path, _: &Path, meta: &fs::Metadata) -> std::io::Result<u64> {
 	let count = std::io::copy(&mut fs::File::open(source)?, output)?;
+	output.set_modified(meta.modified()?)?;
 	output.set_permissions(meta.permissions())?;
 	output.sync_all()?;
 	Ok(count)
@@ -262,6 +263,11 @@ pub(crate) fn number(path: &Path, _: &fs::Metadata) -> Option<u64> {
 /// The number of a file or folder on its drive, and how many names it has.
 #[cfg(windows)]
 pub(crate) fn identity(path: &Path) -> Option<(u64, u64)> {
+	object_identity(path).map(|(_, id, links)| (id, links))
+}
+
+#[cfg(windows)]
+pub(crate) fn object_identity(path: &Path) -> Option<(u64, u64, u64)> {
 	use std::os::windows::fs::OpenOptionsExt;
 	const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 	const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -273,7 +279,7 @@ pub(crate) fn identity(path: &Path) -> Option<(u64, u64)> {
 		.open(path)
 		.ok()?;
 	let info = winapi_util::file::information(&file).ok()?;
-	Some((info.file_index(), info.number_of_links()))
+	Some((info.volume_serial_number(), info.file_index(), info.number_of_links()))
 }
 
 fn count(path: &Path) -> Result<usize, String> {

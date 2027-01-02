@@ -24,6 +24,8 @@ pub(super) struct Board {
 	pub large: bool,
 	pub compare: Vec<Id>,
 	pub zoom: u32,
+	focus: Option<(f32, f32)>,
+	panned: bool,
 	pub skipped: usize,
 	pub decoder: bool,
 }
@@ -323,7 +325,12 @@ impl State {
 		let b = &mut self.files.current.board;
 		match cmd {
 			Cmd::Scale => b.large = !b.large,
-			Cmd::Zoom => b.zoom = (b.zoom + 1) % 3,
+			Cmd::Zoom => {
+				b.zoom = (b.zoom + 1) % 3;
+				if b.zoom == 0 {
+					b.focus = None;
+				}
+			}
 			Cmd::Inspect => {
 				if b.compare.is_empty() {
 					let mut ids: Vec<_> = self
@@ -345,6 +352,7 @@ impl State {
 					self.files.token = Arc::new(());
 					b.compare.clear();
 					b.zoom = 0;
+					b.focus = None;
 				}
 			}
 			Cmd::Page(delta) => {
@@ -381,6 +389,37 @@ impl State {
 }
 
 impl State {
+	pub(in crate::observatory::survey) fn focus_frame(&mut self, index: usize, x: f32, y: f32, drag: bool) {
+		let Some(&(rect, Action::Files(Cmd::Focus(hit)))) = self.hits.get(index) else {
+			return;
+		};
+		let b = &mut self.files.current.board;
+		if hit != index || b.compare.is_empty() || rect.w <= 0. || rect.h <= 0. {
+			return;
+		}
+		if !drag && b.panned {
+			return;
+		}
+		if drag && (b.zoom == 0 || (x == 0. && y == 0.)) {
+			return;
+		}
+		let scale = (1 << b.zoom) as f32;
+		let (cx, cy) = b.focus.unwrap_or((0.5, 0.5));
+		let offset = |at: f32, start: f32, width: f32| if drag { -at / width } else { (at - start) / width - 0.5 };
+		if !drag {
+			b.zoom = (b.zoom + 1).min(2);
+		}
+		let limit = 0.5 / (1 << b.zoom) as f32;
+		let clamp = |v: f32| v.clamp(limit, 1. - limit);
+		b.focus = Some((
+			clamp(cx + offset(x, rect.x, rect.w) / scale),
+			clamp(cy + offset(y, rect.y, rect.h) / scale),
+		));
+		b.panned = drag;
+	}
+	pub(in crate::observatory::survey) fn begin_pan(&mut self) {
+		self.files.current.board.panned = false;
+	}
 	pub(super) fn draw_board(&mut self, c: &mut Canvas<'_>, w: f32, bottom: f32, d: &Data, lens: Lens, p: Palette) {
 		let root = self.files.root();
 		let comparing = !self.files.current.board.compare.is_empty();
@@ -482,8 +521,8 @@ impl State {
 		}
 		if comparing {
 			info = tr(
-				"中央を同じ倍率で比較 · 一覧で選び直せます",
-				"Shared center zoom · Return to grid to change selection",
+				"画像をクリックして同じ位置を拡大 · ドラッグで一緒に移動",
+				"Click a detail to zoom together · Drag to pan both views",
 			)
 			.into();
 		}
@@ -545,7 +584,11 @@ impl State {
 					let fw = (r.w - 12.) / item.frames.len() as f32;
 					for (j, img) in item.frames.iter().enumerate() {
 						let frame = area(r.x + 6. + j as f32 * fw, r.y + 4., fw - 2., y - r.y - 6.);
-						blit(c, img, frame, if comparing { zoom } else { 0 });
+						if let Some(hit) = blit(c, img, frame, if comparing { zoom } else { 0 }, b.focus)
+							&& comparing
+						{
+							self.hits.push((hit, Action::Files(Cmd::Focus(self.hits.len()))));
+						}
 					}
 				} else {
 					meta = tr("プレビュー不可", "No preview").into();
@@ -577,10 +620,10 @@ impl State {
 		}
 	}
 }
-fn blit(c: &mut Canvas<'_>, img: &RgbaImage, r: Bounds, zoom: u32) {
+fn blit(c: &mut Canvas<'_>, img: &RgbaImage, r: Bounds, zoom: u32, focus: Option<(f32, f32)>) -> Option<Bounds> {
 	let (w, h) = (img.width() >> zoom, img.height() >> zoom);
 	if w == 0 || h == 0 {
-		return;
+		return None;
 	}
 	let scale = (r.w / w as f32).min(r.h / h as f32);
 	let (tw, th) = (w as f32 * scale, h as f32 * scale);
@@ -589,8 +632,33 @@ fn blit(c: &mut Canvas<'_>, img: &RgbaImage, r: Bounds, zoom: u32) {
 	let src = if zoom == 0 {
 		img
 	} else {
-		crop = image::imageops::crop_imm(img, (img.width() - w) / 2, (img.height() - h) / 2, w, h).to_image();
+		let (x, y) = focus.unwrap_or((0.5, 0.5));
+		let origin = |at: f32, total: u32, visible: u32| ((at * total as f32) as u32).saturating_sub(visible / 2).min(total - visible);
+		crop = image::imageops::crop_imm(img, origin(x, img.width(), w), origin(y, img.height(), h), w, h).to_image();
 		&crop
 	};
 	let _ = c.blit_rgba(src.as_raw(), w as usize, h as usize, dst, 255);
+	Some(dst)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	#[test]
+	fn zoom_and_pan_share_the_same_normalized_focus() {
+		let mut s = State::default();
+		s.files.current.board.compare = vec![Id(1), Id(2)];
+		s.hits.push((area(20., 20., 200., 100.), Action::Files(Cmd::Focus(0))));
+		s.focus_frame(0, 170., 45., false);
+		assert_eq!(s.files.current.board.focus, Some((0.75, 0.25)));
+		s.focus_frame(0, 100., -50., true);
+		s.focus_frame(0, 120., 70., false);
+		assert_eq!(s.files.current.board.focus, Some((0.5, 0.5)));
+		assert_eq!(s.files.current.board.zoom, 1);
+		s.begin_pan();
+		s.focus_frame(0, 220., 120., false);
+		assert_eq!(s.files.current.board.zoom, 2);
+		s.board_action(Cmd::Zoom);
+		assert_eq!(s.files.current.board.focus, None);
+	}
 }

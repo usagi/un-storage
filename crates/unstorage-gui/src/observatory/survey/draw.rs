@@ -701,6 +701,13 @@ impl State {
 		} else if let Some(edit) = self.editing {
 			let (go_lbl, hint) = match edit {
 				Scan => (i18n::msg(Msg::EditScanBtn), i18n::msg(Msg::EditScanHint)),
+				Action::Files(super::library::Cmd::Zip) => (
+					super::library::tr("照合", "Compare"),
+					super::library::tr(
+						"このフォルダーと照合する ZIP の絶対パス（展開・書き込みなし）",
+						"Absolute ZIP path to compare with this folder without extracting files",
+					),
+				),
 				Action::Files(super::library::Cmd::Reference) => {
 					if i18n::is_ja() {
 						("内容を照合", "残すフォルダーの絶対パス（配下の同サイズのファイルを読みます）")
@@ -708,6 +715,10 @@ impl State {
 						("Compare", "Absolute folder path to keep. Reads same-size files recursively.")
 					}
 				}
+				Action::Files(super::library::Cmd::Bench(_)) => (
+					super::library::tr("変更", "Set folder"),
+					super::library::tr("既存フォルダーの絶対パス", "Full path of existing folder"),
+				),
 				Action::Files(super::library::Cmd::Named) => {
 					if i18n::is_ja() {
 						("プレビュー", "サブフォルダー名 | *.pdf")

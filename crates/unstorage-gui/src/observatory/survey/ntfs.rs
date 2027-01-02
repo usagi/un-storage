@@ -15,6 +15,37 @@ impl State {
 	}
 }
 
+fn refresh_branches(d: &Data, m: &Meter, exclude: bool, paths: &[PathBuf]) -> Result<(Arc<Data>, String), String> {
+	if paths.len() > 32 {
+		return Err("too many branches".into());
+	}
+	let mut parts = Vec::new();
+	for relative in paths {
+		m.check()?;
+		let path = Path::new(&d.t.root_path).join(relative);
+		let id = d.t.resolve_subpath(path.to_str().ok_or("invalid name")?).ok_or("missing folder")?;
+		if id == Id(0)
+			|| !d.dir(id)
+			|| d.hidden[id.0 as usize]
+			|| Path::new(&d.path(id)) != path
+			|| d.t.is_virtual_guest_node(id)
+			|| d.t.flags[id.0 as usize].contains(Flags::IS_VIRTUAL_FS_MOUNT)
+		{
+			return Err("scope changed".into());
+		}
+		if paths.len() == 1 {
+			return Ok((library::refresh(d, id, m, exclude)?.0, d.name(id).to_owned()));
+		}
+		plain_folder(&path)?;
+		parts.push((id, data::open_any_target(&path, m, FileTableUse::Never)?));
+	}
+	let branches: Vec<_> = parts.iter().map(|(id, tree)| (*id, tree)).collect();
+	let (tree, _) = library::merge_branches(&d.t, &branches, m)?;
+	drop(parts);
+	let fresh = Data::new_with_options(Arc::new(tree), Some(&d.t), m, exclude)?;
+	Ok((Arc::new(fresh), paths.len().to_string()))
+}
+
 fn refresh(d: &Data, m: &Meter, exclude: bool) -> Result<Output, String> {
 	let root = Path::new(&d.t.root_path);
 	plain_folder(root)?;
@@ -31,28 +62,21 @@ fn refresh(d: &Data, m: &Meter, exclude: bool) -> Result<Output, String> {
 	if let Some(cursor) = d.cursor
 		&& let Ok((next, branch)) = cursor.changed(root, folders, || m.scan.cancelled.load(Relaxed))
 	{
-		let Some(relative) = branch else {
+		if branch.is_empty() {
 			return Ok(Output::Journal(
 				None,
 				Some(next),
 				tr("NTFS · 対象内の変更記録なし", "NTFS · No recorded changes in this location").into(),
 			));
-		};
-		if !relative.as_os_str().is_empty()
-			&& let Some(path) = root.join(relative).to_str()
-			&& let Some(id) = d.t.resolve_subpath(path)
-			&& id != Id(0)
-			&& d.dir(id)
-			&& !d.hidden[id.0 as usize]
-			&& Path::new(&d.path(id)) == Path::new(path)
-			&& let Ok((fresh, _)) = library::refresh(d, id, m, exclude)
+		}
+		if let Ok((fresh, label)) = refresh_branches(d, m, exclude, &branch)
 			&& fresh.denied <= d.denied
 		{
 			m.check()?;
 			return Ok(Output::Journal(
 				Some(fresh),
 				Some(next),
-				format!("NTFS · {}  {}", tr("差分更新", "Updated branch"), d.name(id)),
+				format!("NTFS · {}  {}", tr("差分更新", "Updated branches"), label),
 			));
 		}
 	}

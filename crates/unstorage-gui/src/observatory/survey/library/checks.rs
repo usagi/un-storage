@@ -144,6 +144,12 @@ fn organize_compare_refresh_and_undo() {
 	reference.reference = Some(external.clone());
 	let matched = build(&d, reference, &[], &m).unwrap();
 	assert_eq!(matched.rows.len(), 2);
+	assert!(
+		matched
+			.overlap
+			.as_ref()
+			.is_some_and(|summary| summary.contains("2/5") && summary.contains("1/1"))
+	);
 	let mut across = State {
 		data: Some(d.clone()),
 		..State::default()
@@ -164,6 +170,23 @@ fn organize_compare_refresh_and_undo() {
 	let named = build(&d, rule, &[], &m).unwrap();
 	assert_eq!(named.moves.len(), 1);
 	assert!(named.moves.values().all(|v| v.to == folder.join("Travel/a.JPG")));
+	let row = &named.moves[&named.rows[0]];
+	let saved = ((row.from.clone(), row.to.clone(), row.mark.record()), true);
+	let make = || Table {
+		view: view(Mode::Arrange),
+		..Table::default()
+	};
+	let mut draft = make();
+	journal::restore_rows(&d, &mut draft, &m, vec![saved.clone()]).unwrap();
+	assert!(draft.deferred.contains(&named.rows[0]));
+	assert_eq!(draft.moves[&named.rows[0]].to, row.to);
+	assert!(journal::restore_rows(&d, &mut make(), &m, vec![saved.clone(), saved.clone()]).is_err());
+	let mut modified_row = saved.clone();
+	modified_row.0.2.2 += 1;
+	assert!(journal::restore_rows(&d, &mut make(), &m, vec![modified_row]).is_err());
+	let mut redirected = saved;
+	redirected.0.1 = base.join("unscanned/file.jpg");
+	assert!(journal::restore_rows(&d, &mut make(), &m, vec![redirected]).is_err());
 	let mut date = view(Mode::Arrange);
 	date.rule.recipe = Recipe::Month;
 	let monthly = build(&d, date, &[], &m).unwrap();
@@ -424,6 +447,11 @@ fn related_sets_and_equal_directories_do_not_select_files() {
 		fs::create_dir(dir.join(folder)).unwrap();
 		fs::write(dir.join(folder).join("copy.jpg"), b"match").unwrap();
 	}
+	for sub in ["first/nested", "second/nested", "partial/nested"] {
+		fs::create_dir_all(dir.join(sub)).unwrap();
+		fs::write(dir.join(sub).join("photo.jpg"), b"nested").unwrap();
+	}
+	fs::write(dir.join("partial/extra.jpg"), b"unique").unwrap();
 	for name in ["c/more", "raw.nef", "raw.jpg", "video.mkv", "video.ja.srt", "lone.xmp"] {
 		fs::write(dir.join(name), name).unwrap();
 	}
@@ -440,8 +468,9 @@ fn related_sets_and_equal_directories_do_not_select_files() {
 		&m,
 	)
 	.unwrap();
-	assert_eq!(duplicates.same_folders.len(), 2);
-	assert!(duplicates.same_folders.iter().all(|&n| matches!(d.name(n), "a" | "b")));
+	let mut matched: Vec<_> = duplicates.same_folders.iter().map(|&n| d.name(n)).collect();
+	matched.sort_unstable();
+	assert_eq!(matched, ["a", "b", "first", "nested", "nested", "nested", "second"]);
 	let sets = build(
 		&d,
 		View {
@@ -458,6 +487,37 @@ fn related_sets_and_equal_directories_do_not_select_files() {
 	.unwrap();
 	assert_eq!(sets.moves.len(), 4);
 	assert!(sets.moves.values().all(|v| v.from.is_file() && !v.to.exists()));
+	let first = sets.rows[0];
+	let other = *sets
+		.rows
+		.iter()
+		.find(|id| sets.moves[id].to.parent() != sets.moves[&first].to.parent())
+		.unwrap();
+	let mut files = Files {
+		current: sets,
+		..Files::default()
+	};
+	files.excluded.insert(other);
+	assert!(files.redirect_row(first, other).is_err());
+	files.excluded.clear();
+	files.redirect_row(first, other).unwrap();
+	assert!(
+		files
+			.current
+			.moves
+			.values()
+			.all(|v| v.to.parent() == files.current.moves[&other].to.parent())
+	);
+	assert_eq!(files.current.moves[&first].to.parent(), files.current.moves[&other].to.parent());
+	assert!(files.current.moves[&first].from.is_file());
+	assert!(!files.current.moves[&first].to.exists());
+	let rows = files.current.rows.clone();
+	files.number_rows(&d, &rows).unwrap();
+	let item = &files.current.moves[&first];
+	assert_eq!(item.from.extension(), item.to.extension());
+	assert!(item.to.file_stem().unwrap().to_str().unwrap().ends_with("-0001"));
+	assert!(item.from.is_file());
+	assert!(!item.to.exists());
 	fs::remove_dir_all(dir).unwrap();
 }
 #[test]
@@ -608,7 +668,7 @@ fn daily_and_media_views_are_review_only() {
 		table.has_history = true;
 		state.accept_files(ResultView::new(table, 0));
 		let mut pixels = vec![0; 1080 * 620];
-		for step in 0..5 {
+		for step in 0..8 {
 			match step {
 				1 => {
 					state.selection.many.extend(state.rows.iter().take(4));
@@ -617,6 +677,12 @@ fn daily_and_media_views_are_review_only() {
 				2 => state.files.panel = Some(Cmd::Preview),
 				3 => state.accept_files(ResultView::new(downloads_for_layout(&data, &m), 0)),
 				4 => state.files.panel = Some(Cmd::Tree(0)),
+				5 => {
+					state.files.panel = None;
+					state.files.current.has_history = true;
+				}
+				6 => state.files.panel = Some(Cmd::Bench(bench::Op::Open)),
+				7 => state.files.panel = Some(Cmd::Compare),
 				_ => {}
 			}
 			let mut canvas = Canvas::new(&mut pixels, 1080, 1., &mut fonts).unwrap();

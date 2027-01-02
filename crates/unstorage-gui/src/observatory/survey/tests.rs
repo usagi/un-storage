@@ -1622,6 +1622,24 @@ fn disk_offers_the_selected_file_or_folder_without_a_suggestion() {
 }
 
 #[test]
+fn protection_filter_composes_with_file_search() {
+	let (d, _) = opened("C:/workspace", |t| {
+		put(t, "repo/.git/objects/item.bin", GIB, SCANNED);
+		put(t, "repo/report.bin", GIB, SCANNED);
+	});
+	let names = |q| {
+		d.search(q, 1, true, &Meter::default())
+			.unwrap()
+			.into_iter()
+			.map(|n| d.name(n).to_owned())
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(names("ext:bin protected:yes"), ["item.bin"]);
+	assert_eq!(names("ext:bin protected:no"), ["report.bin"]);
+	assert!(filters::Filters::parse("protected:yes protected:no").is_err());
+	assert!(filters::Filters::parse("protected:maybe").is_err());
+}
+#[test]
 fn filters_combine_extension_name_allocated_size_and_local_calendar_dates() {
 	use chrono::TimeZone;
 	let day = chrono::Local.with_ymd_and_hms(2026, 3, 10, 0, 0, 0).earliest().unwrap().timestamp();

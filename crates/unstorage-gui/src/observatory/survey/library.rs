@@ -1,8 +1,10 @@
 //! File views operate on node IDs. Only visible rows need formatted paths and dates.
 mod advice;
+pub(super) mod bench;
 mod daily;
 mod duplicates;
 mod environments;
+pub(super) mod packed;
 pub(super) use duplicates::Checks;
 mod journal;
 mod media;
@@ -71,6 +73,7 @@ pub(super) enum Cmd {
 	Scale,
 	Inspect,
 	Zoom,
+	Focus(usize),
 	ShiftPeriod(isize),
 	Recent,
 	Kind(usize),
@@ -99,6 +102,11 @@ pub(super) enum Cmd {
 	RecallRule(usize),
 	ForgetRule(usize),
 	Reference,
+	Zip,
+	ZipPage(usize),
+	NumberRows,
+	Bench(bench::Op),
+	SaveDraft,
 	Apply,
 	Undo,
 	Exclude(Id),
@@ -125,15 +133,21 @@ pub(super) struct Table {
 	board: media::Board,
 	copies: HashMap<Id, usize>,
 	same_folders: HashSet<Id>,
+	overlap: Option<String>,
 	linked: usize,
 	checked: Vec<Arc<duplicates::Group>>,
 	moves: HashMap<Id, Transfer>,
+	deferred: HashSet<Id>,
 	impact: String,
 	branches: Vec<Id>,
 	conflicts: HashMap<Id, Option<bool>>,
 	skipped: usize,
 }
 pub(super) struct Files {
+	zip: packed::Report,
+	board_plan: bench::Board,
+	board_page: usize,
+	board_confirm: Option<bench::Op>,
 	current: Table,
 	pub(super) checks: duplicates::Checks,
 	loading: bool,
@@ -160,6 +174,10 @@ pub(super) struct Files {
 impl Default for Files {
 	fn default() -> Self {
 		Self {
+			zip: packed::Report::default(),
+			board_plan: bench::Board::default(),
+			board_page: 0,
+			board_confirm: None,
 			current: Table::default(),
 			checks: duplicates::Checks::default(),
 			loading: false,
@@ -424,6 +442,10 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 		plain_folder(&dir)?;
 		organize::check_project(&dir)?;
 		check_folder(d, root)?;
+		if mode == Mode::Arrange && t.view.rule.recipe == Recipe::Draft {
+			journal::open_draft(d, &mut t, m)?;
+			return Ok(t);
+		}
 		let destination = Path::new(&t.view.rule.name);
 		if mode == Mode::Arrange && destination.is_absolute() {
 			plain_folder(destination)?;
@@ -531,14 +553,30 @@ impl Default for View {
 }
 
 fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<(ArenaTree, Vec<Id>), String> {
-	let mut tree = ArenaTree::with_capacity(old.len() - old.descendant_count[root.0 as usize] as usize + branch.len());
+	merge_branches(old, &[(root, branch)], m)
+}
+
+// Disjoint replacements share one pass over the old arena and one rollup.
+pub(super) fn merge_branches(old: &ArenaTree, branches: &[(Id, &ArenaTree)], m: &Meter) -> Result<(ArenaTree, Vec<Id>), String> {
+	let mut slots = vec![0_u8; old.len()];
+	let mut capacity = old.len();
+	for (index, &(root, branch)) in branches.iter().enumerate() {
+		let i = root.0 as usize;
+		slots[i] = u8::try_from(index + 1).map_err(|e| e.to_string())?;
+		capacity = capacity
+			.saturating_sub(old.descendant_count[i] as usize)
+			.saturating_add(branch.len());
+	}
+	let mut tree = ArenaTree::with_capacity(capacity);
+	let branch = branches.last().ok_or("empty refresh")?.1;
+	let measured = branches.iter().all(|(_, tree)| tree.measured_sizes);
 	tree.root_path.clone_from(&old.root_path);
 	// Keep the older cutoff for unrefreshed siblings. Never publish a mixed scan as a historical record.
 	tree.scanned_at_unix_secs = old.scanned_at_unix_secs;
 	// A subtree walk can only estimate allocation on a volume previously scanned via its file table.
-	let estimate = (old.measured_sizes && !branch.measured_sizes).then(|| old.estimated_allocated_bytes());
+	let estimate = (old.measured_sizes && !measured).then(|| old.estimated_allocated_bytes());
 	let old_bytes = estimate.as_ref().unwrap_or(&old.allocated_bytes);
-	tree.measured_sizes = old.measured_sizes && branch.measured_sizes;
+	tree.measured_sizes = old.measured_sizes && measured;
 	tree.volume_total_bytes = branch.volume_total_bytes;
 	tree.volume_free_bytes = branch.volume_free_bytes;
 	let mut map = vec![Id::NONE; old.len()];
@@ -552,10 +590,11 @@ fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<(Ar
 		let n = Id(u32::try_from(i).unwrap());
 		let p = old.parent[i];
 		let par = if p.is_some() { map[p.0 as usize] } else { Id::NONE };
-		if p.is_some() && (!par.is_some() || p == root) {
+		if p.is_some() && (!par.is_some() || slots[p.0 as usize] != 0) {
 			continue;
 		}
-		let at_root = n == root;
+		let at_root = slots[i] != 0;
+		let branch = if at_root { branches[usize::from(slots[i]) - 1].1 } else { branch };
 		let mut classify = || {
 			let name = old.node_name(n);
 			(tree.segments.intern(name), unstorage_core::NameKind::of(name))
@@ -589,7 +628,11 @@ fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<(Ar
 		map[i] = id;
 	}
 	drop(symbols);
-	let base = map[root.0 as usize];
+	drop(slots);
+	let bases: Vec<_> = branches.iter().map(|(root, _)| map[root.0 as usize]).collect();
+	if bases.iter().any(|id| !id.is_some()) {
+		return Err("overlapping scan branches".into());
+	}
 	// Unchanged nodes are emitted in old index order. Preserve their correspondence
 	// so comparison never rebuilds name maps outside the refreshed branch.
 	let mut retained = 0;
@@ -601,23 +644,25 @@ fn merge(old: &ArenaTree, root: Id, branch: &ArenaTree, m: &Meter) -> Result<(Ar
 	}
 	map.truncate(retained);
 	let original = map;
-	let mut map = Vec::with_capacity(branch.len());
-	map.push(base);
-	for i in 1..branch.len() {
-		if i % 16384 == 0 {
-			m.check()?;
+	for (base, &(_, branch)) in bases.into_iter().zip(branches) {
+		let mut map = Vec::with_capacity(branch.len());
+		map.push(base);
+		for i in 1..branch.len() {
+			if i % 16384 == 0 {
+				m.check()?;
+			}
+			let n = Id(u32::try_from(i).unwrap());
+			let id = tree.add_node(
+				map[branch.parent[i].0 as usize],
+				branch.node_name(n),
+				branch.logical_bytes[i],
+				branch.allocated_bytes[i],
+				branch.mtime_unix_secs[i],
+				branch.flags[i],
+			);
+			tree.stamp[id.0 as usize] = branch.stamp[i];
+			map.push(id);
 		}
-		let n = Id(u32::try_from(i).unwrap());
-		let id = tree.add_node(
-			map[branch.parent[i].0 as usize],
-			branch.node_name(n),
-			branch.logical_bytes[i],
-			branch.allocated_bytes[i],
-			branch.mtime_unix_secs[i],
-			branch.flags[i],
-		);
-		tree.stamp[id.0 as usize] = branch.stamp[i];
-		map.push(id);
 	}
 	tree.rollup_subtree_sizes();
 	tree.refine_semantic_categories(old.scanned_at_unix_secs, unstorage_core::ColdDataPolicy::default());
@@ -748,7 +793,7 @@ impl State {
 			self.click = None;
 			self.hover = None;
 			self.reveal = r.direction == 2 && self.selected.is_some();
-			self.files.excluded.clear();
+			self.files.excluded = std::mem::take(&mut t.deferred);
 			if !t.view.query.is_empty() {
 				self.files.history.retain(|q| *q != t.view.query);
 				self.files.history.insert(0, t.view.query.clone());
@@ -802,6 +847,10 @@ impl State {
 		let root = view.root;
 		let mut direction = 0;
 		match cmd {
+			Cmd::Bench(op) => {
+				self.workbench(op, bus, None);
+				return;
+			}
 			Cmd::Plot => {
 				self.atlas.results = !self.atlas.results;
 				return;
@@ -852,7 +901,7 @@ impl State {
 				self.shift_period(delta);
 				return;
 			}
-			Cmd::Page(_) | Cmd::Group(_) | Cmd::Scale | Cmd::Inspect | Cmd::Zoom => {
+			Cmd::Page(_) | Cmd::Group(_) | Cmd::Scale | Cmd::Inspect | Cmd::Zoom | Cmd::Focus(_) => {
 				self.board_action(cmd);
 				return;
 			}
@@ -965,10 +1014,19 @@ impl State {
 				});
 				return;
 			}
-			Cmd::Reference => {
+			Cmd::ZipPage(at) => {
+				self.files.panel = Some(Cmd::ZipPage(at));
+				return;
+			}
+			Cmd::Zip | Cmd::Reference => {
 				self.files.panel = None;
-				self.editing = Some(Action::Files(Cmd::Reference));
-				self.set_input_text("");
+				self.editing = Some(Action::Files(cmd));
+				let sibling = PathBuf::from(d.path(root)).with_added_extension("zip");
+				if cmd == Cmd::Zip && sibling.is_file() {
+					self.set_input_text(&sibling.display().to_string());
+				} else {
+					self.set_input_text("");
+				}
 				return;
 			}
 			Cmd::ForgetRule(i) => {
@@ -1054,6 +1112,31 @@ impl State {
 				}
 				return;
 			}
+			Cmd::NumberRows => {
+				self.notice = match self.files.number_rows(&d, &self.rows) {
+					Ok(()) => tr(
+						"更新日と連番を移動予定に反映しました",
+						"Planned names now use modification date and sequence",
+					)
+					.into(),
+					Err(e) => e,
+				};
+				return;
+			}
+			Cmd::SaveDraft => {
+				if view.mode == Mode::Arrange && !self.rows.is_empty() {
+					self.notice = match journal::save_draft(
+						Path::new(&d.path(root)),
+						&self.rows,
+						&self.files.current.moves,
+						&self.files.excluded,
+					) {
+						Ok(()) => tr("下書きを保存しました。仕分けから開けます。", "Draft saved. Reopen from Organize.").into(),
+						Err(e) => e,
+					};
+				}
+				return;
+			}
 			Cmd::Apply => {
 				self.apply_files(bus, d);
 				return;
@@ -1066,7 +1149,21 @@ impl State {
 				};
 			}
 			Cmd::Exclude(n) => {
-				if !self.files.excluded.insert(n) {
+				let excluded = self.files.excluded.contains(&n);
+				let t = &self.files.current;
+				if t.view.rule.recipe == Recipe::Related
+					&& let Some(row) = t.moves.get(&n)
+				{
+					for (&id, v) in &t.moves {
+						if v.to.parent() == row.to.parent() {
+							if excluded {
+								self.files.excluded.remove(&id);
+							} else {
+								self.files.excluded.insert(id);
+							}
+						}
+					}
+				} else if !self.files.excluded.insert(n) {
 					self.files.excluded.remove(&n);
 				}
 				self.files.update_impact();

@@ -115,7 +115,6 @@ pub(super) fn propose(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> 
 	}
 	for n in std::mem::take(&mut t.rows) {
 		m.check()?;
-		let i = n.0 as usize;
 		let lower = d.name(n).to_lowercase();
 		let stem = lower.rsplit_once('.').map_or(lower.as_str(), |v| v.0);
 		let kind = organize::sortable_kind(d, n);
@@ -123,11 +122,7 @@ pub(super) fn propose(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> 
 			Recipe::Batch => kind.and_then(|_| {
 				saved
 					.iter()
-					.find(|(_, f)| {
-						f.matches(false, d.t.allocated_bytes[i], d.t.mtime_unix_secs[i])
-							&& f.matches_name(&lower)
-							&& f.matches_path(|| d.path(n))
-					})
+					.find(|(_, f)| f.matches_name(&lower) && f.accepts(d, n))
 					.map(|(s, _)| s.to_string())
 			}),
 			Recipe::Related => {
@@ -179,6 +174,108 @@ pub(super) fn propose(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> 
 }
 
 impl Files {
+	pub(super) fn number_rows(&mut self, d: &Data, rows: &[Id]) -> Result<(), String> {
+		let t = &self.current;
+		if t.view.mode != Mode::Arrange || rows.is_empty() {
+			return Err(tr("仕分けを開いてください", "Open Organize").into());
+		}
+		let scope = PathBuf::from(d.path(t.view.root));
+		let rules = unstorage_core::protection::Protection::load();
+		let mut planned = Vec::new();
+		let mut used = HashSet::new();
+		for &id in rows {
+			let item = t
+				.moves
+				.get(&id)
+				.ok_or_else(|| tr("一覧を開き直してください", "Reopen the plan").to_owned())?;
+			if self.excluded.contains(&id) {
+				used.insert(item.to.to_string_lossy().to_lowercase());
+				continue;
+			}
+			let invalid = || {
+				format!(
+					"{}  {}",
+					tr(
+						"直下の新しいフォルダー名・日付・拡張子を確認してください",
+						"Check local folder, date and extension"
+					),
+					item.from.display()
+				)
+			};
+			if item.to.parent().and_then(Path::parent) != Some(&scope) {
+				return Err(invalid());
+			}
+			let ext = item.from.extension().and_then(|s| s.to_str()).ok_or_else(invalid)?;
+			let date = periods::modified(d.t.mtime_unix_secs[id.0 as usize]).ok_or_else(invalid)?;
+			let name = format!("{date}-{:04}.{ext}", planned.len() + 1);
+			let to = item.to.with_file_name(&name);
+			if !rules::valid(&name)
+				|| rules.blocks(&to, true)
+				|| !to.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+			{
+				return Err(format!(
+					"{}  {}",
+					tr("この名前には変更できません", "Name unavailable"),
+					to.display()
+				));
+			}
+			planned.push((id, to));
+		}
+		if planned.is_empty() || planned.iter().any(|(_, p)| !used.insert(p.to_string_lossy().to_lowercase())) {
+			return Err(tr("対象と重複する名前を確認してください", "Check selection and conflicting names").into());
+		}
+		for (id, to) in planned {
+			if let Some(item) = self.current.moves.get_mut(&id) {
+				item.to = to;
+			}
+			self.current.conflicts.remove(&id);
+		}
+		self.current.branches.clear();
+		self.update_impact();
+		Ok(())
+	}
+	pub(in crate::observatory::survey) fn redirect_row(&mut self, from: Id, target: Id) -> Result<(), String> {
+		let t = &mut self.current;
+		if t.view.mode != Mode::Arrange || from == target || self.excluded.contains(&target) || self.excluded.contains(&from) {
+			return Err(tr("移動対象の行どうしで指定してください", "Use two included rows").into());
+		}
+		let error = || tr("移動先を確認できません", "Cannot verify destination").to_string();
+		let dir = t.moves.get(&target).and_then(|v| v.to.parent()).ok_or_else(error)?;
+		let source = t.moves.get(&from).ok_or_else(error)?;
+		if source.to.parent() == Some(dir) {
+			return Ok(());
+		}
+		if !dir.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+			plain_folder(dir)?;
+			organize::check_project(dir)?;
+		}
+		let rules = unstorage_core::protection::Protection::load();
+		let mut names: HashSet<_> = t.moves.values().map(|v| v.to.to_string_lossy().to_lowercase()).collect();
+		let mut changes = Vec::new();
+		for (&id, item) in &t.moves {
+			if id != from && (t.view.rule.recipe != Recipe::Related || item.to.parent() != source.to.parent()) {
+				continue;
+			}
+			let dest = dir.join(item.to.file_name().ok_or_else(error)?);
+			if self.excluded.contains(&id) || rules.blocks(&item.from, true) || rules.blocks(&dest, true) {
+				return Err(error());
+			}
+			item.mark.check(&item.from)?;
+			if !dest.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+				|| !names.insert(dest.to_string_lossy().to_lowercase())
+			{
+				return Err(tr("同名のファイルまたは移動予定があります", "Destination name is already in use").into());
+			}
+			changes.push((id, dest));
+		}
+		for (id, dest) in changes {
+			t.moves.get_mut(&id).ok_or_else(error)?.to = dest;
+			t.conflicts.remove(&id);
+		}
+		t.branches.clear();
+		self.update_impact();
+		Ok(())
+	}
 	pub(super) fn update_impact(&mut self) {
 		let table = &mut self.current;
 		if table.view.mode != Mode::Arrange {

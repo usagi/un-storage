@@ -17,6 +17,7 @@ pub(super) struct Filters {
 	max: Option<u64>,
 	since: Option<i64>,
 	before: Option<i64>,
+	protected: Option<bool>,
 }
 
 pub(super) fn bytes(s: &str) -> Option<u64> {
@@ -53,7 +54,13 @@ impl Filters {
 	pub fn accepts(&self, d: &super::Data, n: super::Id) -> bool {
 		let j = n.0 as usize;
 		if self.branches.is_empty() {
-			return self.matches(d.dir(n), d.t.allocated_bytes[j], d.t.mtime_unix_secs[j]) && self.matches_path(|| d.path(n));
+			return self.matches(d.dir(n), d.t.allocated_bytes[j], d.t.mtime_unix_secs[j])
+				&& self.matches_path(|| d.path(n))
+				&& self.protected.is_none_or(|wanted| {
+					wanted
+						== (d.t.is_protected_or_inside_protected(n)
+							|| d.protection.active() && d.protection.blocks(std::path::Path::new(&d.path(n)), false))
+				});
 		}
 		let lower = d.name(n).to_lowercase();
 		self.branches.iter().any(|f| f.matches_name(&lower) && f.accepts(d, n))
@@ -128,6 +135,16 @@ impl Filters {
 				"min" => f.min = Some(bytes(value).ok_or_else(error)?),
 				"max" => f.max = Some(bytes(value).ok_or_else(error)?),
 				"since" => f.since = Some(date(value).ok_or_else(error)?),
+				"protected" => {
+					if f.protected.is_some() {
+						return Err(error());
+					}
+					f.protected = Some(match value {
+						"yes" => true,
+						"no" => false,
+						_ => return Err(error()),
+					});
+				}
 				"before" => f.before = Some(date(value).ok_or_else(error)?),
 				_ => {
 					words.push(term);

@@ -16,6 +16,7 @@ pub(in crate::observatory::survey) enum Recipe {
 	Tasks,
 	Related,
 	Batch,
+	Draft,
 }
 impl Recipe {
 	pub(super) fn daily(self) -> bool {
@@ -28,14 +29,23 @@ pub(super) struct Rule {
 	pub name: String,
 	pub only: HashSet<Id>,
 }
+fn reserved(name: &str) -> bool {
+	let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_lowercase();
+	matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+		|| ["com", "lpt"].iter().any(|prefix| {
+			stem.strip_prefix(prefix)
+				.is_some_and(|v| matches!(v, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+		})
+}
 pub(super) fn valid(name: &str) -> bool {
 	!name.is_empty()
+		&& !reserved(name)
 		&& !name.starts_with(['.', '~'])
 		&& !name.ends_with(['.', ' '])
 		&& name.len() <= 180
 		&& !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
 		&& !name.chars().any(char::is_control)
-		&& !["target", "node_modules", "build", "deps", "incremental", "con", "nul", "prn", "aux"]
+		&& !["target", "node_modules", "build", "deps", "incremental"]
 			.iter()
 			.any(|s| name.eq_ignore_ascii_case(s))
 }
@@ -290,6 +300,14 @@ impl State {
 				p,
 			);
 		}
+		self.tool(
+			c,
+			area(x + 780., y + 332., (r.w - 825.).min(150.), 36.),
+			Cmd::Recipe(Recipe::Draft),
+			tr("下書きを開く", "Open draft"),
+			false,
+			p,
+		);
 		let column = x + 646.;
 		let width = r.w - 712.;
 		for i in 0..self.files.recipes.len() {
@@ -330,7 +348,20 @@ mod tests {
 		}
 		b[4..8].fill(255);
 		assert!(exif_date(&b).is_none());
-		for s in [".", "..", "../x", "a:b", "a/b", "a\\b", ".git", "target"] {
+		for s in [
+			".",
+			"..",
+			"../x",
+			"a:b",
+			"a/b",
+			"a\\b",
+			".git",
+			"target",
+			"CON.txt",
+			"Lpt3",
+			"aux.jpg",
+			"COM¹.txt",
+		] {
 			assert!(!valid(s));
 		}
 	}

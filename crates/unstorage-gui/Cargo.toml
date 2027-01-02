@@ -12,6 +12,8 @@ publish = false
 workspace = true
 
 [dependencies]
+serde = { version = "1", optional = true, features = ["derive"] }
+zip = { version = "9.10.1", optional = true, default-features = false, features = ["deflate-flate2"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg","png","webp"], optional = true }
 dirs = { version = "6", optional = true }
 regex = { version = "1", optional = true }
@@ -32,6 +34,8 @@ winit = { version = "0.30.13", optional = true, default-features = false, featur
 [features]
 observatory = [
 	"dep:image",
+	"dep:zip",
+	"dep:serde",
 	"dep:dirs",
 	"dep:regex",
 	"dep:sha2",

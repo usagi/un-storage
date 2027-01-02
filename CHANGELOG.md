@@ -4,6 +4,18 @@ All notable changes to **U.N. Storage** are documented in this file.
 
 ## [Unreleased]
 
+## [1.9.0] - 2027-01-02
+
+- Collect moves from multiple folders in **Workbench**, including moves to another drive. Reopen it after a restart to review pending rows or undo completed moves.
+- Save an **Organize** draft, drag rows to change destinations or rename files by modification date and sequence number. Select related files together, such as videos and subtitles or RAW and JPEG images.
+- Open an extracted folder and choose **Duplicates → Compare ZIP** to compare relative paths and contents without extracting files to disk. See changed files and files unique to each side.
+- Pan and zoom photos together. Folder duplicate comparisons and incremental NTFS scans across multiple changed locations have also improved.
+
+- **整理作業台**に複数のフォルダーから移動予定を集め、別ドライブにも整理できます。再起動後も作業台で未処理の行を確認し、完了した移動を取り消せます。
+- **仕分け**の下書き保存、ドラッグによる移動先変更、更新日と連番での名前変更に対応しました。動画と字幕、RAW と JPEG などをひと組で選べます。
+- 展開先で **重複を探す → ZIP と照合** を選ぶと、ディスクに展開せずに相対パスと内容を比較できます。片側にしかないファイルと内容の違いを区別します。
+- 写真の比較で同じ位置を拡大・移動できるようになりました。フォルダー間の重複比較と、NTFS で複数の場所が変わったときの差分走査も改善しました。
+
 ## [1.8.1] - 2027-01-02
 
 - **Restore as** reserves a new folder before restoring grouped items. An existing destination leaves the items in custody.

@@ -110,6 +110,23 @@ fn identify(d: &Data, n: Id) -> Option<Entry> {
 			"JetBrains" if matches!(host, "Local" | ".cache") => ("JetBrains", Review),
 			"Cache" | "Code Cache" | "GPUCache" if matches!(host, "Code" | "discord" | "Default" | "Teams") => ("Desktop · Web", Review),
 			"steamapps" => ("Steam", Review),
+			"common" if host == "steamapps" => ("Steam", Review),
+			"Saved" if has(&["Content"]) && inside("SaveGames") => ("Unreal Engine · SaveGames", Review),
+			"XboxGames"
+				if d.t
+					.children_of(n)
+					.any(|child| d.t.children_of(child).any(|file| d.name(file) == "Content")) =>
+			{
+				("Xbox", Review)
+			}
+			"models" if inside("checkpoints") && (inside("loras") || inside("vae")) => ("Diffusion models", Review),
+			"models" if host == ".lmstudio" => ("LM Studio", Review),
+			"hub" if host == "huggingface" => ("Hugging Face", Shared),
+			"checkpoints" if host == "hub" && d.path(n).replace('\\', "/").contains("/torch/hub/") => ("PyTorch", Shared),
+			".cxx" if has(&["build.gradle", "build.gradle.kts"]) => ("Android · CMake", Local),
+			"wrapper" if host == ".gradle" && inside("dists") => ("Gradle · wrapper", Shared),
+			"vendor" if has(&["go.mod"]) && inside("modules.txt") => ("Go · vendor", Review),
+			"vendor" if has(&["composer.json"]) && inside("autoload.php") => ("Composer", Review),
 			"Media Cache Files" | "Media Cache" if host == "Common" => ("Adobe", Review),
 			"CacheClip" | "ProxyMedia" => ("DaVinci Resolve", Review),
 			"Audio Files" | "Recorded" if has(&["ProjectInfo", "Ableton Project Info"]) => ("DAW", Review),
@@ -288,6 +305,7 @@ mod tests {
 			("app", "app.csproj", "obj"),
 			("game", "project.godot", ".godot"),
 			("plain", "notes.txt", "build"),
+			("android", "build.gradle.kts", ".cxx"),
 		] {
 			let parent = t.add_node(root, name, 0, 0, 1, Flags::IS_DIR);
 			t.add_node(parent, marker, 5, 5, 1, Flags::default());
@@ -308,7 +326,8 @@ mod tests {
 			&m,
 		)
 		.unwrap();
-		assert_eq!(t.rows.len(), 5);
+		assert_eq!(t.rows.len(), 6);
+		assert!(t.environments.values().any(|e| e.label == "Android · CMake"));
 		assert_eq!(t.rows.iter().filter(|&&n| d.name(n) == "__pycache__").count(), 1);
 		assert!(!t.rows.iter().any(|&n| d.name(n) == "build"));
 	}

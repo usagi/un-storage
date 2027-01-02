@@ -525,7 +525,12 @@ impl ApplicationHandler<Answer> for App {
 			}
 			WindowEvent::DroppedFile(p) => {
 				if self.state.job.is_none() {
-					if self.state.editing == Some(Action::Compare) {
+					if matches!(
+						self.state.editing,
+						Some(Action::Files(library::Cmd::Zip | library::Cmd::Reference | library::Cmd::Bench(_)))
+					) {
+						self.state.set_input_text(&p.display().to_string());
+					} else if self.state.editing == Some(Action::Compare) {
 						self.state.set_input_text(&p.display().to_string());
 						self.state.submit(&self.proxy);
 					} else {
@@ -547,7 +552,9 @@ impl ApplicationHandler<Answer> for App {
 				let new = (position.x as f32 / scale, position.y as f32 / scale);
 				self.mouse = new;
 				let s = &mut self.state;
-				if let Some(dx) = s.atlas.drag_offset {
+				if let Some(Action::Files(library::Cmd::Focus(index))) = s.press {
+					s.focus_frame(index, new.0 - x, new.1 - y, true);
+				} else if let Some(dx) = s.atlas.drag_offset {
 					s.atlas.width = (new.0 - dx).clamp(230., (w.inner_size().width as f32 / scale - 744.).max(230.));
 				} else if let Some(off) = s.drag {
 					s.drag_to(new.1 - off);
@@ -568,6 +575,7 @@ impl ApplicationHandler<Answer> for App {
 				let hit = s.hit(x, y);
 				if state == ElementState::Pressed {
 					s.press = hit;
+					s.begin_pan();
 					s.atlas.drag_offset = (hit == Some(Action::ResizeMap)).then_some(if s.browsing() { 25. } else { 16. });
 					if hit == Some(Action::Track)
 						&& let Some((r, h)) = s.track
@@ -583,7 +591,21 @@ impl ApplicationHandler<Answer> for App {
 						s.persist_settings();
 					}
 					let pressed = s.press.take();
-					if let Some(Action::Row(n) | Action::DiscPick(n)) = pressed
+					if let Some(Action::Files(library::Cmd::Focus(index))) = pressed
+						&& pressed == hit
+					{
+						s.focus_frame(index, x, y, false);
+					}
+					if let (Some(Action::Files(library::Cmd::Exclude(from))), Some(Action::Files(library::Cmd::Exclude(to)))) =
+						(pressed, hit)
+						&& from != to
+						&& s.job.is_none()
+					{
+						s.notice = match s.files.redirect_row(from, to) {
+							Ok(()) => library::tr("移動予定を変更しました。まだ移動していません。", "Plan updated. No files moved.").into(),
+							Err(e) => e,
+						};
+					} else if let Some(Action::Row(n) | Action::DiscPick(n)) = pressed
 						&& hit == Some(Action::ShowBasket)
 						&& s.job.is_none()
 					{

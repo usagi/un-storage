@@ -63,6 +63,8 @@ impl State {
 			p,
 		);
 		match cmd {
+			Cmd::ZipPage(at) => self.draw_zip(c, r, p, at),
+			Cmd::Bench(_) => self.draw_bench(c, r, p),
 			Cmd::Tree(at) => self.draw_branches(c, r, at, p),
 			Cmd::History => {
 				text(c, left, y, r.w - 180., 16., p.accent, tr("保存した検索", "Saved searches"), 0.);
@@ -241,6 +243,14 @@ impl State {
 					"別の場所と比較すると、その場所を残し、ここで一致した物だけを表示します。",
 					"Compare another folder to keep it intact and list matching files here.",
 				);
+				self.tool(
+					c,
+					area(left + 570., y + 224., 200., 40.),
+					Cmd::Zip,
+					tr("ZIP と照合", "Compare ZIP"),
+					false,
+					p,
+				);
 				let go = tr("この中で照合する", "Compare within folder");
 				self.tool(
 					c,
@@ -326,7 +336,7 @@ impl State {
 			};
 			let width = ((w - 620. - self.files.tabs.len() as f32 * 83.) / 4.)
 				.clamp(45., 165.)
-				.min(w - 405. - x);
+				.min(w - 530. - x);
 			if width < 38. {
 				break;
 			}
@@ -349,6 +359,14 @@ impl State {
 			area(w - 396., 62., 140., 28.),
 			Action::Find,
 			tr("検索   Ctrl+F", "Search   Ctrl+F"),
+			false,
+			p,
+		);
+		self.tool(
+			c,
+			area(w - 524., 62., 122., 28.),
+			Cmd::Bench(bench::Op::Open),
+			tr("整理作業台", "Workbench"),
 			false,
 			p,
 		);
@@ -404,6 +422,11 @@ impl State {
 			if cmd == Cmd::Undo && !self.files.current.has_history {
 				continue;
 			}
+			let width = if mode == Mode::Arrange && w < 1180. && self.files.current.has_history {
+				width - 10.
+			} else {
+				width
+			};
 			self.tool(c, area(x, 98., width, 30.), cmd, label, active, p);
 			x += width + 6.;
 		}
@@ -448,6 +471,27 @@ impl State {
 			self.tool(c, area(x, 98., 140., 30.), Cmd::Policies, tr("残す条件", "Choose copies"), false, p);
 			x += 146.;
 		}
+		let mut count_fits = true;
+		if mode == Mode::Arrange && !self.rows.is_empty() {
+			let slot = ((w - 22. - x) / 2.).min(154.);
+			count_fits = x + slot * 2. <= w - 166.;
+			self.tool(
+				c,
+				area(x + slot, 98., slot - 6., 30.),
+				Cmd::Bench(bench::Op::Add),
+				tr("作業台に追加", "Add to bench"),
+				false,
+				p,
+			);
+			self.tool(
+				c,
+				area(x, 98., slot - 6., 30.),
+				Cmd::NumberRows,
+				tr("更新日＋連番", "Date + number"),
+				false,
+				p,
+			);
+		}
 		if mode == Mode::All {
 			self.tool(c, area(x, 98., 80., 30.), Cmd::Plot, tr("図", "Plot"), self.atlas.results, p);
 			x += 86.;
@@ -466,16 +510,18 @@ impl State {
 				0.,
 			);
 		}
-		text(
-			c,
-			w - 166.,
-			102.,
-			136.,
-			13.,
-			p.ink,
-			format!("{} {}", disc::grouped(self.rows.len()), tr("件", "items")),
-			1.,
-		);
+		if count_fits {
+			text(
+				c,
+				w - 166.,
+				102.,
+				136.,
+				13.,
+				p.ink,
+				format!("{} {}", disc::grouped(self.rows.len()), tr("件", "items")),
+				1.,
+			);
+		}
 		let top = self.files.table_top();
 		self.draw_photos(c, w, d, p);
 		self.draw_advice(c, w, p);
@@ -553,15 +599,22 @@ impl State {
 			} else if let Mode::Period(basis) = mode {
 				self.draw_period(c, w, p, basis);
 			} else if preview || duplicates {
-				let hint = if duplicates && !self.files.current.same_folders.is_empty() {
+				let hint = if let Some(summary) = &self.files.current.overlap {
+					summary.as_str()
+				} else if duplicates && !self.files.current.same_folders.is_empty() {
 					tr(
-						"＝ は直下の全ファイル名と内容が一致するフォルダーです。バックアップは残してください。",
-						"= means all direct filenames and contents match. Preserve intentional backups.",
+						"＝ はサブフォルダーを含む名前と内容が一致するフォルダーです。バックアップは残してください。",
+						"= means names and contents match recursively. Preserve intentional backups.",
 					)
 				} else if duplicates {
 					tr(
 						"同じ番号は内容一致　　残す物を確認してからバスケットへ",
 						"Matching contents share a number. Choose what to keep before staging.",
+					)
+				} else if mode == Mode::Arrange {
+					tr(
+						"クリックで選択を切替 · 別の行へドラッグして同じフォルダーへ",
+						"Click to toggle · Drag onto another row to use its destination folder",
 					)
 				} else {
 					tr("移動する行を選択　　元の場所 → 移動先", "Choose rows to move     From → To")
@@ -594,7 +647,12 @@ impl State {
 				let act = if preview { Action::Files(Cmd::Exclude(n)) } else { Action::Row(n) };
 				self.hits.push((row, act));
 				let active = !preview && (self.selected == Some(n) || self.selection.many.contains(&n));
-				if active || self.hover == Some(act) {
+				if mode == Mode::Arrange
+					&& self.hover == Some(act)
+					&& matches!(self.press,Some(Action::Files(Cmd::Exclude(other))) if other!=n)
+				{
+					c.rect(row, 5., p.mint, 1.5);
+				} else if active || self.hover == Some(act) {
 					c.rect(row, 5., if active { p.sel } else { p.raised }, 0.);
 				}
 				if self.is_node_staged(n) {
@@ -709,6 +767,15 @@ impl State {
 					);
 					text(c, left + 74., y + 4., 110., 13., p.ink, size(d.t.logical_bytes[n.0 as usize]), 1.);
 					let mut label = d.path(n);
+					let mut folder = parent(d, n);
+					let mut outer = None;
+					while folder.is_some() && self.files.current.same_folders.contains(&folder) {
+						outer = Some(folder);
+						folder = parent(d, folder);
+					}
+					if let Some(base) = outer {
+						label = format!("{}  ·  {label}", d.name(base));
+					}
 					if let Some((file, _, _)) = &self.files.current.checked[*group - 1].external {
 						label = format!("{label}  ↔  {}", file.display());
 					}
@@ -784,13 +851,23 @@ impl State {
 					"No overwrites. Undo is available even after restart.",
 				)
 			};
-			text(c, left, card.y + 15., w - 466., 14., p.ink, hint, 0.);
+			text(c, left, card.y + 15., w - 604., 14., p.ink, hint, 0.);
 			let detail = if mode == Mode::Arrange && count > 0 {
 				self.files.current.impact.clone()
 			} else {
 				d.path(root)
 			};
-			text(c, left, card.y + 45., w - 466., 12., p.dim, detail, 0.);
+			text(c, left, card.y + 45., w - 604., 12., p.dim, detail, 0.);
+			if mode == Mode::Arrange && !self.rows.is_empty() {
+				self.tool(
+					c,
+					area(w - 562., card.y + 20., 134., 42.),
+					Cmd::SaveDraft,
+					tr("下書き保存", "Save draft"),
+					false,
+					p,
+				);
+			}
 			if count > 0 && mode == Mode::Arrange {
 				self.tool(
 					c,

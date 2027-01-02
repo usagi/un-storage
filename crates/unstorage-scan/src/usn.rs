@@ -124,7 +124,7 @@ mod live {
 		}
 
 		/// Supply every previously scanned real directory in the root, including the root itself.
-		/// Returns the next watermark and the narrowest common directory needing a fresh walk.
+		/// Returns the next watermark and disjoint directories needing fresh walks.
 		///
 		/// # Errors
 		/// On any ambiguity the caller must scan the whole root or retain the old watermark.
@@ -133,7 +133,7 @@ mod live {
 			root: &Path,
 			folders: impl Iterator<Item = PathBuf>,
 			cancelled: impl Fn() -> bool,
-		) -> io::Result<(Self, Option<PathBuf>)> {
+		) -> io::Result<(Self, Vec<PathBuf>)> {
 			let (j, end) = checkpoint(root)?;
 			if self.root != end.root || !end.position.covers(self.position) || end.position.next - self.position.next > 8 * 1024 * 1024 {
 				return Err(InvalidData.into());
@@ -149,7 +149,7 @@ mod live {
 				pos = page(&buf[..n], pos, end.position.next, &mut parents)?;
 			}
 			let canonical = std::fs::canonicalize(root)?;
-			let mut common: Option<PathBuf> = None;
+			let mut affected = BTreeSet::new();
 			let mut folders = Some(folders);
 			let mut index = std::collections::HashMap::new();
 			for parent in parents {
@@ -185,21 +185,20 @@ mod live {
 					return Err(InvalidData.into());
 				}
 				let relative = absolute.strip_prefix(&canonical).map_err(|_| InvalidData)?;
-				if let Some(base) = &mut common {
-					while !relative.starts_with(&*base) {
-						if !base.pop() {
-							return Err(InvalidData.into());
-						}
-					}
-				} else {
-					common = Some(relative.to_owned());
-				}
+				affected.insert(relative.to_owned());
 			}
 			let (_, after) = checkpoint(root)?;
 			if self.root != after.root || !after.position.covers(self.position) {
 				return Err(InvalidData.into());
 			}
-			Ok((end, common))
+			let mut branches = Vec::<PathBuf>::new();
+			// Path ordering places all descendants immediately after their ancestor.
+			for path in affected {
+				if branches.last().is_none_or(|last| !path.starts_with(last)) {
+					branches.push(path);
+				}
+			}
+			Ok((end, branches))
 		}
 	}
 }
@@ -255,18 +254,18 @@ mod tests {
 		let (next, dir) = start
 			.changed(&root, [root.clone(), a.clone(), b.clone()].into_iter(), || false)
 			.unwrap();
-		assert_eq!(dir, Some("left".into()));
+		assert_eq!(dir, [std::path::Path::new("left")]);
 		std::fs::rename(a.join("item"), b.join("item")).unwrap();
 		let (next, dir) = next
 			.changed(&root, [root.clone(), a.clone(), b.clone()].into_iter(), || false)
 			.unwrap();
-		assert_eq!(dir, Some("".into()));
+		assert_eq!(dir, [std::path::Path::new("left"), std::path::Path::new("right")]);
 		std::fs::remove_file(b.join("item")).unwrap();
 		assert_eq!(
 			next.changed(&root, [root.clone(), a.clone(), b.clone()].into_iter(), || false)
 				.unwrap()
 				.1,
-			Some("right".into())
+			[std::path::Path::new("right")]
 		);
 		std::fs::remove_dir_all(root).unwrap();
 	}

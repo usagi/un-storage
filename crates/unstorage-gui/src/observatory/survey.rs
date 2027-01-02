@@ -282,6 +282,8 @@ enum Output {
 	Photos(library::Photos),
 	Media(library::Loaded),
 	Files(Box<library::ResultView>),
+	Zip(library::packed::Report),
+	Workbench(library::bench::Board, String),
 	QuickFiles(Arc<Data>, Box<library::Table>),
 	ActivateWindow,
 	Tree(Arc<Data>),
@@ -1548,6 +1550,8 @@ impl State {
 				}
 			}
 			Ok(Output::Plans(options)) => self.accept_options(*options, cancelled),
+			Ok(Output::Zip(report)) => self.show_zip(report),
+			Ok(Output::Workbench(board, msg)) => self.show_bench(board, msg),
 			Ok(Output::Files(result)) => self.accept_files(*result),
 			Ok(Output::QuickFiles(data, table)) => self.open_tree_with_files(data, secs, Some(*table)),
 			Ok(
@@ -2272,6 +2276,14 @@ impl State {
 			self.input.blur();
 			self.fresh = None;
 			self.restore_held(index, Some(PathBuf::from(v)), bus);
+			return;
+		}
+		if let Action::Files(library::Cmd::Bench(op)) = action {
+			self.workbench(op, bus, Some(PathBuf::from(v)));
+			return;
+		}
+		if action == Action::Files(library::Cmd::Zip) {
+			self.compare_zip(PathBuf::from(v), bus);
 			return;
 		}
 		if action == Action::Files(library::Cmd::Reference) {

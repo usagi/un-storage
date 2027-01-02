@@ -28,8 +28,9 @@ Unrecognized entries under Cargo deps, incremental, build and .fingerprint keep 
 ## Gallery and everyday organizing
 
 1. Choose **Organize → Gallery** to include subfolders. Year, month and day prefer the EXIF capture date, falling back to modification time for videos and missing dates. Use ‹ › for groups with counts and sizes, and ← → for pages.
-2. Choose **Similar** or **Burst** to start analysis. Ctrl-select two to four items and select **Compare** for synchronized center zoom. Edge measures fine contrast on a reduced image. Noise can also raise this score. Choose keepers yourself and use **Duplicates** to check exact contents.
+2. Choose **Similar** or **Burst** to start analysis. Ctrl-select two to four items and select **Compare**. Click a detail to zoom all previews at the same relative position. Drag to pan together. Edge measures fine contrast on a reduced image. Noise can also raise this score. Choose keepers yourself and use **Duplicates** to check exact contents.
 3. Choose **Organize** for loose files in the current folder. Check **Before / after**, return to the list and deselect anything you want to leave in place. This works even when moving files saves no space.
+4. Drag a selected row onto another to use that row’s destination folder. **Date + number** uses the modification date and list order for moves into immediate subfolders, preserving extensions. **Save draft** (up to 16 MiB) stores one plan per folder, including destinations and excluded rows. After restarting, use **Organize → Open draft** in the same folder. Review the plan and choose **Move** to apply it. If sources changed or destinations are occupied, rescan and plan again.
 
 <details><summary>Media support and memory use</summary>
 
@@ -51,7 +52,25 @@ Downloads groups likely older installers, copy names such as (1), and archives w
 
 ### Keep related files together
 
-Check the move preview for pairs such as RAW and JPEG images or a movie and its subtitles. A shared name is only a clue. In duplicate review, “=” indicates matching names and contents for files directly inside the folders. Subfolders are outside this comparison. Camera information appears when available.
+Check the move preview for pairs such as RAW and JPEG images or a movie and its subtitles. A shared name is only a clue. In duplicate review, “=” indicates matching names and contents including subfolders. Empty folders or unverified entries prevent a match. Camera information appears when available.
+
+### Organize across folders and drives
+
+1. In each folder, choose **Organize**, review the preview and select **Add to bench**. In **Related files**, toggling or dragging a row affects its set.
+2. Open **Workbench** and review the selected rows. Use **Set destination** to enter or drop an existing folder, even on another drive. Choose **Move** and confirm. Refresh the source list with F5.
+3. After an interruption, reopen Workbench. Use **Undo** for completed moves and **Move** for pending ones. If both copies exist, **Review** leaves them in place. Confirming **Forget** also removes the undo record.
+
+Workbench holds up to 512 entries including completed moves, with an 8 MiB journal limit. Cross-drive moves verify the copy before removing the original. Each file moves separately. An interruption can leave part of a related set at its destination.
+
+### Compare a ZIP with an extracted folder
+
+Open the extracted folder and choose **Duplicates → Compare ZIP**. Check the suggested sibling ZIP or enter or drop another path. Compare relative paths and contents to see matching files, different contents and files unique to either side. Empty folders and timestamps are ignored. Comparison never extracts or deletes files.
+
+<details><summary>ZIP comparison limits</summary>
+
+Use a single classic ZIP with stored or Deflate entries. Each side is limited to 10,000 entries and 32 levels. The archive and each side’s contents have separate 1 GiB limits. The time budget is about 30 seconds. ZIP64, encryption, links, ambiguous names, read failures or exceeded limits can stop comparison.
+
+</details>
 
 ### Check a selection in Disk
 
@@ -98,7 +117,7 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 
 **Ctrl+F5** or **Ctrl+K → Refresh NTFS changes** requests a refresh of the current scan location. F5 rescans only the selection.
 
-- Storage reads the NTFS change journal without elevation and walks the smallest common folder covering the changes, including both sides of a move within the scan. With no recorded changes, the view stays in place. Close files being written before refreshing.
+- Storage reads the NTFS change journal without elevation and rescans up to 32 separate changed folders, including both sides of a move. Wider or uncertain changes trigger a full scan. With no recorded changes, the view stays in place. Close files being written before refreshing.
 - The baseline lives only in memory. After opening a snapshot, or if gaps, high activity or access restrictions prevent a reliable partial refresh, Storage rescans the whole location. Check the status at the bottom. This does not run a continuous monitor or create or reconfigure a journal.
 - For interrupted managed Linux updates, use standalone UNPM 2.14.1 with `recover ROOT` and the absolute path of the parent of `current`. Check the recovered version before retrying. If verification fails, preserve the markers and custody records.
 
@@ -122,7 +141,7 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 2. Select a tile to locate it in the list. Drag the divider to resize the chart. Choose **All files → Plot** in Organize to chart filtered files. Search charts omit folders to avoid counting their contents twice.
 3. Drag from the chart or list to the Basket at the top. Dropping stages a plan for review. Protected items and items requiring extra checks retain their usual restrictions.
 
-**Search** with Ctrl+F to preview counts and allocated file size. Try `kana:さくら and:旅行 ext:jpg || ext:mp4 min:1GiB` for JPGs whose names contain さくら or サクラ plus 旅行, or MP4s of at least 1 GiB. Put spaces around `||`. Click an active preset again to remove it.
+**Search** with `protected:yes` or `protected:no` to filter by protection status. An unprotected item may still be important. Use Ctrl+F to preview counts and allocated file size. Try `kana:さくら and:旅行 ext:jpg || ext:mp4 min:1GiB` for JPGs whose names contain さくら or サクラ plus 旅行, or MP4s of at least 1 GiB. Put spaces around `||`. Click an active preset again to remove it.
 
 **All records** searches files in the latest saved scan of each location. Check the date and location before opening a result. Overlapping locations appear separately. Use F5 to check for changes since the scan. In Disk and the tree, F5 scans the selected folder or the parent of a selected file. Without a selection it may scan the whole location.
 
@@ -152,7 +171,7 @@ JPEG, PNG and WebP previews are created in memory only. Unsupported, damaged or 
 
 Use **Group by selection or filter** for selected loose files or all eligible loose files if nothing is selected. Try `Trip | *.pdf` to group PDFs. You can also enter the absolute path of an existing folder on the same volume within this scan. Reuse or remove the last four rules in Organize. They are saved locally. Use the Basket for moves to another drive.
 
-**Choose copies** after comparing within a folder. Keep the newest, oldest, original-looking name or a copy in the selected file’s folder. Review the other copies selected for you. To compare another folder or drive, enter a non-overlapping absolute path. Storage reads matching-size candidates in both locations and lists matches on this side only. The other side remains intact. Before executing a Basket action staged from these results, Storage checks contents and verifies that a matching copy remains. Avoid concurrent edits.
+**Choose copies** after comparing within a folder. Keep the newest, oldest, original-looking name or a copy in the selected file’s folder. Review the other copies selected for you. To compare another folder or drive, enter a non-overlapping absolute path. Storage reads matching-size candidates in both locations and lists matches on this side only. The other side remains intact. Each side shows matching file count, total count and logical bytes of matches. Two copies on one side can match one on the other. These totals do not measure reclaimable space. Before executing a Basket action staged from these results, Storage checks contents and verifies that a matching copy remains. Avoid concurrent edits.
 
 **Undo moves** works after restarting. Scan both locations and open the original folder. Paths and file identities are saved locally before moving. If the history cannot be written, moves do not start. Changed files and occupied names are skipped. Empty folders remain. The seven-day holding period does not apply. Windows requires hard-link support and an interrupted move can leave both names in place.
 

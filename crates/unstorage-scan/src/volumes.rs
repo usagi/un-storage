@@ -508,8 +508,10 @@ fn query_unix_df_single(path: &Path) -> Option<(u64, u64)> {
 	if !out.status.success() {
 		return None;
 	}
-	let entries = parse_posix_df_output(&String::from_utf8_lossy(&out.stdout));
-	entries.first().map(|e| (e.total_bytes, e.free_bytes))
+	// An explicit destination may be on tmpfs even though the disk overview omits it.
+	let stdout = String::from_utf8_lossy(&out.stdout);
+	let (_, [total, _, available], _) = split_posix_df_line(stdout.lines().nth(1)?)?;
+	(total > 0 && available <= total).then_some((total, available))
 }
 
 /// Parses `df -B1 -P` POSIX 1-byte output, filtering pseudo-filesystems.

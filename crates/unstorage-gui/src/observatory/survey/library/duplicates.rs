@@ -61,29 +61,49 @@ fn by_hash(d: &Data, ids: &[Id], m: &Meter, sample: bool, buf: &mut [u8], skippe
 	Ok(hashes.into_iter().filter(|(_, v)| v.len() > 1).collect())
 }
 
-/// A match requires every named child. Missing files, hidden rows, links and empty
-/// directories invalidate the comparison. The result never stages a folder.
+/// Bottom-up comparison uses exact child lists, including their names and kinds.
+/// A missing signature (unreadable, empty, hidden or unique) invalidates every ancestor.
 fn matching_folders(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
-	let mut parents: HashSet<_> = t.rows.iter().map(|&n| parent(d, n)).collect();
-	let mut seen = HashMap::<Vec<(u32, usize)>, Id>::new();
-	for p in parents.drain() {
+	if t.rows.is_empty() {
+		return Ok(());
+	}
+	let mut seen = HashMap::new();
+	let mut signatures = HashMap::new();
+	let mut stack = vec![(t.view.root, false)];
+	while let Some((p, visited)) = stack.pop() {
 		m.check()?;
-		if !p.is_some() || d.t.flags[p.0 as usize].covers_managed_data() {
+		let i = p.0 as usize;
+		if d.hidden[i]
+			|| d.t.flags[i].covers_managed_data()
+			|| [Flags::IS_SYMLINK_OR_JUNCTION, Flags::IS_CLOUD_PLACEHOLDER, Flags::ACCESS_DENIED]
+				.iter()
+				.any(|&flag| d.t.flags[i].contains(flag))
+		{
 			continue;
 		}
-		let mut entries = vec![];
+		if !visited {
+			stack.push((p, true));
+			stack.extend(d.t.children_of(p).filter(|&n| d.dir(n)).map(|n| (n, false)));
+			continue;
+		}
+		let mut entries = Vec::new();
 		for n in d.t.children_of(p) {
-			let Some(&group) = t.copies.get(&n) else {
+			let dir = d.dir(n);
+			let group = if dir { signatures.get(&n) } else { t.copies.get(&n) };
+			let Some(&group) = group else {
 				entries.clear();
 				break;
 			};
-			entries.push((d.t.name[n.0 as usize].0, group));
+			entries.push((d.t.name[n.0 as usize].0, dir, group));
 		}
 		if entries.is_empty() {
 			continue;
 		}
 		entries.sort_unstable();
-		if let Some(first) = seen.insert(entries, p) {
+		let next = seen.len();
+		let (signature, first) = *seen.entry(entries).or_insert((next, p));
+		signatures.insert(p, signature);
+		if first != p {
 			t.same_folders.extend([first, p]);
 		}
 	}
@@ -147,6 +167,41 @@ pub(super) fn find(d: &Data, t: &mut Table, m: &Meter) -> Result<(), String> {
 	m.check()
 }
 
+#[derive(Default)]
+struct Coverage {
+	total: usize,
+	common: usize,
+	bytes: u64,
+	incomplete: bool,
+}
+impl Coverage {
+	fn observe(&mut self, flags: Flags, size: u64) {
+		if [
+			Flags::IS_SYMLINK_OR_JUNCTION,
+			Flags::IS_CLOUD_PLACEHOLDER,
+			Flags::IS_HARDLINK_DEDUPED,
+			Flags::IS_VIRTUAL_FS_MOUNT,
+			Flags::ACCESS_DENIED,
+		]
+		.iter()
+		.any(|&f| flags.contains(f))
+		{
+			self.incomplete = true;
+		}
+		if !flags.contains(Flags::IS_DIR) {
+			self.total += 1;
+			self.incomplete |= size == 0;
+		}
+	}
+	fn count(&mut self, count: usize, size: u64) {
+		self.common += count;
+		self.bytes = self.bytes.saturating_add(size.saturating_mul(count as u64));
+	}
+	fn label(&self) -> String {
+		format!("{}/{}  {}", self.common, self.total, size(self.bytes))
+	}
+}
+
 fn compare_folder(d: &Data, t: &mut Table, path: &Path, m: &Meter) -> Result<(), String> {
 	plain_folder(path)?;
 	let canonical = |p: &Path| fs::canonicalize(p).map_err(|e| e.to_string());
@@ -159,10 +214,19 @@ fn compare_folder(d: &Data, t: &mut Table, path: &Path, m: &Meter) -> Result<(),
 	let mut buf = vec![0; BLOCK];
 	let mut sizes: HashSet<_> = t.rows.iter().map(|n| d.t.logical_bytes[n.0 as usize]).collect();
 	sizes.remove(&0);
+	let mut left = Coverage::default();
+	let mut right = Coverage::default();
+	for n in breakdown::descendants(&d.t, t.view.root) {
+		m.check()?;
+		let i = n.0 as usize;
+		left.observe(d.t.flags[i], d.t.logical_bytes[i]);
+		left.incomplete |= d.hidden[i];
+	}
 	let mut external = HashMap::new();
 	let mut shared = HashSet::new();
 	for (i, &size) in reference.logical_bytes.iter().enumerate() {
 		m.check()?;
+		right.observe(reference.flags[i], size);
 		if !sizes.contains(&size) || reference.flags[i].contains(Flags::IS_DIR) {
 			continue;
 		}
@@ -174,7 +238,7 @@ fn compare_folder(d: &Data, t: &mut Table, path: &Path, m: &Meter) -> Result<(),
 		let file = PathBuf::from(reference.node_path(n));
 		if let Ok(hash) = digest_path(&file, &mark, size, m, false, &mut buf) {
 			shared.insert(size);
-			external.entry(hash).or_insert((file, mark, size));
+			external.entry(hash).or_insert(((file, mark, size), 0usize)).1 += 1;
 		} else {
 			t.skipped += 1;
 		}
@@ -193,8 +257,11 @@ fn compare_folder(d: &Data, t: &mut Table, path: &Path, m: &Meter) -> Result<(),
 	let mut groups: Vec<_> = groups.into_iter().collect();
 	groups.sort_unstable_by_key(|(_, v)| (std::cmp::Reverse(d.t.logical_bytes[v[0].0 as usize]), v[0].0));
 	for (hash, ids) in groups {
+		let (item, count) = external.remove(&hash).ok_or_else(warning)?;
+		left.count(ids.len(), item.2);
+		right.count(count, item.2);
 		t.checked.push(Arc::new(Group {
-			external: external.remove(&hash),
+			external: Some(item),
 			digest: hash,
 			paths: ids.iter().map(|&n| (n, PathBuf::from(d.path(n)))).collect(),
 		}));
@@ -203,6 +270,27 @@ fn compare_folder(d: &Data, t: &mut Table, path: &Path, m: &Meter) -> Result<(),
 			t.copies.insert(n, t.checked.len());
 		}
 	}
+	let status = if t.skipped > 0 || left.incomplete || right.incomplete {
+		tr("一部未確認", "Incomplete")
+	} else if left.common == 0 {
+		tr("共通なし", "No matches")
+	} else if left.common == left.total && right.common == right.total {
+		tr("内容は相互に存在", "All contents on both sides")
+	} else if left.common == left.total {
+		tr("比較先に全内容あり", "Covered by reference")
+	} else if right.common == right.total {
+		tr("こちらに全内容あり", "Covers reference")
+	} else {
+		tr("一部共通", "Partial overlap")
+	};
+	t.overlap = Some(format!(
+		"{}  {} {}   ·   {} {}",
+		status,
+		tr("こちら", "Here"),
+		left.label(),
+		tr("比較先", "Reference"),
+		right.label()
+	));
 	m.check()
 }
 pub(super) struct Group {
