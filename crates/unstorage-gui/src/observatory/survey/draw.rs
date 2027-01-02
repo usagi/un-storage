@@ -718,6 +718,14 @@ impl State {
 				Find => (i18n::msg(Msg::EditFindBtn), i18n::msg(Msg::EditFindHint)),
 				Save => (i18n::msg(Msg::EditSaveBtn), i18n::msg(Msg::EditSaveHint)),
 				Compare => (i18n::msg(Msg::EditDiffBtn), i18n::msg(Msg::EditDiffHint)),
+				Action::Commands => (
+					library::tr("実行", "Run"),
+					library::tr("操作を検索 · Ctrl+K", "Find a command · Ctrl+K"),
+				),
+				Action::RestoreAs(_) => (
+					library::tr("ここに戻す", "Restore here"),
+					library::tr("同一ドライブの絶対パス（名前を含む）", "Full path including name on the same drive"),
+				),
 				Action::EditGoal => (i18n::msg(Msg::GoalApply), i18n::msg(Msg::GoalHint)),
 				EditArchiveDest | Action::StageArchive(_) | Action::StageArchiveInsight(_) => {
 					(i18n::msg(Msg::EditArchiveBtn), i18n::msg(Msg::EditArchiveHint))
@@ -1104,10 +1112,13 @@ impl State {
 
 		if matches!(
 			self.editing,
-			Some(Action::EditGoal | EditArchiveDest | Action::StageArchive(_) | Action::StageArchiveInsight(_))
+			Some(Action::RestoreAs(_) | Action::EditGoal | EditArchiveDest | Action::StageArchive(_) | Action::StageArchiveInsight(_))
 		) {
 			self.hits.retain(|(_, a)| matches!(a, Submit | Close));
 			self.track = None;
+		}
+		if self.editing == Some(Action::Commands) {
+			self.draw_commands(c, w, h, p);
 		}
 		if self.editing == Some(Find) {
 			self.hits.retain(|(_, a)| matches!(a, Submit | Close));

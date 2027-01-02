@@ -2,11 +2,13 @@
 
 [English](README.md) | **日本語** · [取扱説明書 (JA)](docs/manual.ja.md) · [User Manual (EN)](docs/manual.en.md)
 
-何がディスクを埋めているかを見て、前回から増えた物を知り、7 日間は取り消せる形で片付ける。Windows と GNU/Linux のデスクトップアプリ兼コマンドラインツールです。Safe Rust と [UNUIT](https://github.com/usagi/un-uit) で作っています。
+何がディスクを埋めているかを見て、前回から増えた物を知り、7 日間は取り消せる形で片付ける。Windows と GNU/Linux のデスクトップアプリ兼コマンドラインツールです。Rust と [UNUIT](https://github.com/usagi/un-uit) で作っています。
 
 **対応**: Windows 10 / 11 と GNU/Linux（どちらも 64 ビット）。 **利用条件**: 無料。個人でも仕事でも使えます（MIT License）。
 
 ![円盤の画面。金色が空き、輪が使っている物、緑の縁が片付けられる物](assets/screenshots/disk-annular.png)
+
+**Ctrl+K** で操作を検索し、複数の場所を固定して比べられます。Windows の **Ctrl+F5** は NTFS 変更履歴を使った手動更新です。履歴が使えない場合は対象全体を再走査します。
 
 ## はじめかた
 
@@ -81,6 +83,7 @@ cargo run --release -p unstorage-cli
 | クレート | 役割 |
 |---|---|
 | [`crates/unstorage-core`](crates/unstorage-core) | `SoA` アリーナ木、インターナー、根拠付き意味分類、3階層ディスカバリー、二段階お掃除バスケット、`.unsnap` 読み書き、時点差分、多形式ストリーミング出力 |
+| [`crates/unstorage-sys`](crates/unstorage-sys) | Windows の変更ジャーナルとファイル参照番号の読み取りを隔離する小さな OS 境界 |
 | [`crates/unstorage-scan`](crates/unstorage-scan) | Windows / GNU/Linux 並列スキャナー、Safe Rust 製 MS-VHDX + `ext4` 透過解析器、Steam マニフェスト非破壊診断 |
 | [`crates/unstorage-mcp`](crates/unstorage-mcp) | 読み取り専用＋バスケット提案限定のローカル MCP (`stdio`, JSON-RPC 2.0) サーバー |
 | [`crates/unstorage-gui`](crates/unstorage-gui) | `UNUIT` ネイティブデスクトップ観測室（`--features observatory`） |

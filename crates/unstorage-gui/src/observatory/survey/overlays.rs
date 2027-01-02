@@ -969,7 +969,7 @@ impl State {
 		text(c, left, panel.y + 14., panel.w - 220., 16., p.ink, title, 0.);
 		text(c, left, panel.y + 42., panel.w - 220., 12.5, p.dim, i18n::msg(Msg::CustodyHow), 0.);
 		let idle = self.job.is_none();
-		if idle {
+		if idle && self.custody.iter().any(|e| !e.kept) {
 			draw_button(
 				self,
 				c,
@@ -982,7 +982,7 @@ impl State {
 		}
 
 		let list_y = panel.y + 74.;
-		let row_h = 54.;
+		let row_h = 86.;
 		let visible = ((panel.bottom() - 10. - list_y) / row_h).floor().max(1.) as usize;
 		let start = self.custody_offset.min(self.custody.len().saturating_sub(visible));
 		self.custody_offset = start;
@@ -1023,6 +1023,20 @@ impl State {
 				continue;
 			}
 			for (x, bw, action, label) in [
+				(400., 150., Action::RestoreAs(index), library::tr("別名で戻す…", "Restore as…")),
+				(244., 96., Action::Postpone(index, false), library::tr("＋7日", "+7 days")),
+				(
+					142.,
+					136.,
+					Action::Postpone(index, true),
+					library::tr("自動解放を停止", "Stop expiry"),
+				),
+			] {
+				if days.is_some() || matches!(action, Action::RestoreAs(_)) {
+					draw_button(self, c, area(row.right() - x, y + 47., bw, 30.), action, label, false, p);
+				}
+			}
+			for (x, bw, action, label) in [
 				(296., 104., Action::RestoreHeld(index), Msg::CustodyRestore),
 				(186., 104., Action::AskRelease(Some(index)), Msg::CustodyReleaseOne),
 				(76., 70., Action::RevealHeld(index), Msg::CustodyReveal),
@@ -1041,8 +1055,14 @@ impl State {
 				(entry.original.to_string_lossy().into_owned(), entry.bytes)
 			}
 			None => (
-				i18n::fmt(Msg::CustodyAllItemsFmt, &[("n", &self.custody.len().to_string())]),
-				self.custody_total_bytes(),
+				i18n::fmt(
+					Msg::CustodyAllItemsFmt,
+					&[("n", &self.custody.iter().filter(|e| !e.kept).count().to_string())],
+				),
+				self.custody
+					.iter()
+					.filter(|e| !e.kept)
+					.fold(0u64, |sum, e| sum.saturating_add(e.bytes)),
 			),
 		};
 		let modal_w = (w - 80.).clamp(560., 680.);

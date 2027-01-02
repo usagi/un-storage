@@ -9,6 +9,28 @@ use std::path::{Path, PathBuf};
 
 use unstorage_core::{ArenaTree, save_unsnap};
 
+pub(super) const LIMIT: u64 = 512 << 20;
+struct Limited<W> {
+	out: W,
+	left: u64,
+}
+impl<W: std::io::Write> std::io::Write for Limited<W> {
+	fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+		if b.len() as u64 > self.left {
+			return Err(std::io::Error::other(if super::i18n::is_ja() {
+				"自動記録の合計上限 512 MiB"
+			} else {
+				"Automatic records limit: 512 MiB"
+			}));
+		}
+		let n = self.out.write(b)?;
+		self.left -= n as u64;
+		Ok(n)
+	}
+	fn flush(&mut self) -> std::io::Result<()> {
+		self.out.flush()
+	}
+}
 const DAY: i64 = 86_400;
 /// Besides the newest records, the oldest one of each age range stays, so it can age into the next range.
 const AGE_RANGES: [(i64, i64); 6] = [
@@ -112,6 +134,16 @@ impl RecordStore {
 		if tree.scanned_at_unix_secs <= 0 || tree.root_path.is_empty() {
 			return Ok(());
 		}
+		let lock = fs::File::options()
+			.create(true)
+			.truncate(false)
+			.write(true)
+			.open({
+				fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+				self.dir.join("records.lock")
+			})
+			.map_err(|e| e.to_string())?;
+		lock.lock().map_err(|e| e.to_string())?;
 		let folder = self.folder(&tree.root_path);
 		fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
 		if unstorage_scan::query_volume_space(&folder).is_some_and(|(_, free)| free < MIN_FREE_BYTES) {
@@ -119,20 +151,20 @@ impl RecordStore {
 		}
 		// Left behind when the app was closed while writing. Only one instance runs at a time.
 		for left in fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.path()) {
-			if left.extension().is_some_and(|x| x == "partial") {
+			if left.extension().is_some_and(|x| x == "partial") && parse(left.with_extension("unsnap")).is_some() {
 				let _ = fs::remove_file(&left);
 			}
 		}
 		let name = format!("{}-{}", tree.scanned_at_unix_secs, estimated_total(tree));
 		let partial = folder.join(format!("{name}.partial"));
-		let written = fs::File::create(&partial)
-			.map_err(|e| e.to_string())
-			.and_then(|f| {
-				let mut out = BufWriter::with_capacity(256 * 1024, f);
-				save_unsnap(tree, &mut out).map_err(|e| e.to_string())?;
-				out.flush().map_err(|e| e.to_string())
-			})
-			.and_then(|()| fs::rename(&partial, folder.join(format!("{name}.unsnap"))).map_err(|e| e.to_string()));
+		let left = LIMIT.saturating_sub(self.total_bytes());
+		let f = fs::File::create_new(&partial).map_err(|e| e.to_string())?;
+		let written = (|| {
+			let mut out = BufWriter::with_capacity(256 * 1024, Limited { out: f, left });
+			save_unsnap(tree, &mut out).map_err(|e| e.to_string())?;
+			out.flush().map_err(|e| e.to_string())
+		})()
+		.and_then(|()| fs::rename(&partial, folder.join(format!("{name}.unsnap"))).map_err(|e| e.to_string()));
 		if written.is_err() {
 			let _ = fs::remove_file(&partial);
 		}
@@ -212,6 +244,13 @@ mod tests {
 	use super::*;
 	use unstorage_core::{NodeFlags, NodeId};
 
+	#[test]
+	fn cap_refuses_the_entire_overflowing_write() {
+		let mut l = Limited { out: Vec::new(), left: 3 };
+		l.write_all(b"ab").unwrap();
+		assert!(l.write_all(b"cd").is_err());
+		assert_eq!(l.out, b"ab");
+	}
 	#[test]
 	fn daily_records_thin_out_but_keep_reaching_back() {
 		let mut kept: Vec<i64> = Vec::new();

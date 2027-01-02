@@ -176,7 +176,7 @@ fn is_personal_file(d: &Data, n: Id) -> bool {
 		)
 	})
 }
-fn returned_paths(d: &Data, logs: &[ExecutionLogEntry]) -> Vec<(Id, u64)> {
+pub(super) fn returned_paths(d: &Data, logs: &[ExecutionLogEntry]) -> Vec<(Id, u64)> {
 	let mut seen = HashSet::new();
 	let mut rows = vec![];
 	for log in logs {

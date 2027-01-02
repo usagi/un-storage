@@ -2,11 +2,13 @@
 
 **English** | [日本語](README.ja.md) · [User Manual (EN)](docs/manual.en.md) · [取扱説明書 (JA)](docs/manual.ja.md)
 
-See what fills your disk, find out what grew since last time, and tidy it up with seven days to change your mind. A desktop app and command line tool for Windows and GNU/Linux, written in Safe Rust with [UNUIT](https://github.com/usagi/un-uit).
+See what fills your disk, find out what grew since last time, and tidy it up with seven days to change your mind. A desktop app and command line tool for Windows and GNU/Linux, written in Rust with [UNUIT](https://github.com/usagi/un-uit).
 
 **Runs on**: Windows 10 / 11 and GNU/Linux (both 64-bit). **Terms**: free for personal and commercial use (MIT License).
 
 ![The disc: free space in gold, what fills the rest, and a green rim for what can be tidied up](assets/screenshots/disk-annular.png)
+
+**Ctrl+K** finds commands and pins locations for comparison. On Windows, **Ctrl+F5** requests an NTFS journal refresh. If the journal is unavailable the whole scan location is rescanned.
 
 ## Quick Start
 
@@ -81,6 +83,7 @@ When little space is left, the app gathers what costs least to lose from the who
 | Crate | Role |
 |---|---|
 | [`crates/unstorage-core`](crates/unstorage-core) | `SoA` arena tree, segment pool, evidence-backed semantic classifier, 3-tier discovery engine, two-stage cleanup basket, `.unsnap` codec, snapshot diff, and streaming exporters |
+| [`crates/unstorage-sys`](crates/unstorage-sys) | Small Windows API boundary for reading change journals and file references |
 | [`crates/unstorage-scan`](crates/unstorage-scan) | Parallel Windows / GNU/Linux metadata scanner, Safe Rust MS-VHDX + `ext4` inspector, and non-destructive Steam manifest advisor |
 | [`crates/unstorage-mcp`](crates/unstorage-mcp) | Scoped read-only & basket-staging Model Context Protocol (`stdio`, JSON-RPC 2.0) server |
 | [`crates/unstorage-gui`](crates/unstorage-gui) | Native desktop observatory built on `UNUIT` (`--features observatory`) |

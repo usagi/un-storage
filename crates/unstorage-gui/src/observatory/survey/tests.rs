@@ -624,6 +624,7 @@ fn a_new_scan_keeps_the_place_and_the_basket() {
 	s.active_tab = WorkspaceTab::Explorer;
 	s.show_in_folders(target);
 	s.disc.open(target);
+	s.desk.pins = vec![target, inc];
 
 	// The same folder scanned again: numbering differs, `incremental` grew, and the virtual disk is gone.
 	let now = old.t.scanned_at_unix_secs + 60;
@@ -657,6 +658,7 @@ fn a_new_scan_keeps_the_place_and_the_basket() {
 		(WorkspaceTab::Explorer, Some(new_target), new_target)
 	);
 	let own: Vec<_> = s.basket.items().iter().map(|i| (i.node, i.reclaimable_bytes)).collect();
+	assert_eq!(s.desk.pins, [new_target, new_inc]);
 	assert_eq!(own, [(new_inc, 300_003_328)]);
 	assert_eq!(s.basket.mcp_proposals()[0].node, new_target);
 	assert_eq!(s.staged_total_bytes, 300_003_328);
@@ -769,7 +771,9 @@ fn i18n_and_all_v1_tabs_modals_context_menu_fit_across_dpis_and_sizes() {
 		press: Some(Action::RestoreHeld(0)),
 		..State::default()
 	};
+	pending.editing = Some(Action::RestoreAs(0));
 	pending.set_custody(s.custody[1..].to_vec());
+	assert_eq!(pending.editing, None);
 	assert!(pending.press.is_none());
 	pending.modal = ModalKind::ConfirmRelease(Some(0));
 	pending.set_custody(Vec::new());
@@ -2023,6 +2027,21 @@ fn map_and_search_controls_fit_compact_window() {
 	s.atlas.map = true;
 	check(&mut s);
 	assert!(s.hits.iter().any(|(_, a)| matches!(a, Action::DiscPick(_))));
+	for depth in 0..3 {
+		s.atlas.depth = depth;
+		for color in 0..5 {
+			s.atlas.color = color;
+			check(&mut s);
+		}
+	}
+	s.open_commands();
+	check(&mut s);
+	assert!(
+		s.hits
+			.iter()
+			.all(|(_, a)| matches!(a, Action::RunCommand(_) | Action::Submit | Action::Close))
+	);
+	s.editing = None;
 	s.atlas.full = true;
 	check(&mut s);
 	s.active_tab = WorkspaceTab::Explorer;
@@ -2043,6 +2062,51 @@ fn map_and_search_controls_fit_compact_window() {
 	assert!(s.hits.iter().any(|(_, a)| *a == Action::Across));
 }
 
+#[test]
+#[ignore = "Release-mode full-window CPU drawing benchmark, requires system fonts"]
+fn measure_large_explorer() {
+	use std::time::Instant;
+	let mut t = ArenaTree::with_capacity(2_002_001);
+	t.root_path = "D:/".into();
+	t.scanned_at_unix_secs = 1_800_000_000;
+	let root = t.add_node(Id::NONE, "D:/", 0, 0, 1, Flags::IS_DIR);
+	let names: Vec<_> = (0..1000).map(|i| format!("photo{i}.jpg")).collect();
+	for i in 0..2000 {
+		let dir = t.add_node(root, &format!("album{i}"), 0, 0, 1, Flags::IS_DIR);
+		for name in &names {
+			t.add_node(dir, name, 4096, 4096, 1, Flags::default());
+		}
+	}
+	t.rollup_subtree_sizes();
+	let start = Instant::now();
+	let d = Arc::new(Data::new(Arc::new(t), None, &Meter::default()).unwrap());
+	let mut fonts = Fonts::system().unwrap();
+	let mut s = State::default();
+	s.finish(Ok(Output::Tree(d.clone())));
+	s.active_tab = WorkspaceTab::Disk;
+	s.atlas.map = true;
+	s.atlas.depth = 2;
+	let mut pixels = vec![0; 2130 * 1281];
+	let mut frame = || {
+		let mut c = Canvas::new(&mut pixels, 2130, 1.5, &mut fonts).unwrap();
+		s.draw(&mut c, 1420., 854., 1.5);
+		std::hint::black_box(&pixels);
+	};
+	frame();
+	println!("2M tree to first frame {:?}", start.elapsed());
+	let mut times = Vec::new();
+	for _ in 0..40 {
+		let start = Instant::now();
+		frame();
+		times.push(start.elapsed());
+	}
+	times.sort_unstable();
+	println!("map p50 {:?} p95 {:?}", times[19], times[37]);
+	let start = Instant::now();
+	let hits = d.search("photo987.jpg", 0, false, &Meter::default()).unwrap();
+	println!("search {:?}, {} matches", start.elapsed(), hits.len());
+	assert_eq!(hits.len(), 2000);
+}
 #[test]
 #[ignore = "Release-mode full-window CPU drawing benchmark, requires system fonts"]
 fn measure_visual_tiers() {

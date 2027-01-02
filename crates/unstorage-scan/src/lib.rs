@@ -39,6 +39,8 @@ mod old_builds;
 pub mod organize;
 mod scanned;
 pub mod steam;
+#[cfg(any(windows, test))]
+pub mod usn;
 pub mod vhdx;
 mod vhdx_log;
 pub mod volumes;

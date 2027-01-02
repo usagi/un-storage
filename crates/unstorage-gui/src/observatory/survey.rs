@@ -21,6 +21,7 @@
 mod atlas;
 mod breakdown;
 pub(super) mod data;
+mod desk;
 mod disc;
 mod draw;
 mod filters;
@@ -28,6 +29,8 @@ mod finder;
 mod growth;
 mod library;
 mod list;
+#[cfg(windows)]
+mod ntfs;
 mod overlays;
 mod planner;
 mod recovery;
@@ -169,6 +172,16 @@ enum Action {
 	ToggleSplit,
 	Map,
 	MapColor,
+	MapDepth,
+	RefreshSelection,
+	#[cfg(windows)]
+	RefreshNtfs,
+	Commands,
+	RunCommand(usize),
+	Rules,
+	ReviewRule(usize),
+	RemoveRule(usize),
+	Pin(Id),
 	ResizeMap,
 	CopyNames,
 	CopyDetails,
@@ -207,6 +220,8 @@ enum Action {
 	ShowBasket,
 	ShowCustody,
 	RestoreHeld(usize),
+	RestoreAs(usize),
+	Postpone(usize, bool),
 	RevealHeld(usize),
 	AskRelease(Option<usize>),
 	ConfirmRelease(Option<usize>),
@@ -259,6 +274,8 @@ enum Action {
 
 enum Output {
 	Partial(Arc<Data>),
+	#[cfg(windows)]
+	Journal(Option<Arc<Data>>, Option<unstorage_scan::usn::Cursor>, String),
 	Live(Arc<Meter>, String),
 	Across(String, Vec<finder::Hit>),
 	Plans(Box<planner::Options>),
@@ -361,6 +378,7 @@ pub(super) struct State {
 	disc: disc::Disc,
 	tree_disc: disc::Disc,
 	atlas: atlas::Atlas,
+	desk: desk::Desk,
 	relief: relief::Relief,
 
 	data: Option<Arc<Data>>,
@@ -532,6 +550,7 @@ impl Default for State {
 			disc: disc::Disc::default(),
 			tree_disc: disc::Disc::default(),
 			atlas: atlas::Atlas::default(),
+			desk: desk::Desk::default(),
 			relief: relief::Relief::default(),
 			active_tab: WorkspaceTab::Disk,
 			modal: ModalKind::None,
@@ -778,7 +797,7 @@ impl State {
 		self.fast_drive_scan = settings.fast_drive_scan;
 		self.split = settings.layout.0;
 		self.atlas.map = settings.layout.1;
-		self.atlas.color = settings.layout.2.min(2);
+		self.atlas.color = settings.layout.2.min(4);
 		self.atlas.width = f32::from(settings.layout.3);
 		self.win_geometry = (settings.win_width, settings.win_height, settings.win_x, settings.win_y);
 	}
@@ -860,6 +879,10 @@ impl State {
 			if matches!(self.modal, ModalKind::ConfirmRelease(_)) {
 				self.modal = ModalKind::None;
 			}
+			if matches!(self.editing, Some(Action::RestoreAs(_))) {
+				self.editing = None;
+				self.input.blur();
+			}
 			self.custody = entries;
 		}
 	}
@@ -868,23 +891,26 @@ impl State {
 		self.custody.iter().fold(0, |sum, e| sum.saturating_add(e.bytes))
 	}
 
-	fn restore_held(&mut self, index: usize, bus: &EventLoopProxy<Answer>) {
+	fn restore_held(&mut self, index: usize, destination: Option<PathBuf>, bus: &EventLoopProxy<Answer>) {
 		let Some(entry) = self.custody.get(index).cloned() else {
 			return;
 		};
-		let label = entry.original.display().to_string();
+		let destination = destination.unwrap_or(entry.original.clone());
+		let label = destination.display().to_string();
 		self.start_exec(bus, label, move |m| {
 			m.phase(8, 1);
-			CustodyStore::for_user().ok_or("no custody folder")?.restore(&entry)?;
+			CustodyStore::for_user()
+				.ok_or("no custody folder")?
+				.restore_to(&entry, &destination)?;
 			m.done.store(1, Relaxed);
-			Ok(Output::HeldRestored(entry.original))
+			Ok(Output::HeldRestored(destination))
 		});
 	}
 
 	fn release_held(&mut self, index: Option<usize>, bus: &EventLoopProxy<Answer>) {
-		let entries = match index {
+		let entries: Vec<_> = match index {
 			Some(i) => self.custody.get(i).cloned().into_iter().collect(),
-			None => self.custody.clone(),
+			None => self.custody.iter().filter(|e| !e.kept).cloned().collect(),
 		};
 		let Some(probe) = entries.first().map(|e| e.folder().to_path_buf()) else {
 			return;
@@ -1486,6 +1512,26 @@ impl State {
 		self.hover = None;
 
 		match out {
+			#[cfg(windows)]
+			Ok(Output::Journal(result, cursor, message)) => {
+				self.phase = AppPhase::Ready;
+				if !cancelled {
+					if let Some(mut data) = result {
+						if let Some(fresh) = Arc::get_mut(&mut data) {
+							fresh.cursor = cursor;
+						}
+						self.fresh = Some((data, secs));
+						self.adopt_fresh();
+					} else if let Some(d) = self.data.as_mut().and_then(Arc::get_mut) {
+						d.cursor = cursor;
+					}
+					if self.notice.is_empty() {
+						self.notice = message;
+					} else {
+						self.notice = format!("{message}  ·  {}", self.notice);
+					}
+				}
+			}
 			Ok(Output::Partial(data)) => {
 				self.phase = AppPhase::Ready;
 				if !cancelled {
@@ -1952,6 +1998,11 @@ impl State {
 		self.disc = disc::Disc::default();
 		self.tree_disc = disc::Disc::default();
 		self.atlas.key = None;
+		self.desk = desk::Desk::default();
+		if self.editing == Some(Action::Commands) {
+			self.editing = None;
+			self.input.blur();
+		}
 		self.atlas.full = false;
 		self.click = None;
 		self.since = None;
@@ -2008,6 +2059,10 @@ impl State {
 	}
 
 	fn scroll(&mut self, by: isize) {
+		if self.editing == Some(Action::Commands) {
+			self.desk.offset = self.desk.offset.saturating_add_signed(by);
+			return;
+		}
 		if self.is_busy_executing() || self.context_menu.is_some() {
 			return;
 		}
@@ -2200,6 +2255,25 @@ impl State {
 			return;
 		};
 		let v = self.input.value().trim().trim_matches('"').to_owned();
+		if action == Action::Commands {
+			self.run_command(None, bus);
+			return;
+		}
+		if let Action::RestoreAs(index) = action {
+			if self.refresh.is_some() || self.job.is_some() {
+				self.notice = i18n::msg(Msg::RefreshBusyWait).into();
+				return;
+			}
+			if !Path::new(&v).is_absolute() {
+				self.notice = library::tr("名前を含む絶対パスを指定してください", "Enter the full path including the name").into();
+				return;
+			}
+			self.editing = None;
+			self.input.blur();
+			self.fresh = None;
+			self.restore_held(index, Some(PathBuf::from(v)), bus);
+			return;
+		}
 		if action == Action::Files(library::Cmd::Reference) {
 			self.submit_reference(PathBuf::from(v), bus);
 			return;
@@ -2618,7 +2692,9 @@ impl State {
 		}
 
 		let tabs = self.files.remap_tabs(&old, &new);
+		let pins = self.desk.pins.iter().copied().filter_map(moved).collect();
 		self.open_tree(new.clone(), secs);
+		self.desk.pins = pins;
 		self.files.restore_tabs(tabs);
 		self.basket = basket;
 		self.insight_scope_choice = scopes;
@@ -2752,6 +2828,22 @@ impl State {
 			self.context_menu = None;
 		}
 		match a {
+			#[cfg(windows)]
+			Action::RefreshNtfs => self.refresh_ntfs(bus),
+			Action::RefreshSelection => self.refresh_branch(bus),
+			Action::Commands => self.open_commands(),
+			Action::Rules => self.rules_list(None),
+			Action::ReviewRule(i) => self.rules_list(Some(i)),
+			Action::RemoveRule(i) => self.remove_rule(i),
+			Action::RunCommand(i) => self.run_command(Some(i), bus),
+			Action::Pin(n) => {
+				if self.desk.pins.contains(&n) {
+					self.desk.pins.retain(|&id| id != n);
+				} else {
+					self.desk.pins.push(n);
+				}
+				self.open_commands();
+			}
 			Action::Protect(id, next) => {
 				let Some(d) = self.data.clone() else {
 					return;
@@ -2913,7 +3005,26 @@ impl State {
 				self.modal = ModalKind::None;
 				self.active_tab = WorkspaceTab::Custody;
 			}
-			RestoreHeld(index) => self.restore_held(index, bus),
+			RestoreHeld(index) => self.restore_held(index, None, bus),
+			Action::RestoreAs(index) => {
+				if let Some(entry) = self.custody.get(index) {
+					let initial = entry.original.display().to_string();
+					self.editing = Some(a);
+					self.set_input_text(&initial);
+				}
+			}
+			Action::Postpone(index, forever) => {
+				if let Some(entry) = self.custody.get(index) {
+					self.notice = match CustodyStore::for_user()
+						.ok_or_else(|| "no custody folder".to_owned())
+						.and_then(|s| s.postpone(entry, forever))
+					{
+						Ok(()) => library::tr("預かり期限を変更しました", "Custody deadline updated").to_owned(),
+						Err(e) => e,
+					};
+					self.refresh_custody();
+				}
+			}
 			RevealHeld(index) => {
 				if let Some(entry) = self.custody.get(index)
 					&& let Err(e) = unpm::reveal_in_file_manager(&entry.folder().join("payload").to_string_lossy())
@@ -3155,9 +3266,13 @@ impl State {
 				self.atlas.map = !self.atlas.map;
 				self.persist_settings();
 			}
+			Action::MapDepth => {
+				self.atlas.map = true;
+				self.atlas.depth = (self.atlas.depth + 1) % 3;
+			}
 			Action::MapColor => {
 				self.atlas.map = true;
-				self.atlas.color = (self.atlas.color + 1) % 3;
+				self.atlas.color = (self.atlas.color + 1) % 5;
 				self.persist_settings();
 			}
 
@@ -3981,14 +4096,22 @@ impl State {
 }
 
 fn scan_target(p: &Path, m: &Meter, file_table: FileTableUse, exclude_dot_dirs: bool, keep_record: bool) -> Result<Arc<Data>, String> {
+	#[cfg(windows)]
+	let cursor = unstorage_scan::usn::Cursor::begin(p).ok();
 	let t = Arc::new(data::open_any_target(p, m, file_table)?);
 	let data = Data::new_with_options(t.clone(), None, m, exclude_dot_dirs)?;
+	#[cfg(windows)]
+	let data = Data { cursor, ..data };
 	if keep_record
 		&& p.is_dir()
 		&& let Some(store) = RecordStore::for_user()
 	{
 		// The result is shown right away. A failed record only means there is nothing to compare with later.
-		std::thread::spawn(move || store.keep(&t));
+		std::thread::spawn(move || {
+			if let Err(e) = store.keep(&t) {
+				eprintln!("{}: {e}", library::tr("自動記録を保存できません", "Automatic record failed"));
+			}
+		});
 	}
 	Ok(Arc::new(data))
 }

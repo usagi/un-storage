@@ -908,7 +908,7 @@ impl State {
 		let mut disc = std::mem::take(&mut self.disc);
 		let picked = disc
 			.picked
-			.filter(|id| self.atlas.map && d.t.parent.get(id.0 as usize) == Some(&disc.root()));
+			.filter(|id| self.atlas.map && (id.0 as usize) < d.t.len() && d.t.is_ancestor(disc.root(), *id, false));
 		disc.refresh_model(&d, vol_total.saturating_sub(free), free);
 		if let Some(id) = picked {
 			disc.pick(id);
@@ -942,6 +942,15 @@ impl State {
 			Action::EditGoal,
 			library::tr("空きの目標", "Set goal"),
 			false,
+			p,
+		);
+		draw_step_button(
+			self,
+			c,
+			area(504., top, 66., 28.),
+			Action::MapDepth,
+			&format!("{} {}", library::tr("階層", "Depth"), 1 + self.atlas.depth),
+			self.atlas.map,
 			p,
 		);
 		let plot = area(
@@ -993,7 +1002,8 @@ impl State {
 			false,
 			p,
 		);
-		let title_w = right - x - 16.;
+		let title_w = right - x - 100.;
+		draw_button(self, c, area(right - 88., 66., 80., 34.), Action::Commands, "Ctrl+K", false, p);
 		let (title, sub) = if disc.model.spots.is_some() {
 			self.growth_heading(d, disc)
 		} else {
@@ -1012,7 +1022,13 @@ impl State {
 			} else {
 				Msg::DiscSubFolderFmt
 			};
-			let sub = if root == Id(0) {
+			let sub = if self.atlas.map {
+				library::tr(
+					"面積は占有量 · Ctrl＋ホイールで移動 · Ctrl＋K で比較に固定",
+					"Area shows disk usage · Ctrl+wheel to zoom · Ctrl+K to pin",
+				)
+				.to_owned()
+			} else if root == Id(0) {
 				i18n::fmt(msg, &[("n", &grouped(d.t.len()))])
 			} else {
 				fit_path_middle(c, &d.path(root), 12.5, title_w - 20.)

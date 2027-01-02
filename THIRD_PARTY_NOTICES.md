@@ -123,10 +123,11 @@ SOFTWARE.
 | cargo | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | cargo | unicode-linebreak | 0.1.5 | Apache-2.0 |
 | cargo | unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 |
-| cargo | unstorage-core | 1.7.1 | MIT |
-| cargo | unstorage-gui | 1.7.1 | MIT |
-| cargo | unstorage-mcp | 1.7.1 | MIT |
-| cargo | unstorage-scan | 1.7.1 | MIT |
+| cargo | unstorage-core | 1.8.0 | MIT |
+| cargo | unstorage-gui | 1.8.0 | MIT |
+| cargo | unstorage-mcp | 1.8.0 | MIT |
+| cargo | unstorage-scan | 1.8.0 | MIT |
+| cargo | unstorage-sys | 1.8.0 | MIT |
 | cargo | unuit | 2.1.0 | MIT |
 | cargo | unuit-canvas | 3.1.0 | MIT |
 | cargo | unuit-line | 2.1.0 | MIT |
@@ -18563,7 +18564,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### unstorage-core 1.7.1 (cargo)
+### unstorage-core 1.8.0 (cargo)
 
 License: MIT
 
@@ -18589,7 +18590,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-gui 1.7.1 (cargo)
+### unstorage-gui 1.8.0 (cargo)
 
 License: MIT
 
@@ -18615,7 +18616,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-mcp 1.7.1 (cargo)
+### unstorage-mcp 1.8.0 (cargo)
 
 License: MIT
 
@@ -18641,7 +18642,33 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### unstorage-scan 1.7.1 (cargo)
+### unstorage-scan 1.8.0 (cargo)
+
+License: MIT
+
+MIT License
+
+Copyright (c) 2026 USAGI.NETWORK / Usagi Ito
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+### unstorage-sys 1.8.0 (cargo)
 
 License: MIT
 

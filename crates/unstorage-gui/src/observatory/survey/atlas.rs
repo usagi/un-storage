@@ -12,6 +12,8 @@ pub(super) struct Atlas {
 	pub layer: Vec<[u8; 4]>,
 	pub ring_key: Option<(usize, Theme, Option<Id>, Option<Action>)>,
 	pub color: u8,
+	pub depth: u8,
+	children: std::collections::HashMap<Id, Vec<Tile>>,
 	pub width: f32,
 	pub drag_offset: Option<f32>,
 	pub full: bool,
@@ -102,6 +104,37 @@ fn layout(items: &[Tile], r: Bounds, visit: &mut impl FnMut(Tile, Bounds)) {
 }
 /// Interpolate once per scanline. Keep edges and the reflection anchored to
 /// the unclipped tile, even when only a small part of the map is visible.
+fn nested(
+	items: &[Tile],
+	plot: Bounds,
+	d: &Data,
+	depth: u8,
+	cache: &mut std::collections::HashMap<Id, Vec<Tile>>,
+	out: &mut Vec<(Tile, Bounds)>,
+) {
+	layout(items, plot, &mut |item, b| {
+		if depth > 0
+			&& b.w >= 112.
+			&& b.h >= 90.
+			&& let Some(n) = item.id
+			&& d.dir(n)
+			&& !d.hidden[n.0 as usize]
+		{
+			let children = cache
+				.remove(&n)
+				.unwrap_or_else(|| largest(d.t.children_of(n), |id| d.t.allocated_bytes[id.0 as usize]));
+			if !children.is_empty() && children.iter().map(|t| u128::from(t.weight)).sum::<u128>() == u128::from(item.weight) {
+				out.push((item, area(b.x, b.y, b.w, 30.)));
+				nested(&children, area(b.x + 3., b.y + 30., b.w - 6., b.h - 33.), d, depth - 1, cache, out);
+				cache.insert(n, children);
+				return;
+			}
+			cache.insert(n, children);
+		}
+		out.push((item, b));
+	});
+}
+
 fn tile_face(c: &mut Canvas<'_>, tile: Bounds, tier: u8, base: u32, edge: u32, p: Palette, selected: bool) {
 	let short = tile.w.min(tile.h);
 	let rich = tier == 3 && short >= 36.;
@@ -238,6 +271,8 @@ impl State {
 		let label = match self.atlas.color {
 			1 => tr("更新日", "Age"),
 			2 => tr("増減", "Change"),
+			3 => tr("保護", "Protection"),
+			4 => tr("管理元", "Owner"),
 			_ => tr("種類", "Type"),
 		};
 		draw_step_button(
@@ -259,6 +294,7 @@ impl State {
 			} else {
 				largest(d.t.children_of(root), weight)
 			};
+			self.atlas.children.clear();
 			self.atlas.key = Some(key);
 			self.atlas.ring_key = None;
 		}
@@ -284,10 +320,19 @@ impl State {
 			);
 		}
 		let total = items.iter().fold(0_u64, |sum, t| sum.saturating_add(t.weight));
-		layout(&items, plot, &mut |item, b| {
+		let mut rectangles = Vec::with_capacity(items.len());
+		nested(
+			&items,
+			plot,
+			d,
+			if results { 0 } else { self.atlas.depth },
+			&mut self.atlas.children,
+			&mut rectangles,
+		);
+		for (item, b) in rectangles {
 			let tile = area(b.x + 1., b.y + 1., (b.w - 2.).max(0.), (b.h - 2.).max(0.));
 			if tile.w < 1. || tile.h < 1. {
-				return;
+				continue;
 			}
 			let Some(n) = item.id.filter(|id| !d.hidden[id.0 as usize]) else {
 				c.rect(tile, 3., p.raised, 0.);
@@ -303,7 +348,7 @@ impl State {
 						0.,
 					);
 				}
-				return;
+				continue;
 			};
 			let idx = n.0 as usize;
 			let color = match self.atlas.color {
@@ -319,6 +364,19 @@ impl State {
 					std::cmp::Ordering::Greater => p.rose,
 					std::cmp::Ordering::Equal => p.dim,
 				},
+				3 if d.t.is_protected_or_inside_protected(n) => p.rose,
+				3 if d.protection.active() && d.protection.blocks(Path::new(&d.path(n)), false) => p.accent,
+				3 => p.dim,
+				4 => {
+					use unstorage_core::ownership::Owner;
+					match d.t.owner_of(n) {
+						Some(Owner::Game | Owner::Steam | Owner::Epic | Owner::Gog | Owner::Unreal | Owner::Saves) => p.blue,
+						Some(Owner::Photos | Owner::Project) => p.mint,
+						Some(Owner::Sync | Owner::Backup) => p.rose,
+						Some(_) => p.accent,
+						None => p.dim,
+					}
+				}
 				_ if d.dir(n) => p.blue,
 				_ => match breakdown::kind(&breakdown::extension(d.name(n)).to_ascii_lowercase()) {
 					Msg::KindImage => p.mint,
@@ -341,7 +399,8 @@ impl State {
 			let protected = d.t.is_protected_or_inside_protected(n);
 			let name = d.name(n);
 			if hot {
-				caption = Some(format!("{}   {}", size(item.weight), d.path(n)));
+				let owner = d.t.owner_of(n).map_or("", |o| o.label(i18n::is_ja()));
+				caption = Some(format!("{}  {owner}  {}", size(item.weight), d.path(n)));
 			}
 			self.hits.push((tile, action));
 			let tier = self.visual_tier;
@@ -395,10 +454,16 @@ impl State {
 					text(c, tile.x + pad, tile.y + 43., width, 12., p.ink, draw::signed(d.delta(n)), 0.);
 				}
 			}
-		});
+		}
 		let mut label = caption.unwrap_or_else(|| match self.atlas.color {
 			1 => tr("緑 7日以内 · 青 90日以内 · 金 1年以内", "Green ≤7d · Blue ≤90d · Gold ≤1y").into(),
 			2 if d.earlier.is_none() => tr("比較用の記録なし", "No earlier scan").into(),
+			3 => tr("赤 保護対象 · 金 ユーザー指定と重複", "Red protected · Gold overlaps a user rule").into(),
+			4 => tr(
+				"青 ゲーム · 緑 制作 · 赤 同期・バックアップ · 金 その他",
+				"Blue games · Green creative · Red sync/backup · Gold other",
+			)
+			.into(),
 			2 => tr("赤 増加 · 緑 減少", "Red increased · Green decreased").into(),
 			_ => tr(
 				"◇ 保護  ✓ 予定  ·  ダブルクリックで開く",

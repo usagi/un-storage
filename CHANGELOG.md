@@ -4,6 +4,16 @@ All notable changes to **U.N. Storage** are documented in this file.
 
 ## [Unreleased]
 
+## [1.8.0] - 2027-01-02
+
+- Press Ctrl+F5 on Windows to refresh a live scan using NTFS journal changes. Fall back to a full walk when a safe scope cannot be identified.
+- Bundle UN Package Manager 2.14.1 on Windows. On Linux, use the standalone 2.14.1 manager for interrupted updates.
+
+- Explore up to three treemap levels. Color by protection or likely owner, and pin items for comparison from Ctrl+K.
+- Search commands, compare nearby 7- and 30-day records, revisit cleared paths and manage protection rules even for unavailable drives.
+- Extend custody by a week, suspend expiry or restore under a different name on the same volume. Bulk release skips suspended items.
+- Limit automatic scan records across all locations to 512 MiB.
+
 ## [1.7.1] - 2027-01-02
 
 - Reject redirected custody and restore paths. Keep conflicting items in custody instead of replacing a new file.

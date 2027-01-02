@@ -104,6 +104,20 @@ impl App {
 			if s.input.composing() {
 				return;
 			}
+			if s.editing == Some(Action::Commands) {
+				match k {
+					Key::Named(NamedKey::ArrowUp) => {
+						s.scroll(-1);
+						return;
+					}
+					Key::Named(NamedKey::ArrowDown) => {
+						s.scroll(1);
+						return;
+					}
+					Key::Named(NamedKey::Enter) => {}
+					_ => s.desk.offset = 0,
+				}
+			}
 			let movement = match k {
 				Key::Named(NamedKey::ArrowLeft) => Some(Motion::Left),
 				Key::Named(NamedKey::ArrowRight) => Some(Motion::Right),
@@ -165,6 +179,7 @@ impl App {
 			let [letter] = ch.as_bytes() else { return };
 			// Opening a snapshot and choosing a scan location are specific to this workspace.
 			let a = match letter.to_ascii_lowercase() {
+				b'k' if s.modal == ModalKind::None => Action::Commands,
 				b'i' => Action::Invert,
 				b'c' if self.mods.shift_key() => Action::CopyDetails,
 				b'c' if self.mods.alt_key() => Action::CopyNames,
@@ -235,6 +250,11 @@ impl App {
 					s.notice = e;
 				}
 			}
+			return;
+		}
+		#[cfg(windows)]
+		if self.mods.control_key() && matches!(k, Key::Named(NamedKey::F5)) && s.modal == ModalKind::None {
+			s.act(Action::RefreshNtfs, &self.proxy);
 			return;
 		}
 		if matches!(k, Key::Named(NamedKey::F5))
@@ -648,7 +668,12 @@ impl ApplicationHandler<Answer> for App {
 				self.remainder -= n;
 				s.press = None;
 				s.click = None;
-				if self.mods.control_key() && s.modal == ModalKind::None && s.active_tab == WorkspaceTab::Disk && s.job.is_none() {
+				if self.mods.control_key()
+					&& s.editing.is_none()
+					&& s.modal == ModalKind::None
+					&& s.active_tab == WorkspaceTab::Disk
+					&& s.job.is_none()
+				{
 					if n < 0. {
 						s.act(Action::DiscUp, &self.proxy);
 					} else if n > 0.

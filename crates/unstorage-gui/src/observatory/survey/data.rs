@@ -260,6 +260,8 @@ pub(super) fn suggest_default_archive_root(report: &SystemStorageReport, current
 }
 
 pub(in crate::observatory) struct Data {
+	#[cfg(windows)]
+	pub cursor: Option<unstorage_scan::usn::Cursor>,
 	pub protection: unstorage_core::protection::Protection,
 	pub t: Arc<ArenaTree>,
 	pub before: Vec<u64>,
@@ -315,6 +317,8 @@ impl Data {
 		);
 
 		let mut d = Self {
+			#[cfg(windows)]
+			cursor: None,
 			protection: unstorage_core::protection::Protection::load(),
 			added_bytes: 0,
 			expanded_bytes: 0,
@@ -347,6 +351,8 @@ impl Data {
 			},
 		);
 		Arc::new(Self {
+			#[cfg(windows)]
+			cursor: self.cursor,
 			protection: unstorage_core::protection::Protection::load(),
 			t: self.t.clone(),
 			before: self.before.clone(),
@@ -367,6 +373,8 @@ impl Data {
 	/// The same tree compared with `old`; everything already known about the tree is reused.
 	pub fn with_earlier(&self, old: &ArenaTree, m: &Meter) -> Result<Self, String> {
 		let mut next = Self {
+			#[cfg(windows)]
+			cursor: self.cursor,
 			protection: self.protection.clone(),
 			added_bytes: 0,
 			expanded_bytes: 0,

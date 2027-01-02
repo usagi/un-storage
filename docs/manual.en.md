@@ -94,6 +94,28 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 ## Detailed Guide
 
 <details>
+<summary>Refresh changed folders on Windows</summary>
+
+**Ctrl+F5** or **Ctrl+K → Refresh NTFS changes** requests a refresh of the current scan location. F5 rescans only the selection.
+
+- Storage reads the NTFS change journal without elevation and walks the smallest common folder covering the changes, including both sides of a move within the scan. With no recorded changes, the view stays in place. Close files being written before refreshing.
+- The baseline lives only in memory. After opening a snapshot, or if gaps, high activity or access restrictions prevent a reliable partial refresh, Storage rescans the whole location. Check the status at the bottom. This does not run a continuous monitor or create or reconfigure a journal.
+- For interrupted managed Linux updates, use standalone UNPM 2.14.1 with `recover ROOT` and the absolute path of the parent of `current`. Check the recovered version before retrying. If verification fails, preserve the markers and custody records.
+
+</details>
+
+<details>
+<summary>Use Ctrl+K for comparison, protection and custody</summary>
+
+- On Disk, cycle **Depth** through one to three treemap levels. Select a parent by its header. Use Ctrl+wheel to zoom in or out. Cycle colors by type, age, change, protection or inferred owner.
+- Select an item and choose **Ctrl+K → Pin for comparison**. Repeat to compare sizes. Press F5 to rescan the selected location. Pins follow paths that still exist. Type to filter commands, use the arrow keys and Enter to choose one, or Esc to close.
+- For 7- and 30-day trends the nearest record of the same location within one third of that interval provides the estimated size difference. Check the actual elapsed days shown. Data found at a cleared path may be different from the original files.
+- **Manage protected paths** lists rules even for disconnected drives. Removing a child rule leaves parent rules active. **Auto records** shows total usage and lets you stop or resume saving. New automatic records exceeding the combined 512 MiB limit are skipped. Manual saves are separate.
+- Under **In Custody**, choose **+7 days** to extend a deadline. **Stop expiry** permanently excludes that item from expiry and bulk release. Individual permanent deletion is still possible. To preserve a conflicting item choose **Restore as…** and enter a new absolute path including the name on the same drive.
+
+</details>
+
+<details>
 <summary>Explore a treemap and stage items in the Basket</summary>
 
 1. Choose **Map** on Disk or in the split tree view. Each rectangle represents the allocated size of an immediate child. Small items may be grouped together. Use the list to select them individually. Click **Type** to cycle through age, change and type. Change needs an earlier scan.

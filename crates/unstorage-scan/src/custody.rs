@@ -343,12 +343,66 @@ impl CustodyStore {
 	/// # Errors
 	/// Returns a reason when at least one part could not go back; that part stays in custody and is no longer released on its own.
 	pub fn restore(&self, entry: &CustodyEntry) -> Result<(), String> {
+		self.restore_to(entry, &entry.original)
+	}
+
+	/// Extend a live deadline by seven days or suspend automatic expiry permanently.
+	///
+	/// # Errors
+	/// Refuses stale records and never resumes an item held for safety.
+	pub fn postpone(&self, entry: &CustodyEntry, indefinitely: bool) -> Result<(), String> {
+		let _guard = self.lock_current(entry)?;
+		let mut next = entry.clone();
+		if indefinitely {
+			return next.keep();
+		}
+		if next.kept {
+			return Err(say!("自動解放は停止中です", "automatic expiry is suspended"));
+		}
+		next.expires_at_unix_secs = next.expires_at_unix_secs.max(current_unix_secs()).saturating_add(7 * 86_400);
+		write_record(&next)
+	}
+
+	/// Restore to a new absolute name on the same volume, preserving the relative layout.
+	///
+	/// # Errors
+	/// Refuses conflicting paths, redirections and destinations inside custody.
+	pub fn restore_to(&self, entry: &CustodyEntry, destination: &Path) -> Result<(), String> {
 		let guard = self.lock_current(entry)?;
+		if destination != entry.original
+			&& (!destination.is_absolute()
+				|| destination.file_name().is_none()
+				|| cfg!(windows)
+					&& destination.components().any(
+						|p| matches!(p,Component::Normal(s) if s.to_string_lossy().ends_with(['.',' '])||s.to_string_lossy().contains(':')),
+					)
+				|| destination.components().any(|p| {
+					matches!(p, Component::ParentDir | Component::CurDir)
+						|| p.as_os_str().eq_ignore_ascii_case(std::ffi::OsStr::new(CUSTODY_DIR_NAME))
+				})
+				|| entry.dir.parent().is_none_or(|root| destination.starts_with(root))
+				|| entry.units.iter().any(|u| !u.starts_with(&entry.original))
+				|| unstorage_core::protection::Protection::load().blocks(destination, true))
+		{
+			return Err(say!("別の復元先を指定してください", "choose another restore destination"));
+		}
 		// Persist the user's decision before the first move, even if restoration is interrupted.
 		entry.clone().keep()?;
 		let parts = entry.present();
 		let mut problems = Vec::new();
-		for (i, stored, original) in parts {
+		for (i, stored, source) in parts {
+			let redirected;
+			let original = if destination == entry.original {
+				source
+			} else {
+				let suffix = source.strip_prefix(&entry.original).map_err(|e| e.to_string())?;
+				redirected = if suffix.as_os_str().is_empty() {
+					destination.to_owned()
+				} else {
+					destination.join(suffix)
+				};
+				&redirected
+			};
 			if fs::symlink_metadata(original).is_ok() {
 				problems.push(say!(
 					"元の場所に新しい物があるため、預かったままにしました（{}）",
@@ -788,6 +842,25 @@ mod tests {
 		fn drop(&mut self) {
 			let _ = fs::remove_dir_all(&self.base);
 		}
+	}
+
+	#[test]
+	fn deadline_and_alternate_restore_recheck_the_record() {
+		let fx = Fixture::new("postpone");
+		let entry = fx.hold();
+		fx.store.postpone(&entry, false).unwrap();
+		assert!(fx.store.release(&entry).is_err());
+		let next = fx.store.entries().pop().unwrap();
+		assert_eq!(next.expires_at_unix_secs - entry.expires_at_unix_secs, 604_800);
+		fx.store.postpone(&next, true).unwrap();
+		let kept = fx.store.entries().pop().unwrap();
+		assert!(!kept.is_due(i64::MAX));
+		assert!(fx.store.postpone(&kept, false).is_err());
+		fs::write(fx.cache(), "new").unwrap();
+		let dest = fx.base.join("recovered");
+		fx.store.restore_to(&kept, &dest).unwrap();
+		assert_eq!(fs::read(dest.join("deep/a.bin")).unwrap(), b"12345");
+		assert_eq!(fs::read(fx.cache()).unwrap(), b"new");
 	}
 
 	#[test]

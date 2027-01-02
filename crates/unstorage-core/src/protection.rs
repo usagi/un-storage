@@ -69,6 +69,18 @@ impl Protection {
 		Ok(s)
 	}
 	#[must_use]
+	pub fn entries(&self) -> &[(PathBuf, Rule)] {
+		&self.paths
+	}
+	#[must_use]
+	pub fn inherited(&self, p: &Path) -> Option<&(PathBuf, Rule)> {
+		let k = key(p);
+		self.paths
+			.iter()
+			.filter(|(path, _)| k.starts_with(path))
+			.max_by_key(|(path, r)| (*r == Rule::ReadOnly, path.components().count()))
+	}
+	#[must_use]
 	pub fn exact(&self, p: &Path) -> Option<Rule> {
 		let k = key(p);
 		self.paths.iter().find_map(|(path, r)| (*path == k).then_some(*r))
@@ -153,6 +165,7 @@ mod tests {
 		let rules = Protection::update(&file, &photos, None, moves).unwrap();
 		assert!(rules.blocks(&raw, false) && !rules.blocks(&raw, true));
 		let rules = Protection::update(&file, &raw, None, locked).unwrap();
+		assert_eq!(rules.inherited(&raw.join("future")).map(|(_, r)| *r), locked);
 		assert!(rules.blocks(&photos, true) && rules.blocks(&raw.join("future"), true));
 		assert!(!rules.blocks(&dir.join("写真2"), false));
 		assert!(Protection::update(&file, &raw, None, None).is_err());
