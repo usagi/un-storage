@@ -4,6 +4,11 @@ All notable changes to **U.N. Storage** are documented in this file.
 
 ## [Unreleased]
 
+## [1.8.1] - 2027-01-02
+
+- **Restore as** reserves a new folder before restoring grouped items. An existing destination leaves the items in custody.
+- **別名で戻す** で複数の項目をまとめて復元する前に、新しいフォルダーを確保します。同名の復元先がある場合は預かりに残します。
+
 ## [1.8.0] - 2027-01-02
 
 - Press Ctrl+F5 on Windows to refresh a live scan using NTFS journal changes. Fall back to a full walk when a safe scope cannot be identified.

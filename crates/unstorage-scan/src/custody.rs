@@ -388,6 +388,12 @@ impl CustodyStore {
 		}
 		// Persist the user's decision before the first move, even if restoration is interrupted.
 		entry.clone().keep()?;
+		// A partial hold has no single root to rename. Reserve it before moving the first unit.
+		if destination != entry.original && entry.units.iter().all(|unit| unit != &entry.original) {
+			ensure_plain_dir(destination.parent().ok_or("missing parent")?)
+				.and_then(|()| fs::create_dir(destination))
+				.map_err(|e| say!("新しい復元先を作成できません: {e}", "cannot create a new restore destination: {e}"))?;
+		}
 		let parts = entry.present();
 		let mut problems = Vec::new();
 		for (i, stored, source) in parts {
@@ -1180,6 +1186,29 @@ mod tests {
 		assert!(file.exists() && fx.store.entries().is_empty());
 		drop(held_open);
 		assert_eq!(fx.hold().bytes, 5);
+	}
+
+	#[test]
+	fn alternate_group_restore_requires_an_unused_name() {
+		use crate::old_builds::tests::Profile;
+		let p = Profile::new("restore_group");
+		p.add("app", 1, 0, &[]);
+		p.add("app", 2, 9, &[]);
+		p.add("lib", 3, 9, &[]);
+		let store = CustodyStore::at(p.0.join("home"));
+		let held = store
+			.hold_part(&p.build(), &Scanned::on_disk(&p.build(), current_unix_secs() + 5), Part::OldBuilds)
+			.unwrap()
+			.entry;
+		assert_eq!(held.present().len(), 2);
+		let dest = p.0.join("existing");
+		fs::create_dir(&dest).unwrap();
+		assert!(store.restore_to(&held, &dest).is_err());
+		assert_eq!(dest.read_dir().unwrap().count(), 0);
+		assert_eq!(held.present().len(), 2);
+		let fresh = p.0.join("fresh");
+		store.restore_to(&store.entries()[0], &fresh).unwrap();
+		assert_eq!(fresh.read_dir().unwrap().count(), 2);
 	}
 
 	#[test]

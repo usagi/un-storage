@@ -111,7 +111,7 @@ Yes. Each run writes a JSONL log, item by item as it goes, with every item's `st
 - Select an item and choose **Ctrl+K → Pin for comparison**. Repeat to compare sizes. Press F5 to rescan the selected location. Pins follow paths that still exist. Type to filter commands, use the arrow keys and Enter to choose one, or Esc to close.
 - For 7- and 30-day trends the nearest record of the same location within one third of that interval provides the estimated size difference. Check the actual elapsed days shown. Data found at a cleared path may be different from the original files.
 - **Manage protected paths** lists rules even for disconnected drives. Removing a child rule leaves parent rules active. **Auto records** shows total usage and lets you stop or resume saving. New automatic records exceeding the combined 512 MiB limit are skipped. Manual saves are separate.
-- Under **In Custody**, choose **+7 days** to extend a deadline. **Stop expiry** permanently excludes that item from expiry and bulk release. Individual permanent deletion is still possible. To preserve a conflicting item choose **Restore as…** and enter a new absolute path including the name on the same drive.
+- Under **In Custody**, choose **+7 days** to extend a deadline. **Stop expiry** permanently excludes that item from expiry and bulk release. Individual permanent deletion is still possible. To preserve a conflicting item choose **Restore as…** and enter a new absolute path including the name on the same drive. Grouped items never merge into an existing folder. Retry with an unused name.
 
 </details>
 
