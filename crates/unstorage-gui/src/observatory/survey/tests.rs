@@ -258,7 +258,7 @@ fn the_named_cause_is_the_part_that_stands_out() {
 }
 
 #[test]
-fn a_thinned_out_record_is_replaced_by_its_neighbor() {
+fn a_thinned_out_record_never_substitutes_another_date() {
 	let dir = test_dir().join(format!("unstorage-living-{}", std::process::id()));
 	std::fs::create_dir_all(&dir).unwrap();
 	let records = [300, 200, 100]
@@ -276,7 +276,8 @@ fn a_thinned_out_record_is_replaced_by_its_neighbor() {
 		std::fs::write(dir.join(kept), "x").unwrap();
 	}
 	assert_eq!(s.living_record(2).unwrap().scanned_at, 100);
-	assert_eq!(s.living_record(1).unwrap().scanned_at, 300);
+	assert_eq!(s.living_record(1), None);
+	assert_ne!(s.notice, "");
 	assert_eq!(s.records.len(), 2);
 	std::fs::remove_dir_all(&dir).unwrap();
 	assert_eq!(s.living_record(0), None);
@@ -2206,4 +2207,28 @@ fn measure_visual_tiers() {
 			}
 		}
 	}
+}
+
+#[test]
+fn offline_record_is_navigable_before_the_first_scan() {
+	let Ok(mut fonts) = Fonts::system() else { return };
+	let mut s = State::default();
+	let mut t = ArenaTree::with_capacity(2);
+	t.root_path = "D:/workspace".into();
+	let root = t.add_node(Id::NONE, "workspace", 0, 0, 1, Flags::IS_DIR);
+	let dir = t.add_node(root, "pictures", 0, 0, 1, Flags::IS_DIR);
+	s.finish(Ok(Output::ArchiveView(Arc::new(t))));
+	let mut pixels = vec![0; 1080 * 620];
+	let mut c = Canvas::new(&mut pixels, 1080, 1., &mut fonts).unwrap();
+	s.draw(&mut c, 1080., 620., 1.);
+	assert!(
+		s.hits
+			.iter()
+			.any(|(_, a)| matches!(a,Action::RunCommand(i) if s.desk.rows[*i].1==Action::Places(places::Op::Browse(dir,0))))
+	);
+	assert!(
+		s.hits
+			.iter()
+			.all(|(_, a)| matches!(a, Action::RunCommand(_) | Action::Submit | Action::Close))
+	);
 }

@@ -63,6 +63,8 @@ impl State {
 			p,
 		);
 		match cmd {
+			Cmd::Routines => self.draw_routines(c, r, p),
+			Cmd::Reasons(at) => self.draw_reasons(c, r, p, at),
 			Cmd::ZipPage(at) => self.draw_zip(c, r, p, at),
 			Cmd::Bench(_) => self.draw_bench(c, r, p),
 			Cmd::Tree(at) => self.draw_branches(c, r, at, p),
@@ -620,22 +622,33 @@ impl State {
 					tr("移動する行を選択　　元の場所 → 移動先", "Choose rows to move     From → To")
 				};
 				text(c, left, 137., usable - 190., 13., p.accent, hint, 0.);
-				text(
-					c,
-					w - 230.,
-					137.,
-					190.,
-					12.,
-					p.dim,
-					format!(
-						"{} {} · {} {}",
-						tr("対象外", "Skipped"),
-						self.files.current.skipped,
-						tr("リンク", "Links"),
-						self.files.current.linked
-					),
-					1.,
-				);
+				if self.files.current.reasons.is_empty() {
+					text(
+						c,
+						w - 230.,
+						137.,
+						190.,
+						12.,
+						p.dim,
+						format!(
+							"{} {} · {} {}",
+							tr("対象外", "Skipped"),
+							self.files.current.skipped,
+							tr("リンク", "Links"),
+							self.files.current.linked
+						),
+						1.,
+					);
+				} else {
+					self.tool(
+						c,
+						area(w - 217., 132., 185., 28.),
+						Cmd::Reasons(0),
+						&format!("{} ({})", tr("対象外の理由", "Why skipped"), self.files.current.reasons.len()),
+						false,
+						p,
+					);
+				}
 			}
 			c.rect(area(left, 163. + dy, usable, 1.), 0., p.edge, 0.);
 			for i in 0..self.page {
@@ -709,7 +722,10 @@ impl State {
 						c,
 						left + 34.,
 						y + 4.,
-						if matches!(mode, Mode::Period(_)) || self.files.current.conflicts.contains_key(&n) {
+						if matches!(mode, Mode::Period(_))
+							|| self.files.current.conflicts.contains_key(&n)
+							|| self.files.current.changes.contains_key(&n)
+						{
 							usable * 0.38 - 164.
 						} else {
 							usable * 0.38
@@ -730,6 +746,9 @@ impl State {
 							format!("{}  {date}", basis.label()),
 							0.,
 						);
+					}
+					if let Some(label) = self.files.current.changes.get(&n) {
+						text(c, left + usable * 0.43 - 162., y + 4., 158., 12., p.accent, *label, 0.);
 					}
 					if let Some(matched) = self.files.current.conflicts.get(&n) {
 						let label = match matched {

@@ -719,6 +719,10 @@ impl State {
 					super::library::tr("変更", "Set folder"),
 					super::library::tr("既存フォルダーの絶対パス", "Full path of existing folder"),
 				),
+				Action::Files(super::library::Cmd::SaveRoutine(_)) => (
+					super::library::tr("保存", "Save"),
+					super::library::tr("このフォルダーで繰り返し使う条件の名前", "Name this rule for the current folder"),
+				),
 				Action::Files(super::library::Cmd::Named) => {
 					if i18n::is_ja() {
 						("プレビュー", "サブフォルダー名 | *.pdf")
@@ -904,6 +908,10 @@ impl State {
 			}
 		}
 
+		if self.editing == Some(Action::Commands) {
+			self.draw_commands(c, w, h, p);
+			return;
+		}
 		// Handle launcher / Settings / History when no scan data is loaded yet
 		let status_y = h - 28.;
 		let data = self.data.clone();
@@ -1127,9 +1135,6 @@ impl State {
 		) {
 			self.hits.retain(|(_, a)| matches!(a, Submit | Close));
 			self.track = None;
-		}
-		if self.editing == Some(Action::Commands) {
-			self.draw_commands(c, w, h, p);
 		}
 		if self.editing == Some(Find) {
 			self.hits.retain(|(_, a)| matches!(a, Submit | Close));

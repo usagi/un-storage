@@ -7,11 +7,11 @@ use unstorage_core::protection::{Protection, Rule};
 pub(super) struct Desk {
 	pub pins: Vec<Id>,
 	pub offset: usize,
-	rows: Vec<(String, Action)>,
+	pub(super) rows: Vec<(String, Action)>,
 	rules: Protection,
 }
 
-fn baseline(records: &[Record], now: i64, days: i64) -> Option<usize> {
+pub(super) fn baseline(records: &[Record], now: i64, days: i64) -> Option<usize> {
 	let age = days * 86_400;
 	records
 		.iter()
@@ -22,7 +22,7 @@ fn baseline(records: &[Record], now: i64, days: i64) -> Option<usize> {
 }
 
 impl State {
-	fn chosen(&self) -> Option<Id> {
+	pub(super) fn chosen(&self) -> Option<Id> {
 		if self.active_tab == WorkspaceTab::Disk {
 			self.disc.picked()
 		} else {
@@ -34,7 +34,10 @@ impl State {
 		self.set_input_text("");
 		self.desk.offset = 0;
 		self.desk.rules = Protection::load();
-		let mut rows = Vec::new();
+		let mut rows = vec![(
+			tr("よく使う場所・定期記録・時点比較", "Saved places, scheduled scans and timeline").into(),
+			Action::Places(places::Op::Home),
+		)];
 		if let Some(d) = &self.data {
 			if let Some(n) = self.chosen() {
 				let path = d.path(n);
@@ -92,17 +95,10 @@ impl State {
 					Action::JumpToNode(n),
 				));
 			}
-			for days in [7, 30] {
-				if let Some(i) = baseline(&self.records, d.t.scanned_at_unix_secs, days) {
-					let r = &self.records[i];
-					let elapsed = (d.t.scanned_at_unix_secs - r.scanned_at) / 86_400;
-					let delta = draw::signed(i128::from(d.estimated_total) - i128::from(r.allocated_bytes));
+			for (label, i) in places::periods(&self.records, d.t.scanned_at_unix_secs) {
+				if let Some(i) = i {
 					rows.push((
-						format!(
-							"{days}{}  ·  {elapsed}{}   {delta}",
-							tr("日間の増減", "d trend"),
-							tr("日前と比較（推定容量）", "d ago (estimated size)")
-						),
+						format!("{label}  ·  {}", places::stamp(self.records[i].scanned_at)),
 						Action::CompareRecord(i),
 					));
 				}

@@ -182,8 +182,10 @@ impl State {
 		let root = self.files.root();
 		let exclude = self.exclude_dot_dirs;
 		let scope = PathBuf::from(d.path(root));
+		let identity = self.files.current.view.source_identity;
 
 		self.start_exec(bus, tr("ファイルを移動", "Moving files").into(), move |m| {
+			routines::check_scope(&scope, identity)?;
 			let journal = journal::Journal::open(&scope)?;
 			let previous = journal::read(&scope)?;
 			if undo {
@@ -223,7 +225,7 @@ impl State {
 				if m.check().is_err() {
 					break;
 				}
-				match transfer(item) {
+				match routines::check_scope(&scope, identity).and_then(|()| transfer(item)) {
 					Ok(rev) => {
 						completed.push(rev);
 					}

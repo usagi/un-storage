@@ -42,7 +42,11 @@ fn refresh_branches(d: &Data, m: &Meter, exclude: bool, paths: &[PathBuf]) -> Re
 	let branches: Vec<_> = parts.iter().map(|(id, tree)| (*id, tree)).collect();
 	let (tree, _) = library::merge_branches(&d.t, &branches, m)?;
 	drop(parts);
-	let fresh = Data::new_with_options(Arc::new(tree), Some(&d.t), m, exclude)?;
+	let mut fresh = Data::new_with_options(Arc::new(tree), Some(&d.t), m, exclude)?;
+	if let Some(id) = d.source_id {
+		places::verify(Path::new(&fresh.t.root_path), id)?;
+	}
+	fresh.source_id = d.source_id;
 	Ok((Arc::new(fresh), paths.len().to_string()))
 }
 
@@ -83,7 +87,11 @@ fn refresh(d: &Data, m: &Meter, exclude: bool) -> Result<Output, String> {
 	m.check()?;
 	let cursor = Cursor::begin(root).ok();
 	let tree = data::open_any_target(root, m, FileTableUse::WhenAllowed)?;
-	let fresh = Data::new_with_options(Arc::new(tree), Some(&d.t), m, exclude)?;
+	let mut fresh = Data::new_with_options(Arc::new(tree), Some(&d.t), m, exclude)?;
+	if let Some(id) = d.source_id {
+		places::verify(Path::new(&fresh.t.root_path), id)?;
+	}
+	fresh.source_id = d.source_id;
 	let message = if cursor.is_some() {
 		tr(
 			"NTFS · 対象全体を再走査し、差分の基準を更新しました",

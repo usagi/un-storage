@@ -127,11 +127,17 @@ impl State {
 		}
 		let Some((q, hits, _)) = &self.finder.records else { return };
 		let Some(hit) = hits.get(i).filter(|h| h.available) else { return };
-		let path = hit.record.path.clone();
+		let record = hit.record.clone();
 		let exclude = self.exclude_dot_dirs;
 		let query = q.clone();
 		self.start(bus, hit.label.clone(), move |m| {
-			let data = Arc::new(Data::new_with_options(Arc::new(data::load(&path, m)?), None, m, exclude)?);
+			let t = Arc::new(data::load(&record.path, m)?);
+			let Some(id) = places::connected(&record, &t) else {
+				return Ok(Output::ArchiveView(t));
+			};
+			let mut loaded = Data::new_with_options(t, None, m, exclude)?;
+			loaded.source_id = Some(id);
+			let data = Arc::new(loaded);
 			let table = library::record_results(&data, query, m)?;
 			m.check()?;
 			Ok(Output::QuickFiles(data, Box::new(table)))

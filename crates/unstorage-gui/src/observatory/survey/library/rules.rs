@@ -308,12 +308,53 @@ impl State {
 			false,
 			p,
 		);
+		self.tool(
+			c,
+			area(x, y + 387., 245., 36.),
+			Cmd::Routines,
+			tr("この場所のルール", "Rules for this folder"),
+			false,
+			p,
+		);
+		text(
+			c,
+			x + 260.,
+			y + 393.,
+			r.w - 315.,
+			13.,
+			p.dim,
+			tr(
+				"右の履歴で「サブフォルダー名 | 検索条件」に名前を付けて保存できます。",
+				"Save a recent “subfolder | filter” rule on the right to reuse it here.",
+			),
+			0.,
+		);
 		let column = x + 646.;
 		let width = r.w - 712.;
 		for i in 0..self.files.recipes.len() {
 			let label = self.files.recipes[i].clone();
 			let at = y + 78. + i as f32 * 48.;
-			self.tool(c, area(column, at, width - 62., 38.), Cmd::RecallRule(i), &label, false, p);
+			let reusable = label
+				.split_once('|')
+				.is_some_and(|(name, condition)| valid(name.trim()) && !condition.trim().is_empty());
+			self.tool(
+				c,
+				area(column, at, width - if reusable { 134. } else { 62. }, 38.),
+				Cmd::RecallRule(i),
+				&label,
+				false,
+				p,
+			);
+			if reusable {
+				self.tool(
+					c,
+					area(column + width - 128., at, 66., 38.),
+					Cmd::SaveRoutine(i),
+					tr("保存", "Save"),
+					false,
+					p,
+				);
+			}
 			self.tool(
 				c,
 				area(column + width - 56., at, 56., 38.),

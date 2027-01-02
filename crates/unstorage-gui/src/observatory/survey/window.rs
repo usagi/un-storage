@@ -434,6 +434,7 @@ impl ApplicationHandler<Answer> for App {
 			}
 		});
 
+		self.state.places.restore();
 		if let Some(first) = self.startup_targets.first().cloned() {
 			if let Some(prev) = self.startup_targets.get(1).cloned() {
 				self.state
@@ -451,6 +452,7 @@ impl ApplicationHandler<Answer> for App {
 	}
 
 	fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+		let wake = self.state.poll_places(&self.proxy);
 		if self.state.job.is_some() || self.state.refresh.is_some() {
 			if Instant::now() >= self.next {
 				if let Some(w) = &self.window {
@@ -460,7 +462,7 @@ impl ApplicationHandler<Answer> for App {
 			}
 			el.set_control_flow(ControlFlow::WaitUntil(self.next));
 		} else {
-			el.set_control_flow(ControlFlow::Wait);
+			el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
 		}
 	}
 
@@ -473,7 +475,7 @@ impl ApplicationHandler<Answer> for App {
 			}
 			return;
 		}
-		let launch = matches!(out, Ok(Output::QuickFiles(..) | Output::Tree(_)));
+		let launch = matches!(out, Ok(Output::QuickFiles(..) | Output::Tree(_) | Output::VerifiedRecord(..)));
 		if out.is_err() {
 			self.state.files.compare_on_open = false;
 		}

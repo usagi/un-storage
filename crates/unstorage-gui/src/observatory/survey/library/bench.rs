@@ -417,7 +417,11 @@ impl State {
 			}
 		}
 		let expected = self.files.board_plan.clone();
+		let identity = self.files.current.view.source_identity;
 		self.start_exec(bus, tr("整理作業台", "Workbench").into(), move |m| {
+			if let Some(item) = add.first() {
+				routines::check_scope(parent_of(&item.from)?, identity)?;
+			}
 			let (board, msg) = perform(&Journal::board_path()?, op, &expected, &add, folder.as_deref(), m)?;
 			Ok(Output::Workbench(board, msg))
 		});

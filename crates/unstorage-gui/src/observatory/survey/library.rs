@@ -6,13 +6,14 @@ mod duplicates;
 mod environments;
 pub(super) mod packed;
 pub(super) use duplicates::Checks;
-mod journal;
+pub(super) mod journal;
 mod media;
 mod organize;
 mod periods;
 mod photos;
 mod video;
 pub(super) use media::Loaded;
+pub(super) mod routines;
 mod rules;
 use rules::Recipe;
 mod presentation;
@@ -49,6 +50,7 @@ pub(super) struct View {
 	pub query: String,
 	batch: Vec<String>,
 	rule: rules::Rule,
+	source_identity: Option<(u64, u64)>,
 	reference: Option<PathBuf>,
 	idle: bool,
 	shared: bool,
@@ -99,6 +101,11 @@ pub(super) enum Cmd {
 	Policies,
 	Recipe(Recipe),
 	Named,
+	Routines,
+	SaveRoutine(usize),
+	TryRoutine(usize),
+	RemoveRoutine(usize),
+	Reasons(usize),
 	RecallRule(usize),
 	ForgetRule(usize),
 	Reference,
@@ -142,9 +149,12 @@ pub(super) struct Table {
 	branches: Vec<Id>,
 	conflicts: HashMap<Id, Option<bool>>,
 	skipped: usize,
+	reasons: Vec<(Id, &'static str)>,
+	changes: HashMap<Id, &'static str>,
 }
 pub(super) struct Files {
 	zip: packed::Report,
+	routines: Vec<routines::Routine>,
 	board_plan: bench::Board,
 	board_page: usize,
 	board_confirm: Option<bench::Op>,
@@ -175,6 +185,7 @@ impl Default for Files {
 	fn default() -> Self {
 		Self {
 			zip: packed::Report::default(),
+			routines: vec![],
 			board_plan: bench::Board::default(),
 			board_page: 0,
 			board_confirm: None,
@@ -440,6 +451,7 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 	if matches!(mode, Mode::Arrange | Mode::Period(_)) {
 		let dir = PathBuf::from(d.path(root));
 		plain_folder(&dir)?;
+		routines::check_scope(&dir, t.view.source_identity)?;
 		organize::check_project(&dir)?;
 		check_folder(d, root)?;
 		if mode == Mode::Arrange && t.view.rule.recipe == Recipe::Draft {
@@ -498,6 +510,9 @@ fn build(d: &Data, view: View, undo: &[Transfer], m: &Meter) -> Result<Table, St
 		}
 		if mode == Mode::Arrange && !t.view.rule.recipe.daily() {
 			let Some(item) = rules::plan_rule(d, n, &t.view.rule, &mut used) else {
+				if t.view.source_identity.is_some() {
+					t.reasons.push((n, routines::reason(d, n, &t.view.rule.name)));
+				}
 				t.skipped += 1;
 				continue;
 			};
@@ -541,6 +556,7 @@ impl Default for View {
 			query: String::new(),
 			batch: vec![],
 			rule: rules::Rule::default(),
+			source_identity: None,
 			reference: None,
 			idle: false,
 			shared: false,
@@ -690,6 +706,8 @@ pub(super) fn refresh(d: &Data, root: Id, m: &Meter, exclude: bool) -> Result<(A
 			.ok_or_else(|| tr("フォルダーが変わりました", "Folder changed").to_string())?
 	};
 	let mut fresh = Data::new_with_options(Arc::new(tree), None, m, exclude)?;
+	fresh.source_id = d.source_id;
+	routines::check_scope(Path::new(&fresh.t.root_path), d.source_id)?;
 	fresh.compare_branch(&d.t, m, original, new_root)?;
 	m.check()?;
 	Ok((Arc::new(fresh), new_root))
@@ -1012,6 +1030,23 @@ impl State {
 					out.fresh = Some(fresh);
 					Ok(Output::Files(Box::new(out)))
 				});
+				return;
+			}
+			Cmd::Reasons(_) => {
+				self.files.panel = Some(cmd);
+				return;
+			}
+			Cmd::SaveRoutine(i) => {
+				if let Some((name, _)) = self.files.recipes.get(i).and_then(|v| v.split_once('|')) {
+					let label: String = name.trim().chars().take(36).collect();
+					self.files.panel = None;
+					self.editing = Some(Action::Files(cmd));
+					self.set_input_text(&label);
+				}
+				return;
+			}
+			Cmd::Routines | Cmd::RemoveRoutine(_) | Cmd::TryRoutine(_) => {
+				self.routine(cmd, String::new(), bus);
 				return;
 			}
 			Cmd::ZipPage(at) => {

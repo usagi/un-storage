@@ -4,7 +4,7 @@ use sha2::{Digest as _, Sha256};
 use std::io::{Read as _, Write as _};
 
 type Entry = (PathBuf, PathBuf, (u64, u32, u64, Option<u64>));
-pub(super) struct Journal {
+pub(in crate::observatory::survey) struct Journal {
 	path: PathBuf,
 	lock: File,
 }
@@ -14,7 +14,7 @@ impl Drop for Journal {
 		let _ = self.lock.unlock();
 	}
 }
-fn location(scope: &Path) -> Result<PathBuf, String> {
+pub(super) fn location(scope: &Path) -> Result<PathBuf, String> {
 	let base = super::super::super::persistence::app_data_dir()
 		.ok_or_else(|| tr("履歴の保存先がありません", "History location unavailable").to_string())?;
 	Ok(base
@@ -63,7 +63,7 @@ impl Journal {
 	pub(super) fn board_path() -> Result<PathBuf, String> {
 		Ok(location(Path::new("board"))?.with_file_name("workbench-v1.json"))
 	}
-	pub(super) fn at(path: PathBuf) -> Result<Self, String> {
+	pub(in crate::observatory::survey) fn at(path: PathBuf) -> Result<Self, String> {
 		let base = path.parent().unwrap();
 		fs::create_dir_all(base).map_err(|e| e.to_string())?;
 		plain_folder(base)?;
@@ -82,7 +82,7 @@ impl Journal {
 		self.write(&serde_json::to_vec(&entries).map_err(|e| e.to_string())?)
 	}
 
-	pub(super) fn write(&self, bytes: &[u8]) -> Result<(), String> {
+	pub(in crate::observatory::survey) fn write(&self, bytes: &[u8]) -> Result<(), String> {
 		let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
 		let mut file = File::options().write(true).create_new(true).open(&tmp).map_err(|e| e.to_string())?;
 		let result = file.write_all(bytes).and_then(|()| file.sync_all());

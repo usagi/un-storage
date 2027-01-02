@@ -260,6 +260,7 @@ pub(super) fn suggest_default_archive_root(report: &SystemStorageReport, current
 }
 
 pub(in crate::observatory) struct Data {
+	pub source_id: Option<(u64, u64)>,
 	#[cfg(windows)]
 	pub cursor: Option<unstorage_scan::usn::Cursor>,
 	pub protection: unstorage_core::protection::Protection,
@@ -317,6 +318,7 @@ impl Data {
 		);
 
 		let mut d = Self {
+			source_id: None,
 			#[cfg(windows)]
 			cursor: None,
 			protection: unstorage_core::protection::Protection::load(),
@@ -351,6 +353,7 @@ impl Data {
 			},
 		);
 		Arc::new(Self {
+			source_id: self.source_id,
 			#[cfg(windows)]
 			cursor: self.cursor,
 			protection: unstorage_core::protection::Protection::load(),
@@ -373,6 +376,7 @@ impl Data {
 	/// The same tree compared with `old`; everything already known about the tree is reused.
 	pub fn with_earlier(&self, old: &ArenaTree, m: &Meter) -> Result<Self, String> {
 		let mut next = Self {
+			source_id: self.source_id,
 			#[cfg(windows)]
 			cursor: self.cursor,
 			protection: self.protection.clone(),
@@ -449,7 +453,7 @@ impl Data {
 			for n in t.children_of(parent) {
 				if let Some(v) = table.remove(t.node_name(n)) {
 					let (was, now) = (old.flags[v.0 as usize], t.flags[n.0 as usize]);
-					if was.contains(Flags::ACCESS_DENIED) != now.contains(Flags::ACCESS_DENIED) {
+					if was.union(now).contains(Flags::ACCESS_DENIED) {
 						// Readable in only one of the two scans: nothing is known about what changed there.
 						uncertain[n.0 as usize] = true;
 						unknown.push((n, was_bytes[v.0 as usize]));
@@ -460,7 +464,17 @@ impl Data {
 				}
 			}
 			for (name, v) in table.drain() {
-				if !old.flags[v.0 as usize].contains(Flags::IS_SENSITIVE_DIR) {
+				if old.flags[v.0 as usize].contains(Flags::IS_SENSITIVE_DIR)
+					|| old.flags[v.0 as usize].contains(Flags::ACCESS_DENIED)
+					|| t.flags[i].contains(Flags::ACCESS_DENIED)
+				{
+					let mut at = parent;
+					while at.is_some() {
+						let pos = at.0 as usize;
+						self.before[pos] = self.before[pos].saturating_sub(was_bytes[v.0 as usize]);
+						at = t.parent[pos];
+					}
+				} else {
 					self.vanished.push((parent, name.to_owned(), was_bytes[v.0 as usize]));
 					super::breakdown::record_removed(&mut removed, old, &was_bytes, parent, v, m)?;
 				}

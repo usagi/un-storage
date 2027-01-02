@@ -8,6 +8,7 @@ use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
 use unstorage_core::{ArenaTree, save_unsnap};
+use unstorage_scan::organize::plain_folder;
 
 pub(super) const LIMIT: u64 = 512 << 20;
 struct Limited<W> {
@@ -32,9 +33,9 @@ impl<W: std::io::Write> std::io::Write for Limited<W> {
 	}
 }
 const DAY: i64 = 86_400;
-/// Besides the newest records, the oldest one of each age range stays, so it can age into the next range.
+/// Sparse histories can use the remaining slots for older samples.
 const AGE_RANGES: [(i64, i64); 6] = [
-	(DAY, 3 * DAY),
+	(60, 3 * DAY),
 	(3 * DAY, 7 * DAY),
 	(7 * DAY, 14 * DAY),
 	(14 * DAY, 30 * DAY),
@@ -43,7 +44,7 @@ const AGE_RANGES: [(i64, i64); 6] = [
 ];
 const NEWEST_KEPT: usize = 2;
 /// A record is skipped when it would take a noticeable part of what little space is left.
-const MIN_FREE_BYTES: u64 = 2 << 30;
+pub(super) const MIN_FREE_BYTES: u64 = 2 << 30;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Record {
@@ -56,6 +57,7 @@ pub(super) struct Record {
 #[derive(Clone, Debug)]
 pub(super) struct RecordStore {
 	dir: PathBuf,
+	identity: Option<(u64, u64)>,
 }
 
 impl RecordStore {
@@ -64,19 +66,48 @@ impl RecordStore {
 	}
 
 	pub(super) const fn at(dir: PathBuf) -> Self {
-		Self { dir }
+		Self { dir, identity: None }
 	}
-
-	/// Records of `root_path`, newest first.
-	pub(super) fn list(&self, root_path: &str) -> Vec<Record> {
-		let mut found: Vec<Record> = fs::read_dir(self.folder(root_path))
+	pub(super) fn bound(mut self, id: (u64, u64)) -> Self {
+		self.identity = Some(id);
+		self
+	}
+	pub(super) fn owns(&self, root: &str, record: &Record) -> bool {
+		record.path.parent().is_some_and(|p| p == self.folder(root))
+	}
+	pub(super) fn can_save(&self) -> Result<(), String> {
+		fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+		plain_folder(&self.dir)?;
+		if unstorage_scan::query_volume_space(&self.dir).is_none_or(|(_, free)| free < MIN_FREE_BYTES) {
+			return Err(unstorage_core::pick("空きが2 GiB未満または不明", "Less than 2 GiB free or unknown space").into());
+		}
+		if self.total_bytes() >= LIMIT {
+			return Err("512 MiB".into());
+		}
+		Ok(())
+	}
+	pub(super) fn siblings(record: &Record) -> Vec<Record> {
+		let Some(dir) = record.path.parent() else { return Vec::new() };
+		Self::in_dir(dir)
+	}
+	fn in_dir(dir: &Path) -> Vec<Record> {
+		if plain_folder(dir).is_err() {
+			return vec![];
+		}
+		let mut found: Vec<Record> = fs::read_dir(dir)
 			.into_iter()
 			.flatten()
 			.flatten()
+			.filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
 			.filter_map(|e| parse(e.path()))
 			.collect();
 		found.sort_unstable_by_key(|r| std::cmp::Reverse(r.scanned_at));
 		found
+	}
+
+	/// Records of `root_path`, newest first.
+	pub(super) fn list(&self, root_path: &str) -> Vec<Record> {
+		Self::in_dir(&self.folder(root_path))
 	}
 
 	pub(super) fn latest_per_root(&self) -> std::io::Result<Vec<Record>> {
@@ -84,9 +115,10 @@ impl RecordStore {
 		if !self.dir.try_exists()? {
 			return Ok(records);
 		}
+		plain_folder(&self.dir).map_err(std::io::Error::other)?;
 		for folder in fs::read_dir(&self.dir)? {
 			let folder = folder?;
-			if !folder.file_type()?.is_dir() {
+			if !folder.file_type()?.is_dir() || plain_folder(&folder.path()).is_err() {
 				continue;
 			}
 			let mut items = Vec::new();
@@ -107,21 +139,28 @@ impl RecordStore {
 	}
 	/// The newest record of any scan root.
 	pub(super) fn latest(&self) -> Option<Record> {
+		plain_folder(&self.dir).ok()?;
 		fs::read_dir(&self.dir)
 			.ok()?
 			.flatten()
+			.filter(|d| d.file_type().is_ok_and(|t| t.is_dir()) && plain_folder(&d.path()).is_ok())
 			.filter_map(|d| fs::read_dir(d.path()).ok())
 			.flat_map(Iterator::flatten)
+			.filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
 			.filter_map(|f| parse(f.path()))
 			.max_by_key(|r| r.scanned_at)
 	}
 
 	/// Total size of all records of every scan root.
 	pub(super) fn total_bytes(&self) -> u64 {
+		if plain_folder(&self.dir).is_err() {
+			return 0;
+		}
 		fs::read_dir(&self.dir)
 			.into_iter()
 			.flatten()
 			.flatten()
+			.filter(|d| d.file_type().is_ok_and(|t| t.is_dir()) && plain_folder(&d.path()).is_ok())
 			.filter_map(|d| fs::read_dir(d.path()).ok())
 			.flat_map(Iterator::flatten)
 			.filter_map(|f| f.metadata().ok())
@@ -140,14 +179,22 @@ impl RecordStore {
 			.write(true)
 			.open({
 				fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+				plain_folder(&self.dir)?;
 				self.dir.join("records.lock")
 			})
 			.map_err(|e| e.to_string())?;
 		lock.lock().map_err(|e| e.to_string())?;
 		let folder = self.folder(&tree.root_path);
 		fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-		if unstorage_scan::query_volume_space(&folder).is_some_and(|(_, free)| free < MIN_FREE_BYTES) {
-			return Ok(());
+		plain_folder(&folder)?;
+		self.can_save()?;
+		if self.identity.is_some()
+			&& self
+				.list(&tree.root_path)
+				.first()
+				.is_some_and(|r| r.scanned_at >= tree.scanned_at_unix_secs)
+		{
+			return Err(unstorage_core::pick("同時刻以降の記録があります", "A record already exists at or after this time").into());
 		}
 		// Left behind when the app was closed while writing. Only one instance runs at a time.
 		for left in fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.path()) {
@@ -157,7 +204,8 @@ impl RecordStore {
 		}
 		let name = format!("{}-{}", tree.scanned_at_unix_secs, estimated_total(tree));
 		let partial = folder.join(format!("{name}.partial"));
-		let left = LIMIT.saturating_sub(self.total_bytes());
+		let free = unstorage_scan::query_volume_space(&folder).map_or(0, |(_, free)| free);
+		let left = LIMIT.saturating_sub(self.total_bytes()).min(free.saturating_sub(MIN_FREE_BYTES));
 		let f = fs::File::create_new(&partial).map_err(|e| e.to_string())?;
 		let written = (|| {
 			let mut out = BufWriter::with_capacity(256 * 1024, Limited { out: f, left });
@@ -185,7 +233,16 @@ impl RecordStore {
 	}
 
 	fn folder(&self, root_path: &str) -> PathBuf {
-		let normal = normal_root(root_path);
+		let normal = if let Some((volume, folder)) = self.identity {
+			let key = if cfg!(windows) {
+				normal_root(root_path)
+			} else {
+				root_path.to_owned()
+			};
+			format!("{key}@{volume:016x}-{folder:016x}")
+		} else {
+			normal_root(root_path)
+		};
 		let readable: String = normal
 			.chars()
 			.map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -223,8 +280,22 @@ fn parse(path: PathBuf) -> Option<Record> {
 fn worth_keeping(newest_first: &[i64], now: i64) -> Vec<bool> {
 	let mut keep = vec![false; newest_first.len()];
 	keep.iter_mut().take(NEWEST_KEPT).for_each(|k| *k = true);
-	for (from, to) in AGE_RANGES {
-		if let Some(oldest) = newest_first.iter().rposition(|&at| (from..to).contains(&(now - at))) {
+	// Fixed boundaries let hourly samples age past the two newest slots.
+	// Three closed intervals per scale cover weekly and monthly comparisons.
+	for width in [4 * DAY, 16 * DAY] {
+		let end = now - now.rem_euclid(width);
+		for i in 0..3 {
+			let upper = end - i * width;
+			if let Some(index) = newest_first.iter().position(|&at| (upper - width..upper).contains(&at)) {
+				keep[index] = true;
+			}
+		}
+	}
+	for (from, to) in AGE_RANGES.into_iter().rev() {
+		if keep.iter().filter(|&&k| k).count() >= NEWEST_KEPT + AGE_RANGES.len() {
+			break;
+		}
+		if let Some(oldest) = newest_first.iter().rposition(|&at| (from..to).contains(&(now.saturating_sub(at)))) {
 			keep[oldest] = true;
 		}
 	}
@@ -250,6 +321,66 @@ mod tests {
 		l.write_all(b"ab").unwrap();
 		assert!(l.write_all(b"cd").is_err());
 		assert_eq!(l.out, b"ab");
+	}
+	#[test]
+	fn redirected_history_never_prunes_the_target() {
+		let base = std::env::temp_dir().join(format!("storage-record-link-{}", std::process::id()));
+		fs::create_dir(&base).unwrap();
+		let other = base.join("other");
+		fs::create_dir(&other).unwrap();
+		let store = RecordStore::at(base.clone()).bound((1, 2));
+		let link = store.folder("test");
+		#[cfg(unix)]
+		std::os::unix::fs::symlink(&other, &link).unwrap();
+		#[cfg(windows)]
+		{
+			assert!(
+				std::process::Command::new("powershell.exe")
+					.env("STORAGE_TEST_LINK", &link)
+					.env("STORAGE_TEST_OTHER", &other)
+					.args([
+						"-NoProfile",
+						"-NonInteractive",
+						"-Command",
+						"New-Item -ItemType Junction -Path $env:STORAGE_TEST_LINK -Target $env:STORAGE_TEST_OTHER -ErrorAction Stop | Out-Null"
+					])
+					.status()
+					.unwrap()
+					.success()
+			);
+		}
+		let sample = other.join("123-1.partial");
+		fs::write(&sample, b"x").unwrap();
+		let mut t = ArenaTree::with_capacity(1);
+		t.root_path = "test".into();
+		t.scanned_at_unix_secs = 86400;
+		t.add_node(NodeId::NONE, "test", 0, 0, 1, NodeFlags::IS_DIR);
+		assert!(store.keep(&t).is_err());
+		assert_eq!(fs::read(sample).unwrap(), b"x");
+		#[cfg(windows)]
+		fs::remove_dir(&link).unwrap();
+		#[cfg(unix)]
+		fs::remove_file(&link).unwrap();
+		fs::remove_dir_all(base).unwrap();
+	}
+	#[test]
+	fn hourly_history_keeps_weekly_and_monthly_comparisons() {
+		let mut times = vec![];
+		for h in 0..200 * 24 {
+			let now = 1_800_000_000 + h * 3600;
+			times.insert(0, now);
+			let mut keep = worth_keeping(&times, now).into_iter();
+			times.retain(|_| keep.next().unwrap());
+			assert!(times.len() <= 8);
+			for target in [7 * DAY, 30 * DAY] {
+				if h * 3600 >= target {
+					assert!(
+						times.iter().any(|&t| (now - t - target).abs() <= target / 3),
+						"hour {h}, target {target}, {times:?}"
+					);
+				}
+			}
+		}
 	}
 	#[test]
 	fn daily_records_thin_out_but_keep_reaching_back() {

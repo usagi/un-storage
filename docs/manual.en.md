@@ -50,6 +50,14 @@ Downloads groups likely older installers, copy names such as (1), and archives w
 
 </details>
 
+### Repeat a sort in the same folder
+
+1. In Downloads, choose **Organize → Group by selection or filter** and enter `Invoices | *.pdf`. Open **Organize** again and choose **Save** beside the recent entry to name it. Use a subfolder name and a nonempty filter.
+2. Next time, choose **Organize → Rules for this folder → Rescan & preview**. New and changed candidates are marked relative to the previous preview using file identity, size and modification information. **No longer eligible** includes files already sorted. Choose **Why skipped** to review issues such as name conflicts.
+3. Deselect any rows to leave in place, then choose **Move**. The rule checks loose files again each time. Previous selections and individual edits do not carry over. Use **Save draft** to keep a specific plan.
+
+Storage keeps up to six rules per folder locally, with a combined 4 MiB limit including previous candidate names and comparison data. **Remove** clears only the rule and its comparison data.
+
 ### Keep related files together
 
 Check the move preview for pairs such as RAW and JPEG images or a movie and its subtitles. A shared name is only a clue. In duplicate review, “=” indicates matching names and contents including subfolders. Empty folders or unverified entries prevent a match. Camera information appears when available.
@@ -264,7 +272,7 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 <details>
 <summary>Scan Speed, and Working While a Scan Runs</summary>
 
-- The app opens with the last record right away and scans again in the background. You can look around, search, and fill the Basket meanwhile. The new result takes over without losing your place or the Basket. Only carrying out a cleanup waits until the scan ends.
+- When the same drive and folder can be verified, the app opens the last record and scans again in the background. You can look around, search, and fill the Basket meanwhile. The new result takes over without losing your place or the Basket. Only carrying out a cleanup waits until the scan ends.
 - When you choose a whole NTFS drive to scan, Windows asks for administrator approval. With it, the app reads the drive's file table (the list of file names and sizes) in one go instead of opening every folder. It only reads and never writes.
 - Declining is fine: the scan then opens folders one by one and takes longer. The automatic scan at startup never asks. It uses the fast way only if Windows is set to grant administrator rights without a prompt.
 - To finish that automatic scan sooner, click **Approve to Finish Fast** at the bottom of the window. The scan goes on while Windows asks, so declining loses nothing.
@@ -276,7 +284,11 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 <details>
 <summary>What Grew (Compare with Earlier Scans)</summary>
 
-- Every scan of a drive or folder keeps a record of names and sizes. File contents are never read.
+- Open **History → Saved places · Schedule · Timeline** or use the first command under Ctrl+K. Save up to 16 scan roots or selected folders. Forgetting a place keeps its records.
+- **Enable hourly scans while open** is opt-in for each place. With **Keep every scan** enabled, the app scans one place at a time when the latest record is at least an hour old or there is no record yet. Closing the app stops scheduling.
+- Records contain names and sizes and share a 512 MiB limit. The app reserves 2 GiB of free space on the recording volume. Check the list of places for reasons a scheduled scan was skipped, including a missing or replaced drive, a metered connection or an unknown connection type.
+- Choose the previous scan, a scan near 7 or 30 days ago, or a specific timestamp. Missing periods are marked. Comparisons use estimates when measurement methods differ. Unreadable areas do not count as freed space.
+- **History** lists read-only records even for disconnected drives and earlier versions. Browse folders in pages of 100 entries. Press Esc to resume your work. A standalone `.unsnap` also opens read-only.
 - From the second scan on, **What Grew** at the top right of **1. Disk** lists the places that grew, largest first. On the disc, only parts that hold such a place keep their color, and the thickness of the rim shows how much they grew.
 - The list also says whether a place can be created again. For a Rust `target/` or a folder of that kind, choose how far to clean right there and go on to the Basket. Where several such things grew together, **Review What Can Go** opens **2. Tidy Up**.
 - **Compare with** offers older records. They are thinned out automatically: at most 8 per scan target, up to 180 days back.
@@ -291,7 +303,7 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 - Once the scan is done, it also names the place that grew most since an earlier record. Click the line to open **What Grew**.
 - This is a rough guide. Large downloads and cleanups change it, so it never names a number of days. It goes by the last day or the last 30 days, whichever filled the drive faster.
 - It needs at least half a day of readings, so it may stay silent on the first day.
-- Only the free space and the time are noted when you open the app, in `%LOCALAPPDATA%\UNStorage\free-space.tsv` (GNU/Linux: `$XDG_DATA_HOME/UNStorage/free-space.tsv`). Nothing runs in the background. Clear **Keep every scan** under **History** to stop both the notes and the forecast.
+- Only the free space and the time are noted when you open the app, in `%LOCALAPPDATA%\UNStorage\free-space.tsv` (GNU/Linux: `$XDG_DATA_HOME/UNStorage/free-space.tsv`). Forecasting does not require a background service. Clear **Keep every scan** under **History** to stop both the notes and the forecast.
 
 </details>
 

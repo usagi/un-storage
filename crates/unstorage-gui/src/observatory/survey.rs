@@ -32,6 +32,7 @@ mod list;
 #[cfg(windows)]
 mod ntfs;
 mod overlays;
+mod places;
 mod planner;
 mod recovery;
 mod relief;
@@ -144,6 +145,7 @@ pub(super) struct ExecutionReportData {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
+	Places(places::Op),
 	Purpose(u8),
 	Files(library::Cmd),
 	Back,
@@ -273,6 +275,9 @@ enum Action {
 }
 
 enum Output {
+	ArchiveView(Arc<ArenaTree>),
+	VerifiedRecord(Arc<Data>, FileTableUse),
+	Scheduled(places::Completion),
 	Partial(Arc<Data>),
 	#[cfg(windows)]
 	Journal(Option<Arc<Data>>, Option<unstorage_scan::usn::Cursor>, String),
@@ -283,6 +288,7 @@ enum Output {
 	Media(library::Loaded),
 	Files(Box<library::ResultView>),
 	Zip(library::packed::Report),
+	Routines(Vec<library::routines::Routine>),
 	Workbench(library::bench::Board, String),
 	QuickFiles(Arc<Data>, Box<library::Table>),
 	ActivateWindow,
@@ -381,6 +387,7 @@ pub(super) struct State {
 	tree_disc: disc::Disc,
 	atlas: atlas::Atlas,
 	desk: desk::Desk,
+	places: places::Places,
 	relief: relief::Relief,
 
 	data: Option<Arc<Data>>,
@@ -553,6 +560,7 @@ impl Default for State {
 			tree_disc: disc::Disc::default(),
 			atlas: atlas::Atlas::default(),
 			desk: desk::Desk::default(),
+			places: places::Places::default(),
 			relief: relief::Relief::default(),
 			active_tab: WorkspaceTab::Disk,
 			modal: ModalKind::None,
@@ -1456,6 +1464,10 @@ impl State {
 	}
 
 	fn finish(&mut self, out: Answer) {
+		if let Ok(Output::Scheduled(done)) = out {
+			self.places.completed(done);
+			return;
+		}
 		if let Ok(Output::Live(m, label)) = out {
 			if self.finder.meter.as_ref().is_some_and(|a| Arc::ptr_eq(a, &m)) {
 				self.finder.label = label;
@@ -1550,6 +1562,12 @@ impl State {
 				}
 			}
 			Ok(Output::Plans(options)) => self.accept_options(*options, cancelled),
+			Ok(Output::ArchiveView(tree)) => {
+				self.phase = AppPhase::Ready;
+				self.show_record_view(tree);
+			}
+			Ok(Output::Scheduled(_)) => {}
+			Ok(Output::Routines(rules)) => self.show_routines(rules),
 			Ok(Output::Zip(report)) => self.show_zip(report),
 			Ok(Output::Workbench(board, msg)) => self.show_bench(board, msg),
 			Ok(Output::Files(result)) => self.accept_files(*result),
@@ -1895,9 +1913,14 @@ impl State {
 				self.show_in_folders(vhdx_node);
 			}
 			Ok(Output::Compared(data)) => {
+				self.notice = places::comparison(&data);
 				self.data = Some(data);
 				self.disc.show_growth(true);
 				self.phase = AppPhase::Ready;
+			}
+			Ok(Output::VerifiedRecord(data, table)) => {
+				self.refresh_next = Some(table);
+				self.open_tree(data, secs);
 			}
 			Ok(Output::Tree(data)) => self.open_tree(data, secs),
 			Ok(Output::Sorted(rows, col, desc)) => {
@@ -1977,7 +2000,10 @@ impl State {
 		self.summary = breakdown::Summary::default();
 		self.search_scope = breakdown::Scope::default();
 		self.find_scope = breakdown::Scope::default();
-		self.records = RecordStore::for_user().map_or_else(Vec::new, |s| s.list(&data.t.root_path));
+		self.records = data
+			.source_id
+			.zip(RecordStore::for_user())
+			.map_or_else(Vec::new, |(id, s)| s.bound(id).list(&data.t.root_path));
 		self.records.retain(|r| r.scanned_at < data.t.scanned_at_unix_secs);
 		self.last_scan = Some(PathBuf::from(&data.t.root_path));
 		let record_age_secs = current_unix_secs().saturating_sub(data.t.scanned_at_unix_secs);
@@ -2290,6 +2316,10 @@ impl State {
 			self.submit_reference(PathBuf::from(v), bus);
 			return;
 		}
+		if let Action::Files(cmd @ library::Cmd::SaveRoutine(_)) = action {
+			self.routine(cmd, v, bus);
+			return;
+		}
 		if action == Action::Files(library::Cmd::Named) {
 			self.submit_rule(&v, bus);
 			return;
@@ -2363,10 +2393,17 @@ impl State {
 				self.start(bus, label, move |m| {
 					let t = data::load(&p, m)?;
 					let other = current.ok_or_else(|| i18n::msg(Msg::NoticeNeedOpenFirst).to_owned())?;
+					if let Some(id) = other.source_id {
+						places::verify(Path::new(&other.t.root_path), id)?;
+					}
 					let data = if other.t.scanned_at_unix_secs >= t.scanned_at_unix_secs {
-						Data::new_with_options(other.t.clone(), Some(&t), m, exclude_dot_dirs)?
+						let mut d = Data::new_with_options(other.t.clone(), Some(&t), m, exclude_dot_dirs)?;
+						d.source_id = other.source_id;
+						d
 					} else {
-						Data::new_with_options(Arc::new(t), Some(&other.t), m, exclude_dot_dirs)?
+						return Err(
+							library::tr("現在より前の記録を選んでください", "Choose a record earlier than the current scan").into(),
+						);
 					};
 					Ok(Output::Tree(Arc::new(data)))
 				});
@@ -2381,6 +2418,12 @@ impl State {
 			return;
 		}
 		self.fresh = None;
+		if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("unsnap")) {
+			self.start(bus, p.display().to_string(), move |m| {
+				data::load(&p, m).map(|t| Output::ArchiveView(Arc::new(t)))
+			});
+			return;
+		}
 		self.last_scan = Some(p.clone());
 		let file_table = if self.fast_drive_scan {
 			FileTableUse::AskForApproval
@@ -2393,7 +2436,11 @@ impl State {
 				self.start_refresh(p, file_table, bus);
 				return;
 			}
-			if let Some(record) = RecordStore::for_user().and_then(|s| s.list(&label).into_iter().next()) {
+			if let Some(record) = unstorage_scan::organize::folder_identity(&p)
+				.ok()
+				.zip(RecordStore::for_user())
+				.and_then(|(id, s)| s.bound(id).list(&label).into_iter().next())
+			{
 				self.open_record(record, file_table, bus);
 				return;
 			}
@@ -2427,10 +2474,14 @@ impl State {
 
 	fn open_record(&mut self, record: Record, file_table: FileTableUse, bus: &EventLoopProxy<Answer>) {
 		let exclude_dot_dirs = self.exclude_dot_dirs;
-		self.refresh_next = Some(file_table);
 		self.start(bus, i18n::msg(Msg::GrowthLoading).to_owned(), move |m| {
 			let t = Arc::new(data::load(&record.path, m)?);
-			Ok(Output::Tree(Arc::new(Data::new_with_options(t, None, m, exclude_dot_dirs)?)))
+			let Some(id) = places::connected(&record, &t) else {
+				return Ok(Output::ArchiveView(t));
+			};
+			let mut data = Data::new_with_options(t, None, m, exclude_dot_dirs)?;
+			data.source_id = Some(id);
+			Ok(Output::VerifiedRecord(Arc::new(data), file_table))
 		});
 	}
 
@@ -2641,6 +2692,17 @@ impl State {
 			self.open_tree(new, secs);
 			return false;
 		};
+		if old.source_id != new.source_id {
+			if self.basket.items().is_empty() && self.basket.mcp_proposals().is_empty() {
+				self.open_tree(new, secs);
+			}
+			self.notice = library::tr(
+				"場所が変わったため選択を引き継ぎません",
+				"Location changed. Selection was not transferred",
+			)
+			.into();
+			return false;
+		}
 		let moved = |n: Id| new.t.resolve_subpath(&old.path(n));
 		let nearest = |n: Id| {
 			let mut at = n;
@@ -2736,17 +2798,14 @@ impl State {
 		growth && !self.records.is_empty()
 	}
 
-	/// Keeping a new record thins out older ones a moment after they were listed. Then the one closest in time stands in.
 	fn living_record(&mut self, index: usize) -> Option<Record> {
 		let wanted = self.records.get(index)?.clone();
 		if wanted.path.exists() {
 			return Some(wanted);
 		}
 		self.records.retain(|r| r.path.exists());
-		self.records
-			.iter()
-			.min_by_key(|r| (r.scanned_at - wanted.scanned_at).abs())
-			.cloned()
+		self.notice = library::tr("選んだ時点の記録は残っていません", "The selected record is no longer available").into();
+		None
 	}
 
 	fn compare_with_record(&mut self, index: usize, bus: &EventLoopProxy<Answer>) {
@@ -2756,6 +2815,9 @@ impl State {
 		let label = i18n::msg(Msg::GrowthLoading).to_owned();
 		self.start(bus, label, move |m| {
 			let old = data::load(&record.path, m)?;
+			if let Some(id) = d.source_id {
+				places::verify(Path::new(&d.t.root_path), id)?;
+			}
 			Ok(Output::Compared(Arc::new(d.with_earlier(&old, m)?)))
 		});
 	}
@@ -2828,6 +2890,26 @@ impl State {
 			a,
 			ConfirmExecClean | ConfirmEmptyRecycleBin | ConfirmCompactVhdx(_) | ConfirmRelease(_) | ConfirmRelief | RestoreHeld(_)
 		);
+		if !matches!(a, Action::Places(_) | Action::RunCommand(_) | Submit) {
+			self.places.dismiss();
+		}
+		if matches!(
+			a,
+			ConfirmExecClean
+				| ConfirmCompactVhdx(_)
+				| ConfirmRelief
+				| Open(_)
+				| DirectDeleteSingle(_)
+				| RevealNodeOs(_)
+				| Action::RefreshSelection
+				| Action::Files(_)
+		) && let Some(d) = &self.data
+			&& let Some(id) = d.source_id
+			&& let Err(e) = places::verify(Path::new(&d.t.root_path), id)
+		{
+			self.notice = e;
+			return;
+		}
 		if changes_disk {
 			if self.refresh.is_some() {
 				self.notice = i18n::msg(Msg::RefreshBusyWait).into();
@@ -2844,6 +2926,7 @@ impl State {
 			Action::RefreshNtfs => self.refresh_ntfs(bus),
 			Action::RefreshSelection => self.refresh_branch(bus),
 			Action::Commands => self.open_commands(),
+			Action::Places(op) => self.place_action(op, bus),
 			Action::Rules => self.rules_list(None),
 			Action::ReviewRule(i) => self.rules_list(Some(i)),
 			Action::RemoveRule(i) => self.remove_rule(i),
@@ -3003,6 +3086,9 @@ impl State {
 			}
 			ToggleKeepRecords => {
 				self.keep_records = !self.keep_records;
+				if !self.keep_records {
+					self.places.cancel();
+				}
 				self.persist_settings();
 			}
 			DiscList(id) => {
@@ -4088,6 +4174,7 @@ impl State {
 				let mut cloned = (*d.t).clone();
 				expand_vhdx_node_in_tree(&mut cloned, n, &vhdx_path, None).map_err(|e| e.to_string())?;
 				let mut next_data = Data::new_with_options(Arc::new(cloned), None, m, exclude_dot_dirs)?;
+				next_data.source_id = d.source_id;
 				if let Some(ts) = earlier_unix {
 					next_data.earlier = Some(ts);
 					next_data.before = before_clone;
@@ -4110,13 +4197,18 @@ impl State {
 fn scan_target(p: &Path, m: &Meter, file_table: FileTableUse, exclude_dot_dirs: bool, keep_record: bool) -> Result<Arc<Data>, String> {
 	#[cfg(windows)]
 	let cursor = unstorage_scan::usn::Cursor::begin(p).ok();
+	let source_id = unstorage_scan::organize::folder_identity(p).ok();
 	let t = Arc::new(data::open_any_target(p, m, file_table)?);
-	let data = Data::new_with_options(t.clone(), None, m, exclude_dot_dirs)?;
+	if let Some(id) = source_id {
+		places::verify(p, id)?;
+	}
+	let mut data = Data::new_with_options(t.clone(), None, m, exclude_dot_dirs)?;
+	data.source_id = source_id;
 	#[cfg(windows)]
 	let data = Data { cursor, ..data };
 	if keep_record
-		&& p.is_dir()
-		&& let Some(store) = RecordStore::for_user()
+		&& let Some(id) = source_id
+		&& let Some(store) = RecordStore::for_user().map(|s| s.bound(id))
 	{
 		// The result is shown right away. A failed record only means there is nothing to compare with later.
 		std::thread::spawn(move || {

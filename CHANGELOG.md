@@ -4,6 +4,18 @@ All notable changes to **U.N. Storage** are documented in this file.
 
 ## [Unreleased]
 
+## [1.10.0] - 2027-01-02
+
+- Save named sorting rules for a folder. Review changes since the last preview before moving files.
+- Save up to 16 places in History. Compare disk usage with the previous scan, a scan near 7 or 30 days ago, or a specific record.
+- Opt into hourly scans for each place while the app is open. Scheduled scans skip metered or unknown connections and low storage.
+- Browse disconnected drives, earlier versions’ records and standalone .unsnap files in read-only mode. A replacement drive at the same path does not inherit the old selection.
+
+- よく使うフォルダーに仕分け条件を名前付きで保存できます。再利用すると、前回から変わった候補を移動前に確認できます。
+- 「記録」から最大16件の場所を保存し、前回・約7日前・約30日前・選んだ日時の記録と容量を比較できます。
+- 場所ごとに起動中の毎時記録を選べます。初期状態は手動です。従量制接続や接続種別が不明な場合、空き容量が不足する場合は定期走査を見送ります。
+- 未接続のドライブ、旧版の記録、単独で開いた .unsnap は閲覧専用です。同じパスに別の媒体が接続されても、元の選択を引き継ぎません。
+
 ## [1.9.0] - 2027-01-02
 
 - Collect moves from multiple folders in **Workbench**, including moves to another drive. Reopen it after a restart to review pending rows or undo completed moves.

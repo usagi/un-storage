@@ -1117,6 +1117,17 @@ impl State {
 		text(c, panel.x + 18., panel.y + 12., 320., 16., p.ink, i18n::msg(Msg::HistTitle), 0.);
 
 		// Snapshot Tools strip (moved out of the global header for calm hierarchy!)
+		if self.job.is_none() {
+			draw_button(
+				self,
+				c,
+				area(panel.right() - 348., panel.y + 6., 330., 32.),
+				Action::Places(places::Op::Home),
+				library::tr("よく使う場所・定期記録・時点比較", "Saved places · Schedule · Timeline"),
+				false,
+				p,
+			);
+		}
 		let snap_y = panel.y + 44.;
 		text(c, panel.x + 18., snap_y + 7., 180., 12., p.dim, i18n::msg(Msg::HistSnapSection), 0.);
 		if self.job.is_none() {
