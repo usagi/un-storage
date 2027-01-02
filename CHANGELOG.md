@@ -4,6 +4,10 @@ All notable changes to **U.N. Storage** are documented in this file.
 
 ## [Unreleased]
 
+## [1.7.1] - 2027-01-02
+
+- Reject redirected custody and restore paths. Keep conflicting items in custody instead of replacing a new file.
+
 ## [1.7.0] - 2027-01-01
 
 - Preview three visual effects in Settings. Treemap shows shares of the displayed total with bars in Standard and circular gauges on large glass tiles in Rich. All three finishes preserve tile areas and controls.

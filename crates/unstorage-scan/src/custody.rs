@@ -249,6 +249,7 @@ impl CustodyStore {
 
 	pub(crate) fn hold_part(&self, target: &Path, scanned: &Scanned, part: Part) -> Result<HoldReport, String> {
 		refuse_protected_path(target)?;
+		crate::organize::plain_folder(target.parent().ok_or("missing parent")?)?;
 		let mut plan = plan_disposal(target, scanned, part)?;
 		let root = self.root_for(target)?;
 		if root.starts_with(target) {
@@ -282,7 +283,7 @@ impl CustodyStore {
 		let mut locked_count = 0_usize;
 		for (i, original) in entry.units.iter().enumerate() {
 			let moved = entry.stored(i).ok_or_else(|| "no file name".to_owned()).and_then(|stored| {
-				fs::create_dir_all(entry.slot(i))
+				ensure_plain_dir(&entry.slot(i))
 					.and_then(|()| fs::rename(original, stored))
 					.map_err(|e| e.to_string())
 			});
@@ -358,8 +359,9 @@ impl CustodyStore {
 			}
 			let moved = original
 				.parent()
-				.map_or(Ok(()), fs::create_dir_all)
-				.and_then(|()| fs::rename(&stored, original));
+				.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+				.and_then(ensure_plain_dir)
+				.and_then(|()| restore_new(&stored, original));
 			match moved {
 				Ok(()) => {
 					let _ = fs::remove_dir(entry.slot(i));
@@ -571,7 +573,7 @@ impl CustodyStore {
 			.iter()
 			.filter_map(|f| fs::symlink_metadata(f).ok())
 			.all(|m| m.is_dir() && !is_symlink_or_reparse(&m));
-		if parent_known && plain {
+		if parent_known && plain && crate::organize::plain_folder(&entry.dir).is_ok() {
 			Ok(())
 		} else {
 			Err(say!(
@@ -583,8 +585,50 @@ impl CustodyStore {
 	}
 }
 
+// Do not create a missing descendant until its existing ancestors have been checked.
+fn ensure_plain_dir(path: &Path) -> std::io::Result<()> {
+	let mut missing = Vec::new();
+	for dir in path.ancestors() {
+		match fs::symlink_metadata(dir) {
+			Ok(_) => {
+				crate::organize::plain_folder(dir).map_err(std::io::Error::other)?;
+				break;
+			}
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(dir),
+			Err(e) => return Err(e),
+		}
+	}
+	for dir in missing.into_iter().rev() {
+		fs::create_dir(dir)?;
+	}
+	crate::organize::plain_folder(path).map_err(std::io::Error::other)
+}
+
+fn restore_new(from: &Path, to: &Path) -> std::io::Result<()> {
+	let meta = fs::symlink_metadata(from)?;
+	if is_symlink_or_reparse(&meta) {
+		return Err(std::io::ErrorKind::InvalidInput.into());
+	}
+	#[cfg(target_os = "linux")]
+	{
+		use rustix::fs::{CWD, RenameFlags, renameat_with};
+		renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+		Ok(())
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		// Windows refuses directory replacement. For files, reserve the name
+		// atomically. An interrupted unlink leaves the kept copy intact.
+		if meta.is_dir() {
+			return fs::rename(from, to);
+		}
+		fs::hard_link(from, to)?;
+		fs::remove_file(from)
+	}
+}
+
 fn create_entry_dir(root: &Path, now: i64) -> Result<PathBuf, String> {
-	fs::create_dir_all(root).map_err(|e| {
+	ensure_plain_dir(root).map_err(|e| {
 		say!(
 			"預かり場所 `{}` を作れません: {e}",
 			"the custody folder `{}` cannot be made: {e}",
@@ -662,8 +706,9 @@ fn write_record(entry: &CustodyEntry) -> Result<(), String> {
 		"kept": entry.kept,
 		"seal": entry.seal.map(|s| format!("{s:016x}")),
 	});
-	let partial = entry.dir.join("custody.json.tmp");
-	let written = fs::File::create(&partial)
+	let partial = entry.dir.join(format!("custody.{}.tmp", std::process::id()));
+	let file = fs::File::create_new(&partial).map_err(|e| e.to_string())?;
+	let written = Ok(file)
 		.and_then(|mut f| {
 			f.write_all(format!("{record:#}").as_bytes())?;
 			f.sync_all()
@@ -743,6 +788,35 @@ mod tests {
 		fn drop(&mut self) {
 			let _ = fs::remove_dir_all(&self.base);
 		}
+	}
+
+	#[test]
+	fn restore_does_not_replace_an_existing_file() {
+		let fx = Fixture::new("file_conflict");
+		let a = fx.base.join("a");
+		let b = fx.base.join("b");
+		fs::write(&a, b"held").unwrap();
+		fs::write(&b, b"new").unwrap();
+		assert!(restore_new(&a, &b).is_err());
+		assert_eq!(fs::read(a).unwrap(), b"held");
+		assert_eq!(fs::read(b).unwrap(), b"new");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn redirected_restore_keeps_payload_and_never_creates_descendants() {
+		let fx = Fixture::new("redirect");
+		let entry = fx.hold();
+		let parent = fx.base.join("work");
+		fs::remove_dir(&parent).unwrap();
+		let other = fx.base.join("other");
+		fs::create_dir(&other).unwrap();
+		std::os::unix::fs::symlink(&other, &parent).unwrap();
+		assert!(fx.store.restore(&entry).is_err());
+		assert!(ensure_plain_dir(&parent.join("missing")).is_err());
+		assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+		assert!(fx.store.entries()[0].kept);
+		assert_eq!(fx.store.release_due(i64::MAX), ReleaseReport::default());
 	}
 
 	#[test]

@@ -269,7 +269,7 @@ Preferences are stored automatically in `%LOCALAPPDATA%\UNStorage\settings.json`
 <summary>Seven-Day Custody (Restore / Free Now)</summary>
 
 - Cleaned items are not deleted. They move into a `UNStorage-Custody` folder on the same drive, without being copied, so even large items take little time and nothing inside changes. On the drive that holds `%LOCALAPPDATA%` (usually `C:`) this is `%LOCALAPPDATA%\UNStorage\UNStorage-Custody`; on other drives it is a folder with your user name inside `UNStorage-Custody` at the drive root.
-- **Restore** puts an item back. If something newer has the same name, nothing is replaced and the item stays in custody.
+- **Restore** puts an item back. If the name is taken or the destination passes through a link or junction, the item stays in custody. Restoring individual files on Windows requires hard link support.
 - **Free Now** deletes an item permanently after a confirmation. If something in it cannot be read, nothing is deleted and the reason is shown.
 - Free space does not grow while items are held. Items older than 7 days are deleted permanently the next time U.N. Storage opens, and the release is recorded in **History**.
 - Anything that arrives or changes while an item is being deleted stays, too.
